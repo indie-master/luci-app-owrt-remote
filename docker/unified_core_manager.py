@@ -93,6 +93,38 @@ def preparation_directory(stack):
     return stack.path.parent / (".core-candidates-" + stack.name)
 
 
+def catalog_path(stack):
+    return stack.path.parent / (".core-releases-" + stack.name + ".json")
+
+
+def cached_catalog(stack):
+    try:
+        return json.loads(read_private(catalog_path(stack), 8192))
+    except FileNotFoundError:
+        return {"releases": [], "last_success": None}
+
+
+def check_catalog(stack, interval):
+    """Run only in the adapter's background checker, outside the deployment lock."""
+    from core_job_runner import update
+
+    cache = cached_catalog(stack)
+    next_check = cache.get("next_check", 0)
+    if cache.get("last_success") is not None and not cache.get("failures"):
+        next_check = cache["last_success"] + interval
+    if next_check > time.time():
+        return
+    try:
+        entries = releases.release_catalog()
+    except (OSError, ValueError, RuntimeError, http.client.HTTPException):
+        failures = min(cache.get("failures", 0) + 1, 8)
+        cache.update(failures=failures, next_check=int(time.time()) + min(interval, 60 * 2**failures))
+    else:
+        now = int(time.time())
+        cache = {"releases": entries, "last_success": now, "next_check": now + interval, "failures": 0}
+    update(catalog_path(stack), cache)
+
+
 def heartbeat_window(raw):
     try:
         seconds = int(json.loads(raw or "{}").get("heartbeat_interval") or 30)
@@ -101,7 +133,7 @@ def heartbeat_window(raw):
     return max(180, min(max(seconds, 10), 3600) * 3 + 30)
 
 
-def baseline(stack, transport):
+def baseline(stack, transport, *, require_pair=True):
     database = stack.state / "hub.db"
     m.require(database.is_file() and not database.is_symlink(), "HUB database unavailable")
     document = json.loads(read_private(XrayState(stack).config, MAX_CONFIG))
@@ -126,7 +158,7 @@ def baseline(stack, transport):
     expected = {router: {"channels": [channel for channel in channels if probes[channel]]}
                 for router, (online, channels) in routers.items()
                 if online or any(probes[channel] for channel in channels)}
-    m.require(any({channel for channel, _ in item["channels"]} == {"luci", "ssh"}
+    m.require(not require_pair or any({channel for channel, _ in item["channels"]} == {"luci", "ssh"}
                   for item in expected.values()), "No router with verified LuCI and SSH before switch")
     return expected
 
@@ -147,7 +179,7 @@ def wait_routers(stack, expected, started, *, timeout=120):
 def validate_transaction(tx):
     from core_job_runner import checked_job_id
 
-    m.require(tx.get("kind") == "core" and tx.get("action") in {"restart", "upgrade", "rollback"},
+    m.require(tx.get("kind") == "core" and tx.get("action") in {"restart", "start", "stop", "upgrade", "downgrade", "rollback"},
               "Expected pending core transaction")
     checked_job_id(tx.get("id"))
     m.require(type(tx.get("started")) is int and tx["started"] > 0 and
@@ -164,7 +196,7 @@ def validate_transaction(tx):
                       0 < channel[1] <= 65535 for channel in channels),
                   "Invalid core proof channels")
         paired |= {kind for kind, _ in channels} == {"luci", "ssh"}
-    m.require(paired, "Core recovery requires a verified LuCI and SSH baseline")
+    m.require(paired or tx["action"] in {"start", "stop"}, "Core recovery requires a verified LuCI and SSH baseline")
 
 
 class CoreManager:
@@ -185,12 +217,14 @@ class CoreManager:
         data = read_private(XrayState(stack).config, MAX_CONFIG)
         self.adapter.test_config(stack, release, data, image=image)
 
-    def candidate(self, stack, version):
+    def candidate(self, stack, version, *, channel="stable"):
         m.require(isinstance(version, str) and releases.VERSION.fullmatch(version), "Invalid Xray version")
         tag = version[1:]
         manifest = json.loads(read_private(preparation_directory(stack) / (tag + ".json"), 8192))
         pinned = manifest.get("official_digest_ref", "")
         m.require(manifest.get("version") == version and manifest.get("validation") == "config-only" and
+                  (channel == "testing" or manifest.get("testing", False) is False) and
+                  releases.DIGEST.fullmatch(manifest.get("image_id", "")) and
                   manifest.get("image") == "router-orchestrator-xray:" + tag and
                   manifest.get("official_image") == releases.REGISTRY + ":" + tag and
                   isinstance(pinned, str) and re.fullmatch(re.escape(releases.REGISTRY) + r"@sha256:[a-f0-9]{64}", pinned),
@@ -248,6 +282,12 @@ class CoreManager:
         original.verify_release(source)
         m.require(m.file_hash(XrayState(original).config) == tx["config_sha256"],
                   "Xray config changed during core switch")
+        if tx["action"] in {"start", "stop"}:
+            m.require(source == target, "Invalid lifecycle target")
+            self.adapter.set_running(original, source, False)
+            self.finish_power(original, record, tx, stopped=True,
+                              status="success" if tx["action"] == "stop" else "failed")
+            return
         items = original.inspect(source, target)
         item = items.get("xray")
         if item is None:
@@ -271,7 +311,28 @@ class CoreManager:
                   "Xray config changed during core recovery")
         if stack.config != source["config"]:
             original.publish(source["config"])
-        original.save(dict(record, pending=None, core_receipt={"id": tx["id"], "status": "failed"}))
+        original.save(dict(record, pending=None, **self.receipt(tx, source, "failed", "restored")))
+
+    def receipt(self, tx, release, status, checks):
+        baseline = tx.get("baseline", {})
+        available = {channel for router in baseline.values() for channel, _ in router["channels"]}
+        if baseline:
+            available.add("heartbeat")
+        return {"core_receipt": {"id": tx["id"], "status": status},
+                "core_result": {"id": tx["id"], "finished_unix": int(time.time()),
+                                "new_image": release["config"]["RO_XRAY_IMAGE"],
+                                "new_image_id": release["images"]["xray"],
+                                "target_image": tx["target"]["config"]["RO_XRAY_IMAGE"],
+                                "checks": {kind: checks if kind in available else "not-run"
+                                           for kind in ("heartbeat", "luci", "ssh")},
+                                **({"error": "Core operation interrupted or verification failed"}
+                                   if status == "failed" else {})}}
+
+    def finish_power(self, stack, record, tx, *, stopped, status):
+        intended = stopped and (tx["action"] == "stop" or record.get("core_stopped") is not None)
+        stack.save(dict(record, pending=None, core_stopped=tx["baseline"] if intended else None,
+                        core_stopped_version=tx.get("version") if intended else None,
+                        **self.receipt(tx, record["current"], status, "not-run" if stopped else "passed")))
 
     def execute(self, stack, record, job):
         action = job["action"]
@@ -284,6 +345,45 @@ class CoreManager:
         items = stack.inspect(source)
         item = items["xray"]
         container = self.adapter.owned_xray(stack, source, item)
+        if action in {"start", "stop"}:
+            stopped = record.get("core_stopped")
+            if action == "start":
+                m.require(item["State"]["Status"] in {"created", "exited"}, "Xray is not stopped")
+            else:
+                m.require(stopped is None and item["State"]["Status"] == "running" and
+                          self.adapter.probe(stack, source, routers), "Current Xray is unavailable")
+            config = XrayState(stack).config
+            config_sha256 = m.file_hash(config)
+            expected = stopped if stopped is not None else baseline(stack, transport, require_pair=False)
+            m.require(m.file_hash(config) == config_sha256, "Xray config changed before power transition")
+            version = self.adapter.core_version(container) if action == "stop" else record.get("core_stopped_version")
+            tx = {"kind": "core", "id": job["id"], "action": action, "target": source,
+                  "baseline": expected, "started": int(time.time()), "config_sha256": config_sha256,
+                  "version": version}
+            validate_transaction(tx)
+            pending_record = dict(record, pending=tx)
+            m.require(len(json.dumps(pending_record).encode()) < MAX_JOURNAL - 1,
+                      "Core transaction journal exceeds its size limit")
+            stack.save(pending_record)
+            try:
+                self.adapter.set_running(stack, source, action == "start", expected_container=container)
+                if action == "start":
+                    proof_since = int(time.time())
+                    self.ready(stack, source, routers)
+                    m.require(wait_routers(stack, expected, proof_since), "Previously available channels remain unverified")
+                stack.guard()
+                stack.verify_release(source)
+                m.require(m.file_hash(config) == config_sha256, "Xray config changed during power transition")
+                self.finish_power(stack, record, tx, stopped=action == "stop", status="success")
+            except Exception:
+                persisted = load_record(stack)
+                if persisted["pending"]:
+                    self.recover(stack, persisted)
+                elif persisted.get("core_receipt") == {"id": job["id"], "status": "success"}:
+                    return
+                raise
+            return
+        m.require(record.get("core_stopped") is None, "Xray is intentionally stopped")
         m.require(item["State"]["Status"] == "running" and
                   self.adapter.probe(stack, source, routers), "Current Xray is unavailable")
         if action == "prepare":
@@ -295,18 +395,38 @@ class CoreManager:
             directory.mkdir(mode=0o700, exist_ok=True)
             m.require(protected(directory).is_dir() and not directory.stat().st_mode & 0o077,
                       "Unsafe core candidate directory")
-            releases.prepare_candidate(job["version"], validator, staged=directory)
+            catalog = cached_catalog(stack)
+            tags = [entry["version"] for entry in catalog["releases"]
+                    if job.get("channel") == "testing" or not entry["testing"]]
+            testing = any(entry["version"] == job["version"] and entry["testing"] for entry in catalog["releases"])
+            prepared = releases.prepare_candidate(job["version"], validator, staged=directory,
+                                                  tags=tags, testing=testing)
+            tx = {"id": job["id"], "target": source}
+            receipt = self.receipt(tx, source, "success", "not-run")
+            receipt["core_result"].update(target_image=prepared["official_digest_ref"],
+                                          prepared_image_id=prepared["image_id"])
+            stack.save(dict(record, **receipt))
             return
 
         history = record.get("core_known_good", [])
         target, candidate = source, stack
+        source_version = target_version = None
         if action != "restart":
-            if action == "upgrade":
-                pinned, expected = self.candidate(stack, job["version"])
+            source_version = self.adapter.core_version(container)
+            if action in {"upgrade", "downgrade"}:
+                pinned, expected = self.candidate(stack, job["version"], channel=job.get("channel", "stable"))
+                current = releases.version_key(source_version)
+                target_version = job["version"]
+                requested = releases.version_key(job["version"])
+                m.require(requested > current if action == "upgrade" else requested < current,
+                              "Selected version does not match the upgrade or downgrade action")
             else:
-                previous = next((entry for entry in history if entry["image_id"] != source["images"]["xray"]), None)
+                previous = next((entry for entry in history if entry["image_id"] != source["images"]["xray"] and
+                                 (not job.get("version") or entry["image_id"] == job["version"])), None)
                 m.require(previous is not None, "No previous verified core")
                 pinned, expected = previous["image"], previous["image_id"]
+                target_version = previous.get("version")
+            m.require(PINNED_CORE.fullmatch(pinned), "Rollback image is not an official pinned image")
             candidate = Stack(stack.path, dict(stack.config, RO_XRAY_IMAGE=pinned))
             revision = source.get("nginx_revision", source["revision"]) if "nginx" in stack.services else None
             target = candidate.release(nginx_revision=revision)
@@ -342,12 +462,14 @@ class CoreManager:
             candidate.verify_release(target)
             m.require(m.file_hash(config) == config_sha256, "Xray config changed during switch")
             if action != "restart":
+                if not target_version:
+                    target_version = self.adapter.core_version(candidate.inspect(target)["xray"]["Id"])
                 candidate.publish(target["config"])
                 history = lifecycle.retain_versions(
-                    history, {"image": target["config"]["RO_XRAY_IMAGE"], "image_id": target["images"]["xray"]},
-                    {"image": source["config"]["RO_XRAY_IMAGE"], "image_id": source["images"]["xray"]})
+                    history, {"image": target["config"]["RO_XRAY_IMAGE"], "image_id": target["images"]["xray"], "version": target_version},
+                    {"image": source["config"]["RO_XRAY_IMAGE"], "image_id": source["images"]["xray"], "version": source_version})
             stack.save(dict(record, pending=None, current=target, core_known_good=history,
-                            core_receipt={"id": job["id"], "status": "success"}))
+                            **self.receipt(tx, target, "success", "passed")))
         except Exception:
             persisted = load_record(stack)
             if persisted["pending"]:

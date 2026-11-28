@@ -25,6 +25,12 @@ from unified_xray_adapter import Adapter, XRAY_TMPFS
 from test_orchestrator_stack_config import fixture
 
 
+def timestamped_id():
+    timestamp = int(jobs.time.time() * 1000)
+    return str(uuid.UUID(int=(timestamp << 80) | (7 << 76) | (2 << 62) |
+                         (uuid.uuid4().int & ((1 << 62) - 1))))
+
+
 class CoreManagerTests(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
@@ -64,6 +70,185 @@ class CoreManagerTests(unittest.TestCase):
                            "Cmd": ["run", "-config", "/etc/xray/owrt-remote.json"]},
                 "Mounts": [{"Type": "bind", "RW": False, "Destination": target,
                             "Source": self.config[key]} for target, key in targets.items()]}
+
+    def test_catalog_cache_is_durable_and_retains_entries_on_network_failure(self):
+        entries = [{"version": "v26.10.21", "testing": False,
+                    "published_at": "2026-10-21T00:00:00Z"}]
+        with patch.object(core.time, "time", return_value=1000), \
+             patch.object(core.releases, "release_catalog", return_value=entries) as fetch:
+            core.check_catalog(self.stack, 86400)
+            core.check_catalog(self.stack, 86400)
+            fetch.assert_called_once()
+        cache = core.cached_catalog(self.stack)
+        self.assertEqual(cache["last_success"], 1000)
+        self.assertEqual(core.catalog_path(self.stack).stat().st_mode & 0o777, 0o600)
+        with patch.object(core.time, "time", return_value=87400), \
+             patch.object(core.releases, "release_catalog", side_effect=TimeoutError):
+            core.check_catalog(self.stack, 86400)
+        self.assertEqual(core.cached_catalog(self.stack), dict(cache, failures=1, next_check=87520))
+
+    def test_stop_is_durable_and_start_checks_baseline(self):
+        record = {"version": 1, "current": self.source, "pending": None}
+        expected = {"r": {"channels": [["luci", 20001], ["ssh", 20002]]}}
+        self.stack.save(record)
+        item = self.item(self.source)
+        self.adapter.core_version.return_value = "v26.10.21"
+        with patch.object(self.manager, "guard", return_value={"routers": {}}), \
+             patch.object(Stack, "verify_release"), patch.object(Stack, "guard"), \
+             patch.object(Stack, "inspect", return_value={"xray": item}), \
+             patch.object(m, "file_hash", return_value="a" * 64), \
+             patch.object(core, "baseline", return_value=expected), \
+             patch.object(self.manager, "ready"), patch.object(core, "wait_routers", return_value=True) as proof:
+            self.manager.execute(self.stack, record, {"id": self.job_id, "action": "stop"})
+            persisted = core.load_record(self.stack)
+            self.assertEqual(persisted["core_stopped"], expected)
+            self.assertEqual(persisted["core_stopped_version"], "v26.10.21")
+            with patch.object(Adapter, "open_project", return_value=(self.stack, self.source, {})), \
+                 patch.object(core.CoreManager, "recover") as recover, patch.object(Adapter, "set_running") as power:
+                jobs.recover_unified(Adapter(self.stack.path), startup=True)
+                jobs.recover_unified(Adapter(self.stack.path))
+                recover.assert_not_called()
+                power.assert_not_called()
+            item["State"]["Status"] = "exited"
+            self.manager.execute(self.stack, persisted, {"id": str(uuid.uuid4()), "action": "start"})
+            proof.assert_called_once()
+            self.assertEqual(proof.call_args.args[1], expected)
+        resumed = core.load_record(self.stack)
+        self.assertIsNone(resumed["core_stopped"])
+        self.assertEqual(resumed["core_result"]["checks"], dict.fromkeys(("heartbeat", "luci", "ssh"), "passed"))
+        self.assertEqual([call.args[2] for call in self.adapter.set_running.call_args_list], [False, True])
+
+    def test_interrupted_power_recovery_converges_to_stopped(self):
+        for action, result in (("stop", "success"), ("start", "failed")):
+            with self.subTest(action=action):
+                record = self.record_pending(action)
+                record["pending"]["target"] = self.source
+                if action == "start":
+                    record["core_stopped"] = record["pending"]["baseline"]
+                self.stack.save(record)
+                with patch.object(self.manager, "guard", return_value={"routers": {}}), \
+                     patch.object(Stack, "verify_release"), patch.object(m, "file_hash", return_value="a" * 64):
+                    with m.deployment_lock(), core.legacy_exclusion():
+                        self.manager.recover(self.stack, record)
+                self.assertFalse(self.adapter.set_running.call_args.args[2])
+                persisted = core.load_record(self.stack)
+                self.assertEqual(persisted["core_receipt"]["status"], result)
+                self.assertEqual(persisted["core_stopped"], record["pending"]["baseline"])
+
+    def test_stop_confirmation_and_duplicate_submission(self):
+        self.stack.save({"version": 1, "current": self.source, "pending": None})
+        args = {"action": "stop", "version": "", "confirmed": True, "request_id": timestamped_id()}
+        with m.deployment_lock(), patch.object(core.CoreManager, "guard"), \
+             patch.object(jobs.subprocess, "Popen") as spawn:
+            with self.assertRaisesRegex(ValueError, "confirmation"):
+                jobs.queue_unified(self.adapter, self.stack, args)
+            spawn.assert_not_called()
+            args["confirm_disconnect"] = True
+            first = jobs.queue_unified(self.adapter, self.stack, args)
+            self.assertEqual(first, jobs.queue_unified(self.adapter, self.stack, args))
+            with self.assertRaisesRegex(ValueError, "already used"):
+                jobs.queue_unified(self.adapter, self.stack, dict(args, action="restart"))
+            spawn.assert_called_once()
+
+    def test_missing_request_closes_under_lock_and_survives_adapter_restart(self):
+        self.stack.save({"version": 1, "current": self.source, "pending": None})
+        now = 2_000_000
+        with patch.object(jobs.time, "time", return_value=now), m.deployment_lock():
+            request_id = timestamped_id()
+            self.assertEqual(jobs.missing_unified_job(self.stack, request_id)["request_state"], "unknown")
+        with patch.object(jobs.time, "time", return_value=now + jobs.REQUEST_TTL_MS / 1000), m.deployment_lock():
+            self.assertEqual(jobs.missing_unified_job(self.stack, request_id)["request_state"], "closed")
+        with patch.object(jobs.time, "time", return_value=now), m.deployment_lock(), \
+             patch.object(jobs.subprocess, "Popen") as spawn:
+            adapter = Adapter(self.stack.path)
+            with self.assertRaisesRegex(ValueError, "Expired core request ID"):
+                jobs.queue_unified(adapter, self.stack,
+                                   dict(action="restart", version="", confirmed=True, request_id=request_id))
+            spawn.assert_not_called()
+
+    def test_adapter_job_lookup_distinguishes_absence_from_late_acceptance(self):
+        self.stack.save({"version": 1, "current": self.source, "pending": None})
+        now = 2_000_000
+        with patch.object(jobs.time, "time", return_value=now):
+            request_id = timestamped_id()
+            missing_id = timestamped_id()
+        args = dict(action="restart", version="", confirmed=True, channel="stable",
+                    confirm_disconnect=False, request_id=request_id)
+        channel = Mock()
+        channel.getsockopt.return_value = struct.pack("3i", 1, m.HUB_UID, m.HUB_GID)
+
+        def request(op, **params):
+            adapter = Adapter(self.stack.path)
+            with patch.object(adapter, "open_project", return_value=(self.stack, self.source, {"hub": {}})), \
+                 patch("unified_xray_adapter.peer_is_hub", return_value=True), \
+                 patch("unified_xray_adapter.read_request", return_value={"op": op, **params}):
+                adapter.serve(channel)
+            return json.loads(channel.sendall.call_args.args[0])
+
+        with patch.object(jobs.time, "time", return_value=now), \
+             patch.object(core.CoreManager, "guard"), patch.object(jobs.subprocess, "Popen") as spawn:
+            self.assertEqual(request("core.job", job_id=request_id),
+                             {"ok": True, "job": None, "request_state": "unknown"})
+            self.assertEqual(request("core.start", **args)["job_id"], request_id)
+            with m.deployment_lock():
+                self.assertEqual(request("core.job", job_id=request_id)["job"]["status"], "pending")
+            self.assertEqual(request("core.start", **args)["job_id"], request_id)
+            spawn.assert_called_once()
+        with patch.object(jobs.time, "time", return_value=now + jobs.REQUEST_TTL_MS / 1000):
+            with m.deployment_lock():
+                self.assertEqual(request("core.job", job_id=missing_id), {"ok": True, "job": None})
+            self.assertEqual(request("core.job", job_id=missing_id),
+                             {"ok": True, "job": None, "request_state": "closed"})
+
+    def test_replay_record_outlives_visible_history_and_cannot_reopen_after_eviction(self):
+        record = {"version": 1, "current": self.source, "pending": None}
+        self.stack.save(record)
+        now = 2_000_000
+        with patch.object(jobs.time, "time", return_value=now), \
+             patch.object(jobs, "HISTORY_LIMIT", 0), m.deployment_lock(), \
+             patch.object(core.CoreManager, "guard"), patch.object(jobs.subprocess, "Popen") as spawn:
+            args = dict(action="restart", version="", confirmed=True, request_id=timestamped_id())
+            receipt = jobs.queue_unified(self.adapter, self.stack, args)
+            path, job = jobs.read_unified_job(self.stack, receipt["job_id"])
+            jobs.update(path, dict(job, status="success", finished_unix=now))
+            jobs.retain_history(self.stack, record)
+            self.assertTrue(path.exists())
+            restarted = Adapter(self.stack.path)
+            self.assertEqual(jobs.queue_unified(restarted, self.stack, args)["status"], "success")
+            with self.assertRaisesRegex(ValueError, "already used"):
+                jobs.queue_unified(restarted, self.stack, dict(args, channel="testing"))
+            with patch.object(jobs, "REQUEST_LIMIT", 1):
+                with self.assertRaisesRegex(ValueError, "capacity"):
+                    jobs.queue_unified(restarted, self.stack, dict(args, request_id=timestamped_id()))
+            with patch.object(jobs.time, "time", return_value=now + jobs.REQUEST_TTL_MS / 1000):
+                jobs.retain_history(self.stack, record)
+                self.assertFalse(path.exists())
+            with self.assertRaisesRegex(ValueError, "Expired core request ID"):
+                jobs.queue_unified(restarted, self.stack, args)
+            spawn.assert_called_once()
+
+    def test_legacy_ipc_without_request_id_remains_supported(self):
+        self.stack.save({"version": 1, "current": self.source, "pending": None})
+        args = dict(action="restart", version="", confirmed=True)
+        with m.deployment_lock(), patch.object(core.CoreManager, "guard"), \
+             patch.object(jobs.subprocess, "Popen") as spawn:
+            with self.assertRaisesRegex(ValueError, "timestamp"):
+                jobs.queue_unified(self.adapter, self.stack, dict(args, request_id=str(uuid.uuid4())))
+            result = jobs.queue_unified(self.adapter, self.stack, args)
+            self.assertEqual(uuid.UUID(result["job_id"]).version, 4)
+            spawn.assert_called_once()
+
+    def test_retention_keeps_active_job_and_latest_receipt(self):
+        directory = jobs.unified_directory(self.stack)
+        directory.mkdir(mode=0o700)
+        active = str(uuid.uuid4())
+        expired = str(uuid.uuid4())
+        for job_id, status in ((active, "running"), (expired, "failed"), (self.job_id, "success")):
+            jobs.update(directory / (job_id + ".json"), {"id": job_id, "status": status, "finished_unix": 5})
+        record = {"current": self.source, "pending": None,
+                  "core_receipt": {"id": self.job_id, "status": "success"}}
+        jobs.retain_history(self.stack, record)
+        self.assertEqual({job["id"] for job in jobs.unified_history(self.stack, record)}, {active, self.job_id})
 
     def test_managed_ownership_in_all_modes(self):
         for mode in MODES:

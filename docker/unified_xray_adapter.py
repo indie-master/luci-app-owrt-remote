@@ -11,6 +11,7 @@ import sqlite3
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 
 import manager as m
@@ -28,7 +29,8 @@ XRAY_TMPFS = {
 OPERATIONS = {
     "status": {frozenset()},
     "core.info": {frozenset()},
-    "core.start": {frozenset({"action", "version", "confirmed"})},
+    "core.start": {frozenset({"action", "version", "confirmed"}),
+                   frozenset({"action", "version", "confirmed", "channel", "request_id", "confirm_disconnect"})},
     "core.job": {frozenset({"job_id"})},
     "version": {frozenset()},
     "health": {frozenset()},
@@ -182,6 +184,93 @@ class Adapter:
             m.require(time.monotonic() < deadline, "Xray readiness failed")
             time.sleep(0.2)
 
+    def core_version(self, container):
+        output = docker("exec", container, "xray", "version")
+        match = re.match(r"Xray ([0-9]+\.[0-9]+\.[0-9]+)(?=\s|$)", output)
+        m.require(match, "Xray version unavailable")
+        return "v" + match[1]
+
+    def set_running(self, stack, release, running, *, expected_container=None):
+        stack.guard()
+        item = stack.inspect(release)["xray"]
+        container = self.owned_xray(stack, release, item)
+        m.require(expected_container is None or expected_container == container, "Xray container changed")
+        status = item["State"]["Status"]
+        if running and status != "running":
+            m.require(status in {"created", "exited"}, "Xray is not stopped")
+            docker("start", container)
+        elif not running and status not in {"created", "exited"}:
+            docker("stop", "--time", "3", container)
+        item = stack.inspect(release)["xray"]
+        m.require(self.owned_xray(stack, release, item) == container and
+                  item["State"]["Status"] in ({"running"} if running else {"created", "exited"}),
+                  "Xray power state is unverified")
+
+    def core_info(self, stack, release, records):
+        from core_job_runner import HISTORY_LIMIT, unified_history
+        from unified_core_manager import CoreManager, PINNED_CORE, cached_catalog, load_record
+        from xray_releases import version_key
+
+        record = load_record(stack)
+        pending = record["pending"]
+        item = records.get("xray")
+        active = item is not None and item["State"]["Status"] == "running"
+        running_release = release
+        if item and pending and item["Config"]["Labels"][REVISION] == pending["target"]["revision"]:
+            running_release = pending["target"]
+        container = self.owned_xray(stack, running_release, item) if item else None
+        stopped = record.get("core_stopped") is not None
+        version = record.get("core_stopped_version") if stopped else None
+        if active:
+            try:
+                version = self.core_version(container)
+            except (m.Blocked, OSError, subprocess.SubprocessError):
+                # A simultaneous lifecycle operation may have stopped the container.
+                version = None
+        history = unified_history(stack, record)
+        current_job = next((job for job in history if job["status"] in ("pending", "running")), None)
+        hold = stack.xray_hold()
+        enabled = not (hold or pending or current_job) and bool(
+            container and PINNED_CORE.fullmatch(release["config"]["RO_XRAY_IMAGE"]))
+        transport_pending = False
+        if enabled:
+            try:
+                CoreManager(self).guard(stack)
+                stack.verify_release(release)
+            except (m.Blocked, OSError, ValueError, subprocess.SubprocessError):
+                enabled = False
+                transport_pending = True
+        try:
+            cache = cached_catalog(stack)
+            entries = cache["releases"]
+            last_success = cache["last_success"]
+            release_check_failed = bool(cache.get("failures"))
+        except (m.Blocked, OSError, ValueError, TypeError, KeyError):
+            entries, last_success, release_check_failed = [], None, True
+        manager = CoreManager(self)
+        for entry in entries:
+            try:
+                _, expected = manager.candidate(stack, entry["version"],
+                                                channel="testing" if entry["testing"] else "stable")
+                entry["prepared"] = expected != release["images"]["xray"]
+            except (m.Blocked, OSError, ValueError, TypeError, KeyError):
+                entry["prepared"] = False
+            entry["update"] = bool(version and version_key(entry["version"]) > version_key(version))
+        choices = [entry for entry in record.get("core_known_good", [])
+                   if entry["image_id"] != release["images"]["xray"]]
+        return {"active": active, "intentionally_stopped": stopped,
+                "image": running_release["config"]["RO_XRAY_IMAGE"],
+                "image_id": running_release["images"]["xray"] if item else "",
+                "version": version[1:] if version else "", "architecture": "amd64", "runtime": "docker",
+                "maintenance_hold": hold, "recovery_pending": bool(pending or transport_pending),
+                "active_job": current_job, "history": history[:HISTORY_LIMIT], "rollbacks": choices,
+                "request_time_ms": int(time.time() * 1000),
+                "releases": entries, "last_success": last_success, "release_check_failed": release_check_failed,
+                "may_start": bool(enabled and item["State"]["Status"] in {"created", "exited"}), "may_stop": enabled and active and not stopped,
+                "may_prepare": enabled and active and not stopped, "may_upgrade": enabled and active and not stopped,
+                "may_downgrade": enabled and active and not stopped, "may_restart": enabled and active and not stopped,
+                "may_rollback": enabled and active and not stopped and bool(choices)}
+
     def test_config(self, stack, release, data, *, image=None):
         with tempfile.TemporaryDirectory(prefix=".xray-test-", dir=stack.path.parent) as directory:
             candidate = Path(directory) / "candidate.json"
@@ -214,7 +303,8 @@ class Adapter:
         runtime = Runtime(self, stack, release, state, container, docker)
         if op == "status":
             operations = {"status", "version", "health"}
-            if not hold:
+            from unified_core_manager import load_record
+            if not hold and load_record(stack).get("core_stopped") is None:
                 if profile_pending:
                     operations.add("transport.recover")
                 elif pending:
@@ -238,6 +328,8 @@ class Adapter:
         if op in {"transport.list", "transport.detail", "transport.router_profiles", "transport.router_portals"}:
             return transport_catalog.handle(self, stack, release, state, op, args, runtime=runtime)
         stack.guard()
+        from unified_core_manager import load_record
+        m.require(load_record(stack).get("core_stopped") is None, "Xray is intentionally stopped")
         m.require(not m.pending_transaction(), "Pending HUB-only deployment")
         if profile_pending:
             runtime.recover(record)
@@ -316,51 +408,44 @@ class Adapter:
                 socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
             if (uid, gid) != (m.HUB_UID, m.HUB_GID):
                 return
-            stack, _, records = self.open_project(allow_core_pending=True)
+            stack, release, records = self.open_project(allow_core_pending=True)
             if not peer_is_hub(pid, uid, gid, records["hub"]):
                 return
             authenticated = True
             request = read_request(channel)
             op, args = parameters(request)
             if op == "core.job":
-                from core_job_runner import settle_unified_job, unified_job_status
-                result = unified_job_status(stack, args["job_id"])
-                if result["job"]["status"] in ("pending", "running"):
+                from core_job_runner import missing_unified_job, settle_unified_job, unified_job_status
+                job_id = args["job_id"]
+
+                def lookup():
+                    try:
+                        return unified_job_status(stack, job_id)
+                    except FileNotFoundError:
+                        return {"job": None}
+
+                result = lookup()
+                if not result["job"] or result["job"]["status"] in ("pending", "running"):
                     try:
                         with m.deployment_lock():
-                            settle_unified_job(stack, args["job_id"])
+                            result = lookup()
+                            if not result["job"]:
+                                result = missing_unified_job(stack, job_id)
+                            elif result["job"]["status"] in ("pending", "running"):
+                                settle_unified_job(stack, job_id)
+                                result = unified_job_status(stack, job_id)
                     except m.Blocked:
                         pass
-                    result = unified_job_status(stack, args["job_id"])
+            elif op == "core.info":
+                result = self.core_info(stack, release, records)
             else:
                 with m.deployment_lock():
-                    stack, release, records = self.open_project(allow_core_pending=op in {"core.start", "core.info"})
+                    stack, release, records = self.open_project(allow_core_pending=op == "core.start")
                     if not peer_is_hub(pid, uid, gid, records["hub"]):
                         return
                     if op == "core.start":
                         from core_job_runner import queue_unified
                         result = queue_unified(self, stack, args)
-                    elif op == "core.info":
-                        from unified_core_manager import load_record
-                        pending = load_record(stack)["pending"]
-                        item = records.get("xray")
-                        active = item is not None and item["State"]["Status"] == "running"
-                        version = None
-                        running_release = release
-                        if item is not None:
-                            if pending and item["Config"]["Labels"][REVISION] == pending["target"]["revision"]:
-                                running_release = pending["target"]
-                            container = self.owned_xray(stack, running_release, item)
-                            if active:
-                                output = docker("exec", container, "xray", "version")
-                                version = re.match(r"Xray ([0-9]+\.[0-9]+\.[0-9]+)\b", output)
-                        enabled = not stack.xray_hold()
-                        result = {"active": active, "image": running_release["config"]["RO_XRAY_IMAGE"],
-                                  "image_id": running_release["images"]["xray"] if item is not None else "",
-                                  "version": version[1] if version else "", "architecture": "amd64",
-                                  "runtime": "docker", "maintenance_hold": not enabled,
-                                  "recovery_pending": bool(pending),
-                                  "may_prepare": enabled, "may_upgrade": enabled, "may_restart": enabled}
                     else:
                         result = self.handle(stack, release, records, request)
             response = {"ok": True, **result}
@@ -385,10 +470,22 @@ class Adapter:
 
         from core_job_runner import recover_unified
         try:
-            recover_unified(self)
+            if stack.journal.exists() or stack.journal.is_symlink():
+                recover_unified(self, startup=True)
         except (m.Blocked, OSError, ValueError, KeyError, TypeError,
-                subprocess.SubprocessError, sqlite3.Error):
-            print("Core recovery unavailable at startup; watchdog will retry", flush=True)
+                subprocess.SubprocessError, sqlite3.Error) as exc:
+            known_reasons = {
+                "Another Router Orchestrator operation is running": "deployment lock in use",
+                "Another legacy lifecycle operation is running": "legacy Xray lock in use",
+                "Stack release unavailable or pending": "Stack recovery required",
+                "Active stack env changed": "Stack environment mismatch",
+                "Pending HUB-only deployment": "HUB recovery pending",
+                "Pending transport transaction": "transport recovery pending",
+            }
+            reason = known_reasons.get(str(exc), type(exc).__name__)
+            if stack.xray_hold():
+                reason = "maintenance HOLD"
+            print(f"Core startup recovery deferred ({reason}); watchdog will retry", flush=True)
 
         if XrayState(stack).exists() and XrayState(stack).load().get("profile_pending"):
             try:
@@ -407,6 +504,20 @@ class Adapter:
                 if adapter.core_worker is not None and adapter.core_worker.poll() is not None:
                     adapter.core_worker = None
 
+        from unified_core_manager import check_catalog
+
+        interval = int(os.environ.get("RO_CORE_RELEASE_INTERVAL_SECONDS", "86400"))
+        m.require(60 <= interval <= 7 * 86400, "Invalid core release interval (60–604800 seconds)")
+
+        def release_checker():
+            while True:
+                try:
+                    check_catalog(stack, interval)
+                except (m.Blocked, OSError, ValueError, TypeError):
+                    print("Core release cache unavailable", flush=True)
+                time.sleep(30)
+
         with Server(socket_address(stack), Handler) as server:
+            threading.Thread(target=release_checker, daemon=True).start()
             server.serve_forever()
 

@@ -17,6 +17,11 @@ PAGES = (
 
 @unittest.skipUnless(shutil.which("node"), "Node.js is needed for JS syntax checks")
 class WebInterfaceJavaScriptTests(unittest.TestCase):
+    def test_core_job_ui(self):
+        result = subprocess.run(["node", "tests/test_xray_core_manager_ui.cjs"], cwd=ROOT,
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_management_pages_have_valid_javascript(self):
         for page in PAGES:
             with self.subTest(page=page.name):
@@ -52,14 +57,27 @@ class ManagementPageContractTests(unittest.TestCase):
         self.assertLess(source.index('<details class="advanced">'),source.index('name="router_uuid"'))
         self.assertIn("pilotPanel').hidden=!stageAvailable",source)
 
-    def test_core_release_error_does_not_replace_running_status(self):
-        source=(ROOT/"vps/static/xray-core-manager.html").read_text(encoding="utf-8")
-        start=source.index("async function refreshVersions()")
-        end=source.index("async function refresh()",start)
-        self.assertNotIn("info.textContent",source[start:end])
-        self.assertIn('releaseStatus',source[start:end])
-        self.assertIn("held=s.maintenance_hold!==false",source)
-        self.assertIn('id="maintenance"',source)
+    def test_core_permissions_and_release_errors(self):
+        source = (ROOT / "vps/static/xray-core-manager.html").read_text(encoding="utf-8")
+        start = source.index("async function refreshVersions()")
+        end = source.index("async function refresh()", start)
+        self.assertNotIn("info.textContent", source[start:end])
+        self.assertIn("releaseError=true", source[start:end])
+        self.assertIn("held=s.maintenance_hold!==false", source)
+        self.assertIn("capabilities.recovery_pending", source)
+        self.assertIn("capabilities['may_'+action]", source)
+        self.assertIn("allowed!==true", source)
+        self.assertIn("action==='stop'&&!confirm(t('disconnect'))", source)
+
+    def test_core_job_reloads_and_polling_cannot_resubmit(self):
+        source = (ROOT / "vps/static/xray-core-manager.html").read_text(encoding="utf-8")
+        self.assertEqual(source.count("method:'POST'"), 1)
+        self.assertIn("if(s.active_job&&!watching&&!sending)void watch(s.active_job.id)", source)
+        self.assertIn("void watch(id)", source)
+        self.assertIn("localStorage.getItem(receiptKey)", source)
+        self.assertIn("async function watch(id,", source)
+        self.assertIn("title.textContent", source)
+        self.assertNotIn("innerHTML", source)
 
 
 if __name__ == "__main__":

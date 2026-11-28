@@ -648,6 +648,8 @@ def run(args):
     if state.exists():
         state.baseline()
     m.require(not pending or action in {"recover", "status"}, "Pending stack transaction: run stack recover")
+    m.require(record.get("core_stopped") is None or action in {"status", "backup", "validate", "install-host-services"} or (action == "recover" and pending and pending.get("kind") == "core"),
+              "Xray is intentionally stopped; use Core Manager to start it")
     if not pending and current:
         m.require(current["config"] == stack.config, "Active env changed outside Docker Manager")
 

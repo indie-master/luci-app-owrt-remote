@@ -381,6 +381,7 @@ class TransactionTests(unittest.TestCase):
         self.state.config.write_bytes(self.baseline)
         self.state.config.chmod(0o640)
         self.release = {"revision": "revision", "images": {"xray": "sha256:" + "1" * 64}}
+        self.stack.save({"current": self.release, "pending": None})
         self.record = {
             "Image": self.release["images"]["xray"], "Id": "b" * 64, "Name": "/" + self.stack.name + "-xray",
             "HostConfig": {"NetworkMode": "host", "ReadonlyRootfs": True, "Privileged": False,
@@ -415,6 +416,13 @@ class TransactionTests(unittest.TestCase):
     def prepare(self):
         self.token = uuid.uuid4().hex
         return self.call("apply_config", router_id="demo", router=self.spec, transaction=self.token)
+
+    def test_intentional_stop_blocks_transport_and_restart_mutations(self):
+        self.stack.save({"current": self.release, "pending": None, "core_stopped": {}})
+        for op in ("restart", "transport.recover"):
+            with self.subTest(op=op), self.assertRaisesRegex(m.Blocked, "intentionally stopped"):
+                self.call(op)
+        self.adapter.restart.assert_not_called()
 
     def test_profile_publish_requires_approval_and_commits_matching_receipt(self):
         host = "lifecycle.example.invalid"

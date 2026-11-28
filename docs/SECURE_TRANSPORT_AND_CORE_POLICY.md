@@ -403,3 +403,39 @@ apply_belt.py on the already-active stack. The old runtime Xray has no TLS
 mount, so the eventual upgrade needs one planned Xray recreation while
 keeping the exact core image. Real live publication and hardware acceptance
 remain outstanding.
+
+## Server Core Manager on the unified Stack
+
+The adapter checks the public XTLS GitHub catalog every 24 hours. Set
+`RO_CORE_RELEASE_INTERVAL_SECONDS` in the root-managed adapter service
+environment to select 60–604800 seconds. The Stack-scoped cache preserves the
+last successful catalog and check time across adapter restarts and network
+failures. Stable is the default view. Testing adds published GitHub
+prereleases with numeric XTLS version tags. Preparation verifies the official
+GHCR digest, Linux amd64 platform, exact Xray version and active config.
+Installation requires an explicit Owner action.
+
+Stop requires two confirmations in the UI. The Stack journal records the
+intentional stop and the pre-stop channels. Start Xray before running a full
+Stack lifecycle operation. Start checks fresh heartbeat and
+the captured LuCI and SSH portals before clearing the stop state. An
+interrupted Start rolls back to stopped. HOLD takes precedence over both power
+operations and recovery.
+
+The journal receipt takes precedence over the worker's job file. History
+keeps up to 24 recent completed jobs for 12 hours, with the active job and the
+latest journal receipt preserved for recovery. The UI queries a submitted
+request ID after a lost response and restores active job progress on reload.
+An absent job is unresolved until the adapter checks again under the shared
+deployment lock and confirms that the ID can no longer be admitted. The UI
+refreshes Core capabilities before enabling actions again.
+
+New explicit request IDs are UUIDv7, using the adapter time returned by
+`core.info`. Admission accepts timestamps from the last five minutes, with at
+most 30 seconds of future skew. The job file binds the ID to the operation
+before the worker starts. Live IDs survive history eviction, with admission
+capped at 256 timestamped job files. The adapter persists an expiry cutoff
+before evicting a replay record or confirming terminal absence. The cutoff
+survives restart and prevents reopening expired IDs after clock rollback.
+Existing jobs with older IDs remain readable and deduplicated while present.
+Internal IPC calls without a request ID retain their existing behavior.

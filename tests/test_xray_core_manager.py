@@ -67,13 +67,15 @@ class CoreManagerTests(unittest.TestCase):
     def test_release_pages_are_bounded_and_prereleases_skipped(self):
         class Response:
             status=200
-            def __init__(self,items): self.items=items
+            def __init__(self,items,page): self.items,self.page=items,page
             def __enter__(self): return self
             def __exit__(self,*args): pass
-            def read(self,size): return json.dumps(self.items).encode()
+            def geturl(self): return releases.RELEASES + "&page=" + str(self.page)
+            def read(self,size):
+                return json.dumps([dict(item, published_at="2026-11-01T00:00:00Z") for item in self.items]).encode()
         first=[{"tag_name":f"v26.11.{i}","draft":False,"prerelease":True} for i in range(10)]
         second=[{"tag_name":"v26.7.28","draft":False,"prerelease":False}]
-        with patch.object(releases.urllib.request,"urlopen",side_effect=[Response(first),Response(second)]) as fetch:
+        with patch.object(releases.urllib.request,"urlopen",side_effect=[Response(first,1),Response(second,2)]) as fetch:
             self.assertEqual(releases.stable_release_tags(),["v26.7.28"])
             self.assertEqual(fetch.call_count,2)
             self.assertIn("per_page=10&page=2",fetch.call_args.args[0].full_url)
@@ -92,14 +94,20 @@ class CoreManagerTests(unittest.TestCase):
             {"tag_name": "v26.6.27", "prerelease": False, "draft": True},
             {"tag_name": "bad-name", "prerelease": False, "draft": False},
         ]
+        entries += [{"tag_name": tag, "draft": False, "prerelease": False}
+                    for tag in ("v26.9.0", "v26.10.0")]
         class FakeResponse:
             status = 200
             def __enter__(self): return self
             def __exit__(self, *args): pass
-            def read(self, size): return json.dumps(entries).encode()
+            def geturl(self): return releases.RELEASES + "&page=1"
+            def read(self, size):
+                return json.dumps([dict(item, published_at="2026-11-01T00:00:00Z") for item in entries]).encode()
         with patch.object(releases.urllib.request, "urlopen",
                           return_value=FakeResponse()):
-            self.assertEqual(releases.stable_release_tags(), ["v26.7.28"])
+            self.assertEqual(releases.stable_release_tags(), ["v26.10.0", "v26.9.0", "v26.7.28"])
+            self.assertEqual([entry["version"] for entry in releases.release_catalog()],
+                             ["v26.11.9", "v26.10.0", "v26.9.0", "v26.7.28"])
 
     def test_core_mutation_rejects_untrusted_payload_before_process_launch(self):
         adapter = host.Adapter(allow_apply=True, allow_restart=True)

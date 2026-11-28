@@ -27,40 +27,47 @@ def require(ok, reason):
         raise RuntimeError(reason)
 
 
-def stable_release_tags():
-    # Bound each page independently: release documents can contain large
-    # asset lists. Fetch only as many pages as needed for the stable choices.
-    tags = []
+def version_key(tag):
+    require(isinstance(tag, str) and VERSION.fullmatch(tag), "Invalid Xray version")
+    return tuple(map(int, tag[1:].split(".")))
+
+
+def release_catalog():
+    entries = {}
     for page in range(1, 4):
         request = urllib.request.Request(
             RELEASES + "&page=" + str(page),
             headers={"Accept": "application/vnd.github+json",
                      "User-Agent": "Router-Orchestrator-release-checker"})
-        try:
-            with urllib.request.urlopen(request, timeout=8) as response:
-                require(response.status == 200, "GitHub releases unavailable")
-                raw = response.read(MAX_BYTES + 1)
-                require(len(raw) <= MAX_BYTES, "GitHub release page exceeds limit")
-        except urllib.error.HTTPError as exc:
-            if exc.code in (403, 429):
-                raise RuntimeError("GitHub API denied request or rate limit reached (HTTP "+str(exc.code)+")") from None
-            raise RuntimeError("GitHub release API HTTP "+str(exc.code)) from None
-        except (urllib.error.URLError, TimeoutError, OSError):
-            raise RuntimeError("GitHub release API connection failed or timed out") from None
-        try:
-            items = json.loads(raw)
-        except (ValueError, UnicodeError):
-            raise RuntimeError("GitHub release API returned invalid JSON") from None
-        require(isinstance(items, list), "invalid releases document")
+        with urllib.request.urlopen(request, timeout=8) as response:
+            require(response.status == 200 and response.geturl() == request.full_url,
+                    "GitHub releases unavailable")
+            raw = response.read(MAX_BYTES + 1)
+            require(len(raw) <= MAX_BYTES, "GitHub release page exceeds limit")
+        items = json.loads(raw)
+        require(isinstance(items, list) and len(items) <= 10, "Invalid releases document")
         for item in items:
-            if (isinstance(item,dict) and not item.get("draft") and not item.get("prerelease")
-                    and isinstance(item.get("tag_name"),str) and VERSION.fullmatch(item["tag_name"])
-                    and item["tag_name"] not in tags):
-                tags.append(item["tag_name"])
-        if len(items)<10 or len(tags)>=8:
+            if not isinstance(item, dict) or item.get("draft") is not False:
+                continue
+            tag, date, testing = (item.get(key) for key in ("tag_name", "published_at", "prerelease"))
+            if (isinstance(tag, str) and VERSION.fullmatch(tag) and type(testing) is bool and
+                    isinstance(date, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", date)):
+                entries.setdefault(tag, {"version": tag, "published_at": date, "testing": testing})
+        if len(items) < 10:
             break
-    require(tags,"no stable releases in reviewed GitHub pages")
-    return tags
+    require(any(not item["testing"] for item in entries.values()), "No published stable releases")
+    return sorted(entries.values(), key=lambda item: version_key(item["version"]), reverse=True)
+
+
+def stable_release_tags():
+    try:
+        return [item["version"] for item in release_catalog() if not item["testing"]]
+    except urllib.error.HTTPError as exc:
+        if exc.code in (403, 429):
+            raise RuntimeError(f"GitHub API denied request or rate limit reached (HTTP {exc.code})") from None
+        raise RuntimeError(f"GitHub release API HTTP {exc.code}") from None
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("GitHub release lookup unavailable") from exc
 
 
 def command(*args, timeout=180):
@@ -75,15 +82,16 @@ def prepare(version):
     raise RuntimeError("Core preparation requires a managed unified Docker stack")
 
 
-def prepare_candidate(version, lifecycle, *, staged=None):
-    tags = stable_release_tags()
-    require(version in tags, "requested version is not a published stable GitHub release")
+def prepare_candidate(version, lifecycle, *, staged=None, tags=None, testing=False):
+    if tags is None:
+        tags = stable_release_tags()
+    require(version in tags, "requested version is not a published GitHub release in the selected channel")
     tag = version[1:]
     official = REGISTRY + ":" + tag
     local = "router-orchestrator-xray:" + tag
     pulled = command("docker", "pull", "--platform", "linux/amd64", official,
                      timeout=240)
-    require(pulled.returncode == 0, "official OCI image unavailable for stable tag")
+    require(pulled.returncode == 0, "official OCI image unavailable for release tag")
     details = command("docker", "image", "inspect", official)
     require(details.returncode == 0, "official image inspection failed")
     metadata, = json.loads(details.stdout)
@@ -120,10 +128,11 @@ def prepare_candidate(version, lifecycle, *, staged=None):
     destination = staged / (tag + ".json")
     document = {"version": version, "image": local, "image_id": digest,
                 "official_image": official, "official_digest_ref": pinned, "validation": "config-only",
-                "live_routers_verified": False}
+                "live_routers_verified": False, "testing": testing}
     lifecycle.atomic(destination, (json.dumps(document, indent=2) + "\n").encode())
     print(json.dumps(document, indent=2))
     print("CANDIDATE PREPARED: do not treat config-only validation as live router acceptance")
+    return document
 
 
 def main():

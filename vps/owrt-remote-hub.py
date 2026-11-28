@@ -4833,7 +4833,7 @@ def unified_xray_request(op, **payload):
     import struct
 
     port = int(os.environ["OWRT_REMOTE_PORT"])
-    response_limit = 256 * 1024 if op == "transport.list" else 8192
+    response_limit = 256 * 1024 if op in {"transport.list", "core.info"} else 8192
     data = (json.dumps({"op": op, **payload}, allow_nan=False) + "\n").encode()
     if len(data) > 8192:
         raise ValueError("Invalid Xray request size")
@@ -19618,8 +19618,13 @@ exit 127
             if not self.require_owner(json_mode=True):
                 return
             try:
-                from xray_releases import stable_release_tags
-                self.send_json(200, {"ok": True, "versions": stable_release_tags()})
+                if unified_xray_enabled():
+                    catalog = core_adapter_request("xray.core.info")
+                    versions = [entry["version"] for entry in catalog["releases"] if not entry["testing"]]
+                else:
+                    from xray_releases import stable_release_tags
+                    versions = stable_release_tags()
+                self.send_json(200, {"ok": True, "versions": versions})
             except RuntimeError as exc:
                 self.send_json(503, {"ok": False, "error": str(exc)[:160]})
             except Exception:
@@ -20486,18 +20491,23 @@ exit 127
                 return
             token = self.headers.get("X-Core-Action-CSRF", "")
             if not secrets.compare_digest(token, XRAY_CORE_ACTION_CSRF):
-                self.send_json(403, {"ok": False, "error": "invalid CSRF"})
+                self.send_json(403, {"ok": False, "error": "invalid CSRF", "request_state": "rejected"})
                 return
             if self.headers.get("Origin") and self.headers["Origin"] != self.request_origin():
-                self.send_json(403, {"ok": False, "error": "invalid origin"})
+                self.send_json(403, {"ok": False, "error": "invalid origin", "request_state": "rejected"})
                 return
             try:
                 payload = self.read_payload()
-                self.send_json(200, core_adapter_request(
-                    "xray.core.start",
-                    {"action": payload.get("action"), "version": payload.get("version") or "",
-                     "confirmed": payload.get("confirmed") is True},
-                ))
+                args = {"action": payload.get("action"), "version": payload.get("version") or "",
+                        "confirmed": payload.get("confirmed") is True}
+                if "request_id" in payload:
+                    if not unified_xray_enabled():
+                        self.send_json(409, {"ok": False, "error": "Unified Xray control is disabled",
+                                             "request_state": "rejected"})
+                        return
+                    args.update(channel=payload.get("channel", "stable"), request_id=payload["request_id"],
+                                confirm_disconnect=payload.get("confirm_disconnect") is True)
+                self.send_json(200, core_adapter_request("xray.core.start", args))
             except Exception as exc:
                 self.send_json(400, {"ok": False, "error": str(exc)[:160]})
             return

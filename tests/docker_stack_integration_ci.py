@@ -1136,10 +1136,16 @@ def test_core_restart(stack, project, profile_id):
         heartbeat_marker = stack.state / ".ci-core-restored"
         resources.callback(heartbeat_marker.unlink, missing_ok=True)
 
-        def run_core_job(action, version="", *, expected="success"):
+        def run_core_job(action, version="", *, expected="success", disconnect=False):
             hub_check(project, f"""
 with check('core-lifecycle', '{action}-{expected}-submit'):
-    job = ipc('core.start', action={action!r}, version={version!r}, confirmed=True)
+    from uuid import UUID, uuid4
+    timestamp = ipc('core.info')['request_time_ms']
+    request_id = str(UUID(int=(timestamp << 80) | (7 << 76) | (2 << 62) | (uuid4().int & ((1 << 62) - 1))))
+    args = dict(action={action!r}, version={version!r}, confirmed=True, request_id=request_id,
+                channel='stable', confirm_disconnect={disconnect!r})
+    job = ipc('core.start', **args)
+    assert job['job_id'] == args['request_id']
     assert job['job_id']
 with check('core-lifecycle', '{action}-{expected}-and-fleet-recovery'):
     deadline = time.monotonic() + 175
@@ -1174,6 +1180,8 @@ with check('core-lifecycle', '{action}-{expected}-and-fleet-recovery'):
                     assert time.monotonic() < deadline, "Core worker did not release its lock"
                     time.sleep(0.1)
 
+        control = resources.enter_context(contextlib.ExitStack())
+        control.enter_context(adapter_process(stack))
         run_core_job("restart")
         after = stack.inspect(release)
         assert before["xray"]["State"]["StartedAt"] != after["xray"]["State"]["StartedAt"]
@@ -1194,6 +1202,42 @@ with check('core-lifecycle', '{action}-{expected}-and-fleet-recovery'):
             job = unified_directory(stack) / (record["core_receipt"]["id"] + ".json")
             assert json.loads(job.read_text())["status"] == status
             return record["current"]
+
+        hub_check(project, """
+with check('core-lifecycle', 'stop-requires-disconnect-confirmation'):
+    try:
+        ipc('core.start', action='stop', version='', confirmed=True)
+    except RuntimeError as error:
+        assert str(error) == 'Xray adapter rejected the operation'
+    else:
+        fail('error=unexpected_success')
+""")
+        run_core_job("stop", disconnect=True)
+        committed("success")
+        stopped = stack.inspect(release)
+        assert stopped["xray"]["Id"] == after["xray"]["Id"]
+        assert stopped["xray"]["State"]["Status"] == "exited"
+        assert_unchanged_services(stopped)
+        control.close()
+        from core_job_runner import recover_unified
+        recover_unified(Adapter(stack.path))
+        control.enter_context(adapter_process(stack))
+        hub_check(project, """
+with check('core-lifecycle', 'intentional-stop-survives-adapter-restart'):
+    info = ipc('core.info')
+    assert info['intentionally_stopped'] and not info['active']
+    assert info['may_start'] and not info['may_restart']
+    assert any(job['action'] == 'stop' and job['status'] == 'success' for job in info['history'])
+""")
+        assert stack.inspect(release)["xray"]["State"]["Status"] == "exited"
+        assert json.loads(stack.journal.read_text())["core_stopped"]
+        run_core_job("start")
+        committed("success")
+        resumed = stack.inspect(release)
+        assert resumed["xray"]["Id"] == stopped["xray"]["Id"]
+        assert resumed["xray"]["State"]["Status"] == "running"
+        assert_unchanged_services(resumed)
+        assert json.loads(stack.journal.read_text())["core_stopped"] is None
 
         assert_unchanged_services(after)
         alternative, version = core_candidate(os.environ)
@@ -1216,7 +1260,7 @@ with check('core-lifecycle', '{action}-{expected}-and-fleet-recovery'):
         assert items["xray"]["Id"] != after["xray"]["Id"]
         assert items["xray"]["Image"] == candidate_id
         assert_unchanged_services(items)
-        run_core_job("rollback")
+        run_core_job("rollback", release["images"]["xray"])
         restored = committed("success")
         items = stack.inspect(restored)
         assert items["xray"]["Image"] == release["images"]["xray"]
@@ -1429,8 +1473,9 @@ with check('profile-assignment', 'transport-task-replay'):
     request(200, 'POST', agent_task, ack, bearer=token, https=True)
     assert json.loads(request(200, 'POST', agent_task, claim, bearer=token, https=True))['task'] is None
 """)
-        with adapter_check("core-lifecycle", "fixture"):
-            test_core_restart(stack, project, name)
+    with adapter_check("core-lifecycle", "fixture"):
+        test_core_restart(stack, project, name)
+    with adapter_process(stack):
         hub_check(project, """
 with check('profile-assignment', 'remove-fixture-assignment'):
     assert ipc('transport.unassign', router_id='ci-router', confirmed=True)['applied']

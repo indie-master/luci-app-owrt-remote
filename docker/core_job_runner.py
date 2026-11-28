@@ -22,6 +22,12 @@ LOCK = ROOT / "data" / "core-jobs.lock"
 SCRIPTS = ROOT / "src" / "docker"
 VERSION_RE = re.compile(r"^v[0-9]{1,4}\.[0-9]{1,3}\.[0-9]{1,3}$")
 ACTIONS = ("prepare", "upgrade", "restart", "rollback")
+UNIFIED_ACTIONS = (*ACTIONS, "downgrade", "start", "stop")
+HISTORY_LIMIT = 24
+HISTORY_SECONDS = 12 * 3600
+REQUEST_TTL_MS = 5 * 60 * 1000
+REQUEST_FUTURE_MS = 30 * 1000
+REQUEST_LIMIT = 256
 
 
 def require(ok, message):
@@ -122,6 +128,57 @@ def unified_directory(stack):
     return stack.path.parent / (".core-jobs-" + stack.name)
 
 
+def request_timestamp(job_id):
+    parsed = uuid.UUID(checked_job_id(job_id))
+    return parsed.int >> 80 if parsed.version == 7 else None
+
+
+def request_cutoff(stack):
+    from unified_xray_state import read_private
+
+    try:
+        cutoff = json.loads(read_private(unified_directory(stack) / ".request-cutoff", 128))["cutoff_ms"]
+        require(type(cutoff) is int and cutoff >= 0, "Invalid core request cutoff")
+        return cutoff
+    except FileNotFoundError:
+        return -1
+
+
+def ensure_unified_directory(stack):
+    from stack_runtime import protected
+
+    directory = unified_directory(stack)
+    directory.mkdir(mode=0o700, exist_ok=True)
+    require(protected(directory).is_dir() and not directory.stat().st_mode & 0o077,
+            "Unsafe core-job directory")
+    fd = os.open(directory.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return directory
+
+
+def persist_request_cutoff(stack, cutoff):
+    # The caller holds deployment_lock. Persist expiry before discarding its admission record.
+    if cutoff > request_cutoff(stack):
+        update(ensure_unified_directory(stack) / ".request-cutoff", {"cutoff_ms": cutoff})
+
+
+def missing_unified_job(stack, job_id):
+    """Called under deployment_lock after a second lookup."""
+    timestamp = request_timestamp(job_id)
+    if timestamp is None:
+        return {"job": None, "request_state": "closed"}
+    if timestamp <= request_cutoff(stack):
+        return {"job": None, "request_state": "closed"}
+    cutoff = int(time.time() * 1000) - REQUEST_TTL_MS
+    if timestamp <= cutoff:
+        persist_request_cutoff(stack, cutoff)
+        return {"job": None, "request_state": "closed"}
+    return {"job": None, "request_state": "unknown"}
+
+
 def read_unified_job(stack, job_id):
     from unified_xray_state import read_private
 
@@ -139,7 +196,10 @@ def job_with_receipt(job, record):
         job = dict(job, status="running")
         job.pop("finished_unix", None)
     elif receipt.get("id") == job["id"]:
+        details = record.get("core_result", {})
         job = dict(job, status=receipt["status"])
+        if details.get("id") == job["id"]:
+            job.update({key: value for key, value in details.items() if key != "id"})
     return job
 
 
@@ -162,10 +222,11 @@ def settle_unified_job(stack, job_id, *, record=None):
         return
     path, persisted = read_unified_job(stack, job_id)
     job = job_with_receipt(persisted, record)
-    if persisted["status"] in ("pending", "running") or persisted["status"] != job["status"]:
+    if persisted["status"] in ("pending", "running") or persisted != job:
         if job["status"] in ("pending", "running"):
             job.update(status="failed", error="Core job interrupted")
-        update(path, dict(job, finished_unix=int(time.time())))
+        job.setdefault("finished_unix", int(time.time()))
+        update(path, job)
 
 
 def settle_unified_jobs(stack):
@@ -182,7 +243,46 @@ def settle_unified_jobs(stack):
         settle_unified_job(stack, path.stem, record=record)
 
 
-def recover_unified(adapter):
+def unified_history(stack, record):
+    from stack_runtime import protected
+
+    directory = unified_directory(stack)
+    if not directory.exists() and not directory.is_symlink():
+        return []
+    require(protected(directory).is_dir() and not directory.stat().st_mode & 0o077,
+            "Unsafe core-job directory")
+    jobs = []
+    for path in directory.glob("*.json"):
+        try:
+            _, job = read_unified_job(stack, path.stem)
+        except FileNotFoundError:
+            continue  # The watchdog may expire completed entries during a read.
+        jobs.append(job_with_receipt(job, record))
+    return sorted(jobs, key=lambda job: (job.get("created_unix", 0), job["id"]), reverse=True)
+
+
+def retain_history(stack, record):
+    # Admission records survive the display limit while their IDs can still execute.
+    finished = [job for job in unified_history(stack, record) if job["status"] in {"success", "failed"}]
+    cutoff = time.time() - HISTORY_SECONDS
+    replay_cutoff = max(request_cutoff(stack), int(time.time() * 1000) - REQUEST_TTL_MS) if finished else -1
+    cutoff_persisted = False
+    for index, job in enumerate(finished):
+        if index < HISTORY_LIMIT and job.get("finished_unix", 0) >= cutoff:
+            continue
+        if job["id"] == record.get("core_receipt", {}).get("id"):
+            continue
+        timestamp = request_timestamp(job["id"])
+        if timestamp is not None:
+            if timestamp > replay_cutoff:
+                continue
+            if not cutoff_persisted:
+                persist_request_cutoff(stack, replay_cutoff)
+                cutoff_persisted = True
+        (unified_directory(stack) / (job["id"] + ".json")).unlink(missing_ok=True)
+
+
+def recover_unified(adapter, *, startup=False):
     """Reconcile abandoned jobs while no deployment or legacy worker can act."""
     import manager as m
     from unified_core_manager import CoreManager, legacy_exclusion, load_record
@@ -193,9 +293,10 @@ def recover_unified(adapter):
         record = load_record(stack)
         if record["pending"] is not None:
             core.recover(stack, record)
-        else:
+        elif not startup and record.get("core_stopped") is None:
             core.guard(stack)
         settle_unified_jobs(stack)
+        retain_history(stack, load_record(stack))
 
 
 def queue_unified(adapter, stack, args):
@@ -204,21 +305,56 @@ def queue_unified(adapter, stack, args):
 
     fd, = m.inherited_lock()
     action, version = args["action"], args["version"]
-    command_for(action, version)
-    require(isinstance(version, str) and type(args["confirmed"]) is bool and
-            (action == "prepare" or args["confirmed"]), "Invalid core confirmation or version")
+    channel = args.get("channel", "stable")
+    require(action in UNIFIED_ACTIONS and isinstance(version, str) and
+            channel in ("stable", "testing"), "Invalid core action, version or channel")
+    if action in ("prepare", "upgrade", "downgrade"):
+        require(VERSION_RE.fullmatch(version), "Invalid core version")
+    elif action == "rollback":
+        require(not version or re.fullmatch(r"sha256:[a-f0-9]{64}", version), "Invalid rollback selection")
+    else:
+        require(not version, "Unexpected version")
+    require(type(args["confirmed"]) is bool and (action == "prepare" or args["confirmed"]) and
+            (action != "stop" or args.get("confirm_disconnect") is True), "Missing core confirmation")
+    request_id = args.get("request_id")
+    confirmation = {"confirmed": args["confirmed"], "confirm_disconnect": args.get("confirm_disconnect") is True}
+    if "request_id" in args:
+        checked_job_id(request_id)
+        try:
+            _, previous = read_unified_job(stack, request_id)
+        except FileNotFoundError:
+            pass
+        else:
+            require((previous["action"], previous["version"], previous.get("channel")) ==
+                    (action, version, channel) and previous.get("confirmation", confirmation) == confirmation,
+                    "Core request ID already used")
+            previous = job_with_receipt(previous, load_record(stack))
+            return {"job_id": request_id, "status": previous["status"], "action": action}
+        timestamp = request_timestamp(request_id)
+        now = int(time.time() * 1000)
+        require(timestamp is not None and timestamp <= now + REQUEST_FUTURE_MS,
+                "Invalid core request timestamp")
+        require(missing_unified_job(stack, request_id)["request_state"] != "closed",
+                "Expired core request ID")
     CoreManager(adapter).guard(stack)
     record = load_record(stack)
     require(record["pending"] is None, "Pending stack transaction")
     settle_unified_jobs(stack)
-    directory = unified_directory(stack)
-    directory.mkdir(mode=0o700, exist_ok=True)
-    from stack_runtime import protected
-    require(protected(directory).is_dir() and not directory.stat().st_mode & 0o077,
-            "Unsafe core-job directory")
-    job_id = str(uuid.uuid4())
+    directory = ensure_unified_directory(stack)
+    stopped = record.get("core_stopped") is not None
+    require(not stopped or action == "start", "Xray is intentionally stopped")
+    retain_history(stack, record)
+    if request_id is not None:
+        require(sum(request_timestamp(path.stem) is not None for path in directory.glob("*.json"))
+                < REQUEST_LIMIT, "Core request capacity reached")
+        # Validation and guards may take time. Check again at admission.
+        require(missing_unified_job(stack, request_id)["request_state"] != "closed",
+                "Expired core request ID")
+    job_id = request_id or str(uuid.uuid4())
     job = {"id": job_id, "status": "pending", "action": action,
-           "version": version, "created_unix": int(time.time())}
+           "version": version, "channel": channel, "request_id": request_id, "created_unix": int(time.time())}
+    if request_id is not None:
+        job["confirmation"] = confirmation
     path = directory / (job_id + ".json")
     update(path, job)
     try:
@@ -227,7 +363,7 @@ def queue_unified(adapter, stack, args):
             cwd=m.ROOT, pass_fds=(fd,), start_new_session=True,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError:
-        update(path, dict(job, status="failed", error="Core worker did not start"))
+        update(path, dict(job, status="failed", error="Core worker did not start", finished_unix=int(time.time())))
         raise
     return {"job_id": job_id, "status": "pending", "action": action}
 
@@ -251,7 +387,10 @@ def run_unified(env, job_id, fd, lock_path):
         job = unified_job_status(stack, job_id)["job"]
         require(job["status"] == "pending", "Job already attempted")
         path = unified_directory(stack) / (job_id + ".json")
-        job.update(status="running", started_unix=int(time.time()))
+        source = load_record(stack)["current"]
+        image = source["config"]["RO_XRAY_IMAGE"]
+        job.update(status="running", started_unix=int(time.time()), previous_image=image,
+                   previous_image_id=source["images"]["xray"])
         update(path, job)
         try:
             with legacy_exclusion():
@@ -268,9 +407,21 @@ def run_unified(env, job_id, fd, lock_path):
                 return 1
             receipt = record.get("core_receipt", {})
             status = receipt["status"] if receipt.get("id") == job_id else "failed"
-            job.update(status=status, error=str(exc)[:160] if isinstance(exc, m.Blocked) else
-                       "Core operation failed; inspect the stack journal")
-        update(path, dict(job, finished_unix=int(time.time())))
+            safe_reasons = {"Current Xray is unavailable", "No previous verified core",
+                            "Selected version does not match the upgrade or downgrade action",
+                            "Candidate image identity or stack material mismatch",
+                            "Xray maintenance HOLD is active",
+                            "requested version is not a published GitHub release in the selected channel",
+                            "official OCI image unavailable for release tag",
+                            "official image version does not match selected release",
+                            "unexpected image platform or digest"}
+            if status == "failed":
+                reason = str(exc) if str(exc) in safe_reasons else "Core operation failed before verification"
+                job.update(error=reason)
+            job.update(status=status)
+        job = job_with_receipt(job, load_record(stack))
+        job.setdefault("finished_unix", int(time.time()))
+        update(path, job)
         return 0 if job["status"] == "success" else 1
     finally:
         m.LOCK_FD.reset(token)
