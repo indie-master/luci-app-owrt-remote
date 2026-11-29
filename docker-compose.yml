@@ -25,7 +25,7 @@ services:
         source: ${RO_STATE_DIR:?Set RO_STATE_DIR in .env}
         target: /var/lib/owrt-remote
     tmpfs:
-      - /tmp:rw,nosuid,nodev,size=64m
+      - /tmp:rw,nosuid,nodev,size=160m
       - /run:rw,nosuid,nodev,size=8m
     healthcheck:
       test: ["CMD", "python", "-c", "import json,os,urllib.request; p=os.environ['OWRT_REMOTE_PORT']; d=json.load(urllib.request.urlopen('http://127.0.0.1:'+p+'/health',timeout=3)); assert d.get('ok') is True"]

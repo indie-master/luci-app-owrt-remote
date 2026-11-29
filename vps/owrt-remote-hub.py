@@ -32,6 +32,8 @@ import tarfile
 import tempfile
 import threading
 import time
+import zipfile
+import zlib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -3547,6 +3549,22 @@ def init_db(conn):
         conn.execute("""create table if not exists transport_router_receipt (
             router_id text not null, task_id text not null, target text not null, state text not null,
             primary key(router_id, task_id))""")
+        conn.execute("""create table if not exists router_core_task (
+            request_id text primary key, router_id text not null, action text not null,
+            version text, channel text, digest text, state text not null,
+            expires integer not null, claimed integer not null default 0,
+            receipt_seq integer not null default 0, receipt_state text)""")
+        ensure_column(conn, "router_core_task", "finished", "integer")
+        ensure_column(conn, "router_core_task", "receipt_binding", "text")
+        ensure_column(conn, "router_core_task", "admission_version", "integer not null default 1")
+        conn.execute("""create table if not exists router_core_task_legacy_tombstone (
+            request_id text primary key)""")
+        conn.execute("""create table if not exists router_core_task_cutoff (
+            singleton integer primary key check (singleton=1), cutoff_ms integer not null)""")
+        conn.execute("""create index if not exists router_core_task_router
+            on router_core_task(router_id, state)""")
+        conn.execute("""create unique index if not exists router_core_task_active
+            on router_core_task(router_id) where state not in ('committed','rolled_back','failed')""")
         conn.execute("update transport_router_task set state='failed' where target is null and state='queued'")
     conn.execute(
         """
@@ -3740,6 +3758,91 @@ def list_router_rows(conn):
     ).fetchall()
 
 
+def router_core_trial(value, router_id):
+    if (not isinstance(value, dict) or set(value) != {"id", "operation", "generation", "sha256"}
+            or value["id"] != router_id
+            or not isinstance(value["operation"], str)
+            or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value["operation"])
+            or type(value["generation"]) is not int or not 0 < value["generation"] < 10**12
+            or not isinstance(value["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", value["sha256"])):
+        return None
+    return value
+
+
+def router_core_inventory(value):
+    """Serialize descriptive Core inventory without granting task capability."""
+    if not isinstance(value, dict) or type(value.get("schema")) is not int or value["schema"] != 1:
+        return {"capability": "unsupported", "available_versions": []}
+    capability = "local-preparation" if value.get("capability") == "local-preparation" else "inventory-only"
+    result = {"schema": 1, "capability": capability, "available_versions": []}
+    for key in ("machine", "openwrt_release", "openwrt_arch", "kernel"):
+        item = value.get(key)
+        if isinstance(item, str) and re.fullmatch(r"[a-zA-Z0-9_.+-]{0,64}", item):
+            result[key] = item
+    version = value.get("version")
+    if isinstance(version, str) and re.fullmatch(r"[0-9]{1,4}\.[0-9]{1,3}\.[0-9]{1,3}", version):
+        result["version"] = version
+    for key, allowed in (
+        ("local_preparation", ("worker-unavailable", "active-instance-unverified",
+                               "cpu-abi-unverified", "persistent-storage-unavailable", "checks-required",
+                               "dependencies-unavailable", "secure-transport-required",
+                               "individual-identity-required", "resources-insufficient")),
+        ("state", ("running", "stopped", "unknown")),
+        ("binary_source", ("missing", "agent-pin", "agent-runtime", "external")),
+        ("transport", ("tcp", "tcp-tls", "ws", "reality-tcp", "xhttp", "grpc", "reality-xhttp", "reality-grpc")),
+    ):
+        if value.get(key) in allowed:
+            result[key] = value[key]
+    for key in ("ram_available_kib", "flash_available_kib", "scratch_available_kib"):
+        item = value.get(key)
+        if type(item) is int and 0 <= item <= 2**40:
+            result[key] = item
+    features = value.get("cpu_features")
+    if (isinstance(features, str) and re.fullmatch(r"[a-z0-9 -]{0,64}", features)
+            and set(features.split()) <= {"mips-fpu", "sse2", "vfp", "vfpv3", "vfpv3d16", "vfpv4"}):
+        result["cpu_features"] = features
+    elf = value.get("userspace_elf")
+    if (isinstance(elf, dict) and type(elf.get("class")) is int and elf["class"] in (32, 64)
+            and elf.get("endian") in ("little", "big")
+            and type(elf.get("machine")) is int and 0 <= elf["machine"] <= 65535
+            and type(elf.get("flags")) is int and 0 <= elf["flags"] <= 2**32 - 1
+            and elf.get("float_abi") in ("unknown", "soft", "hard", "hard-double", "single", "double", "quad")):
+        result["userspace_elf"] = {key: elf[key] for key in
+                                   ("class", "endian", "machine", "flags", "float_abi")}
+    if value.get("core_manager") is True:
+        if type(value.get("task_protocol")) is int and value["task_protocol"] in (1, 2):
+            result["task_protocol"] = value["task_protocol"]
+        result["core_manager"] = True
+        retained = value.get("retained_rollbacks")
+        if isinstance(retained, list):
+            result["retained_rollbacks"] = [
+                {"version": item["version"], "digest": item["digest"]}
+                for item in retained[:2] if isinstance(item, dict)
+                and core_task_token(item.get("version"), r"v[0-9]{1,4}\.[0-9]{1,3}\.[0-9]{1,3}")
+                and core_task_token(item.get("digest"), r"[0-9a-f]{64}")
+            ]
+        transaction = value.get("core_transaction")
+        if isinstance(transaction, dict) and transaction.get("phase") in (
+                "idle", "blocked", "SWITCHING", "TRIAL", "RESTORING", "COMMITTED", "ROLLED_BACK"):
+            result["core_transaction"] = {"phase": transaction["phase"]}
+            generation = transaction.get("generation")
+            if type(generation) is int and 0 < generation < 10**12:
+                result["core_transaction"]["generation"] = generation
+            operation = transaction.get("operation")
+            if isinstance(operation, str) and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", operation):
+                result["core_transaction"]["operation"] = operation
+            digest = transaction.get("target_sha256")
+            if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest):
+                result["core_transaction"]["target_sha256"] = digest
+            reason = transaction.get("reason")
+            if reason in ("pending", "accepted", "boot", "timeout", "interrupted", "failed", "manual"):
+                result["core_transaction"]["reason"] = reason
+            if (transaction["phase"] in ("RESTORING", "ROLLED_BACK")
+                    and transaction.get("remote_channels") == "unverified"):
+                result["core_transaction"]["remote_channels"] = "unverified"
+    return result
+
+
 def row_to_router(row):
     data = dict(row)
     try:
@@ -3776,6 +3879,7 @@ def row_to_router(row):
     service_enabled = str(status.get("service") or "").lower() != "disabled"
     online = bool(last_seen and now_ts() - int(last_seen) <= router_online_timeout(status))
     data["status"] = status
+    data["core_inventory"] = router_core_inventory(status.get("core_inventory"))
     data["service_enabled"] = service_enabled
     data["online"] = online
     data["last_seen_iso"] = iso_time(last_seen)
@@ -4237,6 +4341,29 @@ def upsert_router(conn, values, *, commit=True):
     return get_router(conn, router_id)
 
 
+ROUTER_CORE_TRANSPORTS = frozenset(("tcp-tls", "ws", "xhttp", "grpc", "reality-tcp",
+                                    "reality-xhttp", "reality-grpc"))
+ROUTER_CORE_GRANT_KEY = secrets.token_bytes(32)
+
+
+def router_core_grant(router_id, platform, manifest, expires):
+    data = [router_id, platform, manifest["version"], manifest["channel"], manifest["architecture"],
+            manifest["archive_sha256"], manifest["xray"]["sha256"], expires]
+    return hmac.new(ROUTER_CORE_GRANT_KEY, json.dumps(data, sort_keys=True).encode(), hashlib.sha256).hexdigest()
+
+
+def router_core_platform(row, request):
+    if (row["vps_transport"] != "ws" or row["vps_allow_legacy"]
+            or not 0 <= now_ts() - int(row["last_seen"] or 0) <= 90):
+        raise ValueError("secure router heartbeat required")
+    inventory = router_core_inventory(json.loads(row["status_json"])["core_inventory"])
+    if (inventory.get("transport") not in ROUTER_CORE_TRANSPORTS or inventory.get("state") != "running"
+            or any(request[key] != inventory.get(key) for key in
+                   ("machine", "openwrt_arch", "openwrt_release", "userspace_elf"))):
+        raise ValueError("router platform or transport mismatch")
+    return {key: inventory[key] for key in ("machine", "openwrt_arch", "openwrt_release", "userspace_elf")}
+
+
 def transport_identity(conn, router_id, authorization, *, promote=False):
     row = conn.execute("select active_hash, pending_hash from transport_router_identity where router_id=?",
                        (router_id,)).fetchone()
@@ -4262,6 +4389,227 @@ def issue_transport_identity(conn, router_id):
     conn.execute("""insert into transport_router_identity(router_id, pending_hash) values (?,?)
                  on conflict(router_id) do update set pending_hash=excluded.pending_hash""", (router_id, digest))
     return token
+
+
+CORE_TASK_ACTIONS = {"prepare", "activate", "upgrade", "downgrade", "restart", "rollback", "recover"}
+CORE_TASK_TERMINAL = ("committed", "rolled_back", "failed")
+CORE_TASK_RANK = {phase: rank for rank, phase in enumerate(
+    ("preparing", "validating", "switching", "trial", "restoring"))}
+CORE_TASK_TTL = 300
+CORE_TASK_LIMIT = 10000
+CORE_TASK_HISTORY_SECONDS = 3600
+CORE_TASK_FUTURE_MS = 30000
+
+
+class CoreTaskExpired(ValueError):
+    pass
+
+
+def core_task_timestamp(request_id):
+    if core_task_token(request_id, r"[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}"):
+        return int(request_id[:12], 16)
+    return None
+
+
+def core_task_cutoff(conn, candidate=0):
+    conn.execute("""insert into router_core_task_cutoff values (1, ?)
+        on conflict(singleton) do update set cutoff_ms=excluded.cutoff_ms
+        where cutoff_ms<excluded.cutoff_ms""", (candidate,))
+    return conn.execute("select cutoff_ms from router_core_task_cutoff").fetchone()[0]
+
+
+def prune_core_tasks(conn, now):
+    # The cutoff and deletion commit together. Legacy IDs remain lookup-only.
+    expire_core_tasks(conn, None, now)
+    cutoff = core_task_cutoff(conn)
+    threshold = f"{cutoff:012x}"
+    # Some old random IDs happen to look like UUIDv7 with a future timestamp.
+    # Retain just the ID for these migrated tasks until the cutoff covers it.
+    conn.execute("""insert or ignore into router_core_task_legacy_tombstone
+        select request_id from router_core_task where admission_version=1
+        and state in ('committed','rolled_back','failed') and coalesce(finished, expires)<=?
+        and substr(request_id,13,1)='7' and substr(request_id,17,1) in ('8','9','a','b')
+        and substr(request_id,1,12)>?""", (now - CORE_TASK_HISTORY_SECONDS, threshold))
+    conn.execute("""delete from router_core_task
+        where state in ('committed','rolled_back','failed') and coalesce(finished, expires)<=?
+        and (admission_version=1 or substr(request_id,1,12)<=?)""",
+                 (now - CORE_TASK_HISTORY_SECONDS, threshold))
+    conn.execute("""delete from router_core_task_legacy_tombstone
+        where substr(request_id,1,12)<=?""", (threshold,))
+
+
+def legacy_core_task_tombstone(conn, request_id):
+    return conn.execute("select 1 from router_core_task_legacy_tombstone where request_id=?",
+                        (request_id,)).fetchone() is not None
+
+
+def core_task_token(value, pattern):
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def validate_core_task(payload):
+    fields = ("request_id", "router_id", "action", "version", "channel", "digest")
+    if not isinstance(payload, dict) or set(payload) != {*fields, "confirmed"}:
+        raise ValueError("Invalid core task fields")
+    request_id, router_id, action, version, channel, digest = (payload[key] for key in fields)
+    if (not core_task_token(request_id, r"[0-9a-f]{32}")
+            or not core_task_token(router_id, r"[A-Za-z0-9_.-]{1,64}")
+            or clean_router_id(router_id) != router_id or not isinstance(action, str)
+            or action not in CORE_TASK_ACTIONS or payload["confirmed"] is not True):
+        raise ValueError("Invalid or unconfirmed core task")
+    if action in {"restart", "recover"}:
+        if any(value is not None for value in (version, channel, digest)):
+            raise ValueError("Unexpected core target")
+    elif (not core_task_token(version, r"v[0-9]{1,4}\.[0-9]{1,3}\.[0-9]{1,3}")
+          or not core_task_token(digest, r"[0-9a-f]{64}")
+          or (channel is not None if action == "rollback" else channel not in ("stable", "testing"))):
+        raise ValueError("Invalid pinned core target")
+    return request_id, router_id, action, version, channel, digest
+
+
+def expire_core_tasks(conn, router_id, now):
+    cutoff = core_task_cutoff(conn, (now - CORE_TASK_TTL) * 1000)
+    effective_now = max(now, cutoff // 1000 + CORE_TASK_TTL)
+    conn.execute("""update router_core_task
+        set state=case when claimed=0 then 'failed' else 'unknown' end,
+            finished=case when claimed=0 then expires else null end
+        where (? is null or router_id=?) and expires<=? and state not in ('committed','rolled_back','failed','unknown')""",
+                 (router_id, router_id, effective_now))
+    return effective_now
+
+
+def core_task_pending(conn, router_id):
+    return conn.execute("""select 1 from router_core_task where router_id=?
+        and state not in ('committed','rolled_back','failed') limit 1""", (router_id,)).fetchone() is not None
+
+
+def check_core_task_router(conn, router_id):
+    row = get_active_router(conn, router_id)
+    if not row or row["vps_transport"] != "ws" or row["vps_allow_legacy"]:
+        raise ValueError("Secure router required")
+    inventory = router_core_inventory(json.loads(row["status_json"] or "{}").get("core_inventory"))
+    if inventory.get("task_protocol") != 2 or inventory.get("transport") not in ROUTER_CORE_TRANSPORTS:
+        raise ValueError("Router core tasks unsupported")
+    if not 0 <= now_ts() - int(row["last_seen"] or 0) <= 90:
+        raise ValueError("Fresh authenticated heartbeat required")
+    identity = conn.execute("select active_hash from transport_router_identity where router_id=?",
+                            (router_id,)).fetchone()
+    if not identity or not identity["active_hash"]:
+        raise ValueError("Individual router identity required")
+    if conn.execute("""select 1 from transport_router_task where router_id=?
+                      and state in ('queued','running')""", (router_id,)).fetchone():
+        raise ValueError("Router transport task pending")
+    status = unified_xray_request("status")
+    if status["maintenance_hold"] or not status["ready"]:
+        raise ValueError("Core operations are held")
+
+
+def queue_core_task(conn, payload):
+    fields = validate_core_task(payload)
+    request_id, router_id = fields[:2]
+    now = now_ts()
+    expire_core_tasks(conn, router_id, now)
+    existing = conn.execute("select * from router_core_task where request_id=?", (request_id,)).fetchone()
+    if existing:
+        if tuple(existing)[:6] != fields:
+            raise ValueError("Core request ID already used")
+        return dict(existing)
+    timestamp = core_task_timestamp(request_id)
+    cutoff = core_task_cutoff(conn, (now - CORE_TASK_TTL) * 1000)
+    if timestamp is None or timestamp <= cutoff or legacy_core_task_tombstone(conn, request_id):
+        raise CoreTaskExpired("Core request ID expired or legacy")
+    if timestamp > now * 1000 + CORE_TASK_FUTURE_MS:
+        raise ValueError("Core request ID is in the future")
+    check_core_task_router(conn, router_id)
+    if core_task_pending(conn, router_id):
+        raise ValueError("Router core task pending")
+    prune_core_tasks(conn, now)
+    if conn.execute("select count(*) from router_core_task").fetchone()[0] >= CORE_TASK_LIMIT:
+        raise ValueError("Router core task storage limit reached")
+    conn.execute("""insert into router_core_task
+        (request_id,router_id,action,version,channel,digest,state,expires,admission_version)
+        values (?,?,?,?,?,?,'queued',?,2)""", (*fields, min(now, timestamp // 1000) + CORE_TASK_TTL))
+    return dict(conn.execute("select * from router_core_task where request_id=?", (request_id,)).fetchone())
+
+
+def claim_core_task(conn, router_id, request_id=None, *, legacy=False):
+    """Offer first. Only the request-specific second call can claim a new task."""
+    now = now_ts()
+    effective_now = expire_core_tasks(conn, router_id, now)
+    row = conn.execute("""select * from router_core_task where router_id=? and state not in ('committed','rolled_back','failed')""", (router_id,)).fetchone()
+    if row is None or (request_id is not None and request_id != row["request_id"]):
+        return None
+    if legacy and (not row["claimed"] or row["admission_version"] != 1):
+        return None
+    if request_id is not None and row["state"] != "unknown":
+        check_core_task_router(conn, router_id)
+    if request_id is not None and not row["claimed"]:
+        conn.execute("""update router_core_task set state='preparing', claimed=1
+            where request_id=? and state='queued'""", (request_id,))
+    return dict({key: row[key] for key in ("request_id", "router_id", "action", "version", "channel", "digest")},
+                claimed=int(bool(row["claimed"] or request_id is not None)),
+                ttl=max(0, min(CORE_TASK_TTL, row["expires"] - effective_now)) if row["state"] != "unknown" else 0)
+
+
+def validate_core_receipt_binding(row, request_id, state, binding):
+    if (not isinstance(binding, dict) or set(binding) != {"action", "digest", "operation", "generation", "target"}
+            or binding["action"] != row["action"] or binding["digest"] != (row["digest"] or "-")):
+        raise ValueError("Core receipt action or digest mismatch")
+    operation, generation, target = (binding[key] for key in ("operation", "generation", "target"))
+    if not (core_task_token(generation, r"[1-9][0-9]{0,11}|-")
+            and core_task_token(target, r"[0-9a-f]{64}|-")
+            and (generation == "-") == (target == "-")):
+        raise ValueError("Invalid core receipt journal binding")
+    if row["action"] == "recover":
+        no_journal = state == "failed" and generation == "-" and operation == "-"
+        if not no_journal and not core_task_token(operation, r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"):
+            raise ValueError("Invalid recovery receipt operation")
+    elif not isinstance(operation, str) or operation != str(uuid.UUID(hex=request_id)):
+        raise ValueError("Core receipt operation mismatch")
+    if generation != "-" and row["digest"] and target != row["digest"]:
+        raise ValueError("Core receipt target mismatch")
+    if (row["admission_version"] == 2 and row["action"] != "prepare" and state != "failed"
+            and generation == "-"):
+        raise ValueError("Core receipt requires a journal generation")
+    encoded = json.dumps(binding, sort_keys=True, separators=(",", ":"))
+    if row["receipt_binding"] is not None and row["receipt_binding"] != encoded:
+        raise ValueError("Conflicting core receipt binding")
+    return encoded
+
+
+def acknowledge_core_task(conn, router_id, request_id, sequence, state, *, allow_closed=False,
+                          binding=None, legacy_protocol=False):
+    if (not core_task_token(request_id, r"[0-9a-f]{32}") or type(sequence) is not int
+            or not 1 <= sequence <= 100 or not isinstance(state, str)
+            or state not in (*CORE_TASK_RANK, *CORE_TASK_TERMINAL, "unknown")):
+        raise ValueError("Invalid core receipt")
+    effective_now = expire_core_tasks(conn, router_id, now_ts())
+    row = conn.execute("""select * from router_core_task where router_id=? and request_id=? and claimed=1""",
+                       (router_id, request_id)).fetchone()
+    if row is None:
+        if allow_closed and state in CORE_TASK_TERMINAL:
+            timestamp = core_task_timestamp(request_id)
+            if ((timestamp is None or timestamp <= core_task_cutoff(conn) or legacy_core_task_tombstone(conn, request_id))
+                    and not conn.execute("select 1 from router_core_task where request_id=?", (request_id,)).fetchone()):
+                # This is an expiry notice, never acceptance of an unowned receipt.
+                return "closed"
+        raise ValueError("Unknown claimed core task")
+    if legacy_protocol and row["admission_version"] != 1:
+        raise ValueError("Core receipt protocol 2 required")
+    encoded = validate_core_receipt_binding(row, request_id, state, binding) if allow_closed else None
+    previous = row["receipt_state"]
+    if (sequence, state) == (row["receipt_seq"], previous):
+        if encoded is not None and row["receipt_binding"] is None:
+            conn.execute("update router_core_task set receipt_binding=? where request_id=?", (encoded, request_id))
+        return
+    if (sequence <= row["receipt_seq"] or previous in CORE_TASK_TERMINAL
+            or (state in CORE_TASK_RANK and (previous == "unknown" or
+                CORE_TASK_RANK[state] < CORE_TASK_RANK.get(previous, -1)))):
+        raise ValueError("Stale or conflicting core receipt")
+    visible = "unknown" if row["state"] == "unknown" and state in CORE_TASK_RANK else state
+    conn.execute("""update router_core_task set state=?, receipt_state=?, receipt_seq=?, finished=?, receipt_binding=coalesce(?,receipt_binding)
+        where request_id=?""", (visible, state, sequence, effective_now if state in CORE_TASK_TERMINAL else None,
+                                 encoded, request_id))
 
 
 TRANSPORT_TARGET_KEYS = {"profile_id", "revision", "assignment_id"}
@@ -8459,6 +8807,12 @@ function metric(label, value, cls = '') {{
   return `<div class="metric ${{cls}}"><span>${{escapeHtml(label)}}</span><strong>${{escapeHtml(metricPlaceholder(value))}}</strong></div>`;
 }}
 
+function routerCoreSummary(router) {{
+  const core = router.core_inventory;
+  if (!core || !['inventory-only', 'local-preparation'].includes(core.capability)) return 'Агент не поддерживает';
+  return core.version ? core.version + ' · только инвентаризация' : 'Только инвентаризация';
+}}
+
 function metricHtml(label, valueHtml, cls = '') {{
   return `<div class="metric ${{cls}}"><span>${{escapeHtml(label)}}</span><strong>${{valueHtml || escapeHtml('Неизвестно')}}</strong></div>`;
 }}
@@ -8697,6 +9051,7 @@ function render(list) {{
       renderModelMetric(model, modelGetsLegendBadge(model)),
       metric('Система', release),
       metric('Xray', statusRu(xray)),
+      metric('Ядро Xray', routerCoreSummary(r)),
       metric('Транспорт', r.vps_transport === 'ws' ? (Number(r.vps_allow_legacy || 0) ? 'WSS/TLS · 443 + TCP (временный fallback)' : 'WSS/TLS · ' + (r.vless_port || 443)) : 'TCP · ' + (r.vless_port || 18443)),
       metric('SSH', statusRu(ssh)),
       metric('В сети уже', uptime),
@@ -8920,6 +9275,7 @@ render = function(list) {{
       renderModelMetric(model, modelGetsLegendBadge(model)),
       metric('Система', release),
       metric('Xray', statusRu(xray)),
+      metric('Ядро Xray', routerCoreSummary(r)),
       metric('SSH', statusRu(ssh)),
       metric('В сети уже', uptime),
       metric('Был на связи', ago(r.last_seen_iso)),
@@ -16330,6 +16686,8 @@ class App:
     def __init__(self, db_path, session, agent, public_url):
         self.db_path = Path(db_path)
         self.session_token = session
+        self.router_core_cache = None
+        self.router_core_init = threading.Lock()
         self.agent_token = agent
         self.public_url = public_url.rstrip("/")
         self.router_state_lock = threading.Lock()
@@ -19523,6 +19881,12 @@ exit 127
 
     def do_GET(self):
         path = self.parsed().path
+        if unified_xray_enabled() and path == "/api/router-core/tasks":
+            self.get_router_core_tasks()
+            return
+        if unified_xray_enabled() and path == "/api/router-core/catalog":
+            self.get_router_core_catalog()
+            return
         if unified_xray_enabled() and path in (
                 "/secure-profiles", "/secure-profiles/", "/transport-configurator", "/transport-configurator/"):
             if not self.require_owner():
@@ -19588,6 +19952,7 @@ exit 127
                 return
             template = (Path(__file__).resolve().parent / "static" / "xray-core-manager.html").read_text(encoding="utf-8")
             page = template.replace("__CSRF_TOKEN__", html.escape(XRAY_CORE_ACTION_CSRF))
+            page = page.replace("__ROUTER_CORE_CSRF__", html.escape(UNIFIED_XRAY_CSRF) if unified_xray_enabled() else "")
             self.send_bytes(200, page.encode("utf-8"), "text/html; charset=utf-8",
                             [("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")])
             return
@@ -19977,6 +20342,10 @@ exit 127
                 if payload["confirmed"] is not True or not isinstance(router_id, str) or clean_router_id(router_id) != router_id:
                     raise ValueError("invalid router identity request")
                 with _XRAY_RELOAD_LOCK, self.app.conn() as conn:
+                    conn.execute("begin immediate")
+                    expire_core_tasks(conn, router_id, now_ts())
+                    if core_task_pending(conn, router_id):
+                        raise ValueError("Wait for the router core task to finish")
                     if operation == "identity":
                         if self.request_scheme() != "https":
                             raise ValueError("router credentials require HTTPS")
@@ -20011,6 +20380,8 @@ exit 127
             self.send_json(400, {"ok": False, "error": "Transport operation rejected"})
 
     def agent_transport_probe(self, conn, router_id, profile, *, activate):
+        if activate and core_task_pending(conn, router_id):
+            raise ValueError("Wait for the router core task to finish")
         row = get_active_router(conn, router_id)
         if not row or now_ts() - int(row["last_seen"] or 0) > 90:
             raise RuntimeError("Fresh authenticated heartbeat required")
@@ -20032,8 +20403,319 @@ exit 127
             conn.commit()
         return {"ok": True, "latency_ms": latency}
 
+    def core_https(self):
+        # Only the supported loopback TLS ingress may assert forwarded HTTPS.
+        return isinstance(self.request, ssl.SSLSocket) or (
+            self.client_address[0] in {"127.0.0.1", "::1"}
+            and self.headers.get_all("X-Forwarded-Proto") == ["https"])
+
+    def core_channel_evidence(self, router_id):
+        if not self.core_https() or not unified_xray_enabled():
+            raise PermissionError
+        authorization = self.headers.get("Authorization", "")
+        with self.app.conn() as conn:
+            authorized, _ = transport_identity(conn, router_id, authorization)
+            if not authorized:
+                raise PermissionError
+            row = get_active_router(conn, router_id)
+            if not row or row["vps_transport"] != "ws" or row["vps_allow_legacy"]:
+                raise PermissionError
+            status = json.loads(row["status_json"] or "{}")
+            inventory = router_core_inventory(status.get("core_inventory"))
+            if (inventory.get("transport") not in ROUTER_CORE_TRANSPORTS
+                    or inventory.get("state") != "running"):
+                raise PermissionError
+            ref = json.loads(row["transport_active_ref"] or "null")
+            if not self.agent_transport_probe(conn, router_id, ref, activate=False)["ok"]:
+                raise PermissionError
+        with self.app.conn() as conn:
+            authorized, _ = transport_identity(conn, router_id, authorization)
+            row = get_active_router(conn, router_id)
+            if not authorized or not row or json.loads(row["transport_active_ref"] or "null") != ref:
+                raise PermissionError
+        status = unified_xray_request("status")
+        if status["maintenance_hold"] or not status["ready"]:
+            raise PermissionError
+
+    def router_core_preflight(self):
+        try:
+            payload = self.read_payload(max_bytes=1024)
+            router_id = payload.get("id")
+            if set(payload) != {"id"} or not isinstance(router_id, str) or clean_router_id(router_id) != router_id:
+                raise ValueError
+            self.core_channel_evidence(router_id)
+            self.send_json(200, {"ok": True})
+        except (PermissionError, ValueError, TypeError, AttributeError, KeyError, RuntimeError, OSError, sqlite3.Error):
+            self.send_json(409, {"ok": False, "error": "Router core trial preflight rejected"})
+
+    def router_core_receipt(self, payload, trial):
+        try:
+            inventory = payload.get("core_inventory", {})
+            transaction = inventory.get("core_transaction", {})
+            if (transaction.get("phase") != "TRIAL" or transaction.get("generation") != trial["generation"]
+                    or transaction.get("operation") != trial["operation"]
+                    or transaction.get("target_sha256") != trial["sha256"]
+                    or not inventory.get("version") or inventory.get("state") != "running"):
+                return None
+            self.core_channel_evidence(trial["id"])
+            receipt = hmac.new(ROUTER_CORE_GRANT_KEY, b"core-trial:" + json.dumps(
+                trial, sort_keys=True, separators=(",", ":")).encode(), hashlib.sha256).hexdigest()
+            return {**trial, "receipt": receipt}
+        except (PermissionError, ValueError, TypeError, AttributeError, KeyError, RuntimeError, OSError, sqlite3.Error):
+            return None
+
+    def router_core_api(self, operation):
+        try:
+            from router_xray_prepare import HubArtifactCache, catalog_for_asset, hub_platform
+            if not self.core_https() or not unified_xray_enabled():
+                raise PermissionError
+            payload = self.read_payload(max_bytes=2048)
+            fields = {"id", "machine", "openwrt_arch", "openwrt_release", "userspace_elf", "features"}
+            if operation != "catalog":
+                fields |= {"version", "channel"}
+            if operation == "artifact":
+                fields |= {"architecture", "archive_sha256", "sha256", "expires", "grant"}
+            if not isinstance(payload, dict) or payload.keys() != fields:
+                raise ValueError("invalid artifact request")
+            router_id = payload["id"]
+            if not isinstance(router_id, str) or clean_router_id(router_id) != router_id:
+                raise ValueError("invalid router identity")
+
+            def authorize():
+                with self.app.conn() as conn:
+                    authorized, _ = transport_identity(conn, router_id, self.headers.get("Authorization", ""))
+                    if not authorized:
+                        raise PermissionError
+                    return router_core_platform(get_active_router(conn, router_id), payload)
+
+            platform = authorize()
+            features = payload["features"]
+            if (not isinstance(features, str) or not re.fullmatch(r"[a-z0-9 -]{0,64}", features)
+                    or not set(features.split()) <= {"mips-fpu", "sse2", "vfp", "vfpv3", "vfpv3d16", "vfpv4"}):
+                raise ValueError("invalid CPU features")
+            user, asset = hub_platform(platform, features.split())
+            if operation != "catalog" and (not re.fullmatch(r"v[0-9]{1,4}\.[0-9]{1,3}\.[0-9]{1,3}", payload["version"])
+                                           or payload["channel"] not in ("stable", "testing")):
+                raise ValueError("invalid release selection")
+            with self.app.router_core_init:
+                if self.app.router_core_cache is None:
+                    self.app.router_core_cache = HubArtifactCache(None)
+                cache = self.app.router_core_cache
+            with cache.operation():
+                if operation == "catalog":
+                    entries = catalog_for_asset(asset)
+                    for entry in entries:
+                        assets = entry.pop("assets")
+                        name = entry["router_asset"]
+                        if name:
+                            entry["archive_size"] = assets[name]["size"]
+                    result = {"releases": entries, "architecture": asset}
+                elif operation == "manifest":
+                    manifest = {**cache.manifest(user, asset, payload["version"], payload["channel"]), "id": router_id}
+                    expires = now_ts() + 180
+                    result = {"manifest": manifest, "expires": expires,
+                              "grant": router_core_grant(router_id, platform, manifest, expires)}
+                else:
+                    expires = payload["expires"]
+                    selection = {**payload, "xray": {"sha256": payload["sha256"]}}
+                    if (asset != payload["architecture"] or type(expires) is not int or expires < now_ts()
+                            or any(not re.fullmatch(r"[0-9a-f]{64}", payload[k])
+                                   for k in ("archive_sha256", "sha256", "grant"))
+                            or not hmac.compare_digest(payload["grant"],
+                                                       router_core_grant(router_id, platform, selection, expires))):
+                        raise PermissionError
+                    authorize()
+                    stream, size = cache.artifact(user, asset, payload["version"], payload["channel"],
+                                                  payload["archive_sha256"], payload["sha256"])
+                    self.close_connection = True
+                    try:
+                        with stream:
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/octet-stream")
+                            self.send_header("Content-Length", str(size))
+                            self.send_header("Cache-Control", "no-store")
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            deadline = time.monotonic() + 60
+                            for block in iter(lambda: stream.read(65536), b""):
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0:
+                                    break
+                                self.connection.settimeout(min(remaining, 10))
+                                self.wfile.write(block)
+                    except OSError:
+                        # Headers may already be committed. Closing leaves an incomplete body.
+                        pass
+                    return
+                authorize()
+                self.send_json(200, result)
+        except PermissionError:
+            self.send_json(403, {"ok": False, "error": "Router core authorization rejected"})
+        except (ValueError, TypeError, KeyError, AttributeError, RuntimeError, OSError, EOFError,
+                zipfile.BadZipFile, zlib.error, sqlite3.Error, ImportError):
+            self.send_json(409, {"ok": False, "error": "Router core preparation unavailable"})
+
+    def get_router_core_catalog(self):
+        if not self.require_owner(json_mode=True):
+            return
+        try:
+            from router_xray_prepare import catalog_for_asset, hub_platform
+            router_id = self.query().get("router_id", [""])[0]
+            with self.app.conn() as conn:
+                row = get_active_router(conn, router_id)
+                if not row or row["vps_transport"] != "ws" or row["vps_allow_legacy"]:
+                    raise ValueError("Secure router required")
+                inventory = router_core_inventory(json.loads(row["status_json"] or "{}").get("core_inventory"))
+            _, asset = hub_platform(inventory, inventory.get("cpu_features", "").split())
+            releases = catalog_for_asset(asset)
+            for entry in releases:
+                entry.pop("assets", None)
+            self.send_json(200, {"ok": True, "architecture": asset, "releases": releases})
+        except (ValueError, RuntimeError, TypeError, KeyError, OSError, ImportError):
+            self.send_json(409, {"ok": False, "error": "Router platform or release catalog unavailable"})
+
+    def post_router_core_manifest(self):
+        if not self.require_owner(json_mode=True) or not self.unified_xray_csrf():
+            return
+        try:
+            from router_xray_prepare import HubArtifactCache, hub_platform
+            payload = self.read_payload(max_bytes=1024)
+            if (not isinstance(payload, dict) or set(payload) != {"router_id", "version", "channel"}
+                    or not core_task_token(payload["router_id"], r"[A-Za-z0-9_.-]{1,64}")
+                    or not core_task_token(payload["version"], r"v[0-9]{1,4}\.[0-9]{1,3}\.[0-9]{1,3}")
+                    or payload["channel"] not in ("stable", "testing")):
+                raise ValueError
+            with self.app.conn() as conn:
+                check_core_task_router(conn, payload["router_id"])
+                row = get_active_router(conn, payload["router_id"])
+                inventory = router_core_inventory(json.loads(row["status_json"] or "{}").get("core_inventory"))
+            user, asset = hub_platform(inventory, inventory.get("cpu_features", "").split())
+            with self.app.router_core_init:
+                if self.app.router_core_cache is None:
+                    self.app.router_core_cache = HubArtifactCache(None)
+                cache = self.app.router_core_cache
+            with cache.operation():
+                manifest = cache.manifest(user, asset, payload["version"], payload["channel"])
+            self.send_json(200, {"ok": True, "digest": manifest["xray"]["sha256"], "architecture": asset})
+        except (ValueError, RuntimeError, TypeError, KeyError, OSError, EOFError,
+                zipfile.BadZipFile, zlib.error, sqlite3.Error, ImportError):
+            self.send_json(409, {"ok": False, "error": "Router core manifest unavailable"})
+
+    def get_router_core_tasks(self):
+        if not self.require_owner(json_mode=True):
+            return
+        query = self.query()
+        router_id = query.get("router_id", [""])[0]
+        request_id = query.get("request_id", [""])[0]
+        with self.app.conn() as conn:
+            if not router_id:
+                routers = [{"id": row["id"], "name": row["name"]} for row in conn.execute(
+                    "select * from routers order by name,id") if not router_deleted(row)]
+                self.send_json(200, {"ok": True, "routers": routers})
+                return
+            router = get_active_router(conn, router_id)
+            if not router:
+                self.send_json(404, {"ok": False, "error": "Router not found"})
+                return
+            conn.execute("pragma synchronous=FULL")
+            conn.execute("begin immediate")
+            expire_core_tasks(conn, router_id, now_ts())
+            tasks = [dict(row) for row in conn.execute("""select * from router_core_task
+                where router_id=? order by state in ('committed','rolled_back','failed'), rowid desc limit 50""",
+                                                       (router_id,))]
+            watched = conn.execute("""select * from router_core_task where router_id=? and request_id=?""",
+                                   (router_id, request_id)).fetchone()
+        inventory = router_core_inventory(json.loads(router["status_json"] or "{}").get("core_inventory"))
+        reason = ""
+        with self.app.conn() as conn:
+            try:
+                check_core_task_router(conn, router_id)
+                if core_task_pending(conn, router_id):
+                    reason = "Router core task pending"
+            except ValueError as exc:
+                reason = str(exc)
+            except (RuntimeError, OSError, KeyError):
+                reason = "Router core task unavailable"
+        watched = dict(watched) if watched else None
+        journal = inventory.get("core_transaction", {})
+        phase = journal.get("phase", "").lower()
+        if 0 <= now_ts() - int(router["last_seen"] or 0) <= 90 and phase in CORE_TASK_RANK:
+            for task in [*tasks, watched]:
+                if (task and task["claimed"] and task["state"] not in (*CORE_TASK_TERMINAL, "unknown")
+                        and task["request_id"] == journal.get("operation", "").replace("-", "")
+                        and (not task["digest"] or task["digest"] == journal.get("target_sha256"))
+                        and CORE_TASK_RANK[phase] > CORE_TASK_RANK.get(task["state"], -1)):
+                    task["state"] = phase
+        self.send_json(200, {"ok": True, "tasks": tasks, "watch": dict(watched) if watched else None,
+                             "inventory": inventory, "blocker": reason, "request_time_ms": now_ts() * 1000})
+
+    def post_router_core_task(self, *, agent):
+        if not agent and (not self.require_owner(json_mode=True) or not self.unified_xray_csrf()):
+            return
+        try:
+            payload = self.read_payload(max_bytes=2048)
+            receipt = None
+            rejection = None
+            with _XRAY_RELOAD_LOCK, self.app.conn() as conn:
+                # A terminal ACK lets the router release its copy.
+                conn.execute("pragma synchronous=FULL")
+                conn.execute("begin immediate")
+                if not agent:
+                    try:
+                        task = queue_core_task(conn, payload)
+                    except CoreTaskExpired as exc:
+                        # Commit the observed expiry even if the POST is rejected.
+                        rejection = str(exc)
+                        task = None
+                else:
+                    if not isinstance(payload, dict):
+                        raise ValueError("Invalid core task message")
+                    router_id = payload.get("id")
+                    if (not self.core_https() or not core_task_token(router_id, r"[A-Za-z0-9_.-]{1,64}")
+                            or not transport_identity(conn, router_id, self.headers.get("Authorization", ""))[0]):
+                        self.send_json(401, {"ok": False, "error": "bad router credential"})
+                        return
+                    router = get_active_router(conn, router_id)
+                    if router["vps_transport"] != "ws" or router["vps_allow_legacy"]:
+                        raise ValueError("Secure router required")
+                    if (set(payload) == {"id", "protocol"} and type(payload["protocol"]) is int
+                            and payload["protocol"] in (1, 2)):
+                        task = claim_core_task(conn, router_id, legacy=payload["protocol"] == 1)
+                    elif set(payload) == {"id", "claim"} and core_task_token(payload["claim"], r"[0-9a-f]{32}"):
+                        task = claim_core_task(conn, router_id, payload["claim"])
+                    elif set(payload) == {"id", "request_id", "sequence", "state"}:
+                        receipt = acknowledge_core_task(conn, router_id, payload["request_id"], payload["sequence"],
+                                                        payload["state"], legacy_protocol=True)
+                        task = None
+                    elif (set(payload) == {"id", "request_id", "sequence", "state", "binding", "protocol"}
+                          and type(payload["protocol"]) is int and payload["protocol"] == 2):
+                        receipt = acknowledge_core_task(conn, router_id, payload["request_id"], payload["sequence"],
+                                                        payload["state"], allow_closed=True, binding=payload["binding"])
+                        task = None
+                    else:
+                        raise ValueError("Invalid core task message")
+            if rejection:
+                raise ValueError(rejection)
+            self.send_json(200 if agent else 202, {"ok": True, "task": task, "receipt": receipt})
+        except ValueError as exc:
+            self.send_json(409, {"ok": False, "error": str(exc), "request_state": "rejected"})
+        except (TypeError, KeyError, RuntimeError, OSError, sqlite3.Error):
+            self.send_json(409, {"ok": False, "error": "Router core task unavailable"})
+
     def do_POST(self):
         path = self.parsed().path
+        if unified_xray_enabled() and path == "/api/router-core/manifest":
+            self.post_router_core_manifest()
+            return
+        if unified_xray_enabled() and path in {"/api/agent/core-task", "/api/router-core/tasks"}:
+            self.post_router_core_task(agent=path.startswith("/api/agent/"))
+            return
+        if path == "/api/agent/core-preflight":
+            self.router_core_preflight()
+            return
+        if path in {"/api/agent/core-catalog", "/api/agent/core-manifest", "/api/agent/core-artifact"}:
+            self.router_core_api(path.rsplit("-", 1)[-1])
+            return
         if path in ("/api/secure-profiles/draft", "/api/secure-profiles/select", "/api/secure-profiles/validate", "/api/secure-profiles/plan", "/api/secure-profiles/stage", "/api/secure-profiles/approve", "/api/secure-profiles/publish", "/api/secure-profiles/detail", "/api/secure-profiles/confirm_delete", "/api/secure-profiles/delete", "/api/secure-profiles/activate", "/api/secure-profiles/disable", "/api/secure-profiles/rollback", "/api/secure-profiles/identity", "/api/secure-profiles/assign", "/api/secure-profiles/unassign", "/api/secure-profiles/agent_action"):
             if not self.require_owner(json_mode=True):
                 return
@@ -20174,12 +20856,14 @@ exit 127
                 return
             try:
                 payload = self.read_payload()
+                trial_input = payload.pop("core_trial", None)
                 transport_task_waiting = False
+                authorized = False
                 with (_XRAY_RELOAD_LOCK if unified else nullcontext()), self.app.conn() as conn:
                     if unified:
                         conn.execute("begin immediate")
                         router_id = clean_router_id(payload.get("id"))
-                        authorized = bound = False
+                        bound = False
                         if router_id == payload.get("id"):
                             auth = self.headers.get("Authorization", "") if self.request_scheme() == "https" else ""
                             authorized, bound = transport_identity(conn, router_id, auth, promote=True)
@@ -20190,6 +20874,10 @@ exit 127
                             payload.pop("transport_rollback_target", None)
                         elif "transport_rollback_target" in payload:
                             transport_target(payload["transport_rollback_target"])
+                    if authorized and "core_inventory" in payload:
+                        payload["core_inventory"] = router_core_inventory(payload["core_inventory"])
+                    else:
+                        payload.pop("core_inventory", None)
                     router = heartbeat(conn, payload)
                     if unified and authorized:
                         transport_task_waiting = bool(conn.execute("""select 1 from transport_router_task
@@ -20215,6 +20903,8 @@ exit 127
                     except Exception as exc:
                         self.log_message("wan reconnect xray restart error: %s", exc)
                         xray_restart = {"error": str(exc)}
+                trial = router_core_trial(trial_input, router_id) if authorized and self.core_https() else None
+                receipt = self.router_core_receipt(payload, trial) if trial else None
                 self.send_json(
                     200,
                     {
@@ -20223,6 +20913,7 @@ exit 127
                         "hub_update": canonical_router_hub_update(router, self.app.public_url, self.request_origin()),
                         "xray_reload": xray_reload,
                         "xray_restart": xray_restart,
+                        **({"core_receipt": receipt} if receipt else {}),
                         **({"transport_task_waiting": transport_task_waiting} if transport_task_waiting else {}),
                     },
                 )

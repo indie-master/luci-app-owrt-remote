@@ -261,7 +261,6 @@ install_xray_runtime() {
 
 # Abort before changing any installed component if transport state is unsafe.
 transport_preflight
-make_key
 
 # The journal requires a kernel lock. Do not replace the installed agent
 # on systems without the necessary command or silently use unsafe PID locks.
@@ -270,6 +269,27 @@ if [ "${ROOT%/}" = "" ] && ! command -v flock >/dev/null 2>&1; then
 	install_packages flock || die "failed to install flock; existing client retained"
 	command -v flock >/dev/null 2>&1 || die "flock unavailable; existing client retained"
 fi
+
+if [ "${ROOT%/}" = "" ]; then
+	update=/etc/router-orchestrator/upgrade
+	[ ! -L "${update%/*}" ] && [ ! -L "$update" ] && mkdir -p "$update" ||
+		die "Unsafe router update directory"
+	for lock in "$update/boot-trial.lock" "$update/client.lock"; do
+		[ ! -L "$lock" ] && { [ ! -e "$lock" ] || [ -f "$lock" ]; } ||
+			die "Unsafe router update lock"
+	done
+	exec 7>>"$update/boot-trial.lock" 8>>"$update/client.lock"
+	flock -nx 7 && flock -nx 8 || die "Router transaction busy"
+	if [ -e "$update/core.journal" ] || [ -L "$update/core.journal" ]; then
+		installed="$(target_path usr/sbin/owrt-remote)"
+		[ -f "$update/core.journal" ] && [ ! -L "$update/core.journal" ] &&
+			[ -x "$installed" ] &&
+			"$installed" core status | grep -Eq '^\{"phase":"(COMMITTED|ROLLED_BACK)",' ||
+			die "Core transaction requires recovery before agent update"
+	fi
+	transport_preflight
+fi
+make_key
 
 # Stop the old log writer before replacing its storage code. Its bounded legacy
 # archive is migrated by the new log service, without moving any other /tmp data.

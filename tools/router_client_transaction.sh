@@ -200,6 +200,9 @@ EOF
 }
 case "${1:-}" in
 arm)
+    # These historical rollback bundles may restore an agent predating the core selector.
+    [ ! -e "$S/core.journal" ] && [ ! -L "$S/core.journal" ] ||
+        fail 'managed core requires a core-aware rollback bundle'
     [ "$#" = 4 ] || fail 'usage: arm ROUTER_ID SHA256 TIMEOUT'
     [ ! -e "$S/client.pending" ] && [ ! -e "$S/client.armed" ] && [ ! -e "$S/client.result" ] || fail 'existing transaction; reset rolled-back transaction first'
     [ "$(uci -q get owrtremote.main.router_id)" = "$2" ] || fail 'wrong router'

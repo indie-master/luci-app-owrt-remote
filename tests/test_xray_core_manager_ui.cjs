@@ -6,22 +6,24 @@ const html = fs.readFileSync('vps/static/xray-core-manager.html', 'utf8');
 const script = html.match(/<script>([\s\S]+)<\/script>/)[1];
 const id = '12345678-1234-4234-8234-123456789abc';
 
-function page(info, stored, { states = [], reject = false, failStorage = false } = {}) {
+function page(info, stored, { states = [], reject = false, failStorage = false, routerDraft = null, routerTasks = false } = {}) {
   const element = () => ({
     value: '', options: [], textContent: '', dataset: {},
     replaceChildren(...options) { this.options = options; this.value = options[0]?.value ?? ''; },
-    append() {},
+    append(option) { this.options.push(option); if (!this.value) this.value = option.value; },
   });
   const stop = Object.assign(element(), { dataset: { action: 'stop' } });
   const nodes = new Map();
   const calls = [];
   const storage = new Map(stored ? [['ro-core-pending-request', stored]] : []);
+  if (routerDraft) storage.set('ro-router-core-request', JSON.stringify(routerDraft));
   const confirms = [];
   const timers = new Map();
   let timerId = 0;
   vm.runInNewContext(script, {
     document: {
-      body: { dataset: { csrf: 'test-csrf' } }, documentElement: {},
+      body: { dataset: { csrf: 'test-csrf', routerCoreCsrf: routerTasks ? 'router-csrf' : '' } },
+      documentElement: { dataset: {} },
       getElementById(key) {
         if (!nodes.has(key)) nodes.set(key, element());
         return nodes.get(key);
@@ -40,13 +42,21 @@ function page(info, stored, { states = [], reject = false, failStorage = false }
       removeItem: key => storage.delete(key),
     },
     crypto: require('node:crypto').webcrypto,
-    performance, AbortController,
+    performance, AbortController, URLSearchParams,
+    setInterval() {},
     confirm: message => { confirms.push(message); return true; },
     async fetch(path, options) {
       calls.push({ path, options });
       if (options.method === 'POST') {
         if (reject) return { ok: false, json: async () => ({ ok: false, request_state: 'rejected', error: 'invalid CSRF' }) };
         throw Error('lost IPC response');
+      }
+      if (path.startsWith('/api/router-core/tasks')) {
+        const payload = path.includes('?') ? { inventory: {}, tasks: [], blocker: '',
+          request_time_ms: info.request_time_ms,
+          watch: routerDraft ? { request_id: routerDraft.request_id, state: 'trial' } : null } :
+          { routers: [{ id: 'router-one', name: 'Router' }] };
+        return { ok: true, json: async () => ({ ok: true, ...payload }) };
       }
       const payload = path.endsWith('/info') ? info :
         states.shift() ?? { job: { id, status: 'running', action: 'stop' } };
@@ -141,4 +151,18 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
     assert.ok(flow.calls.every(call => !call.options.method));
     assert.equal(flow.stop.disabled, true);
   }
+  const router = page(base, null, { routerTasks: true });
+  await tick();
+  router.nodes.get('routerCoreAction').value = 'restart';
+  await router.nodes.get('routerCoreForm').onsubmit({ preventDefault() {} });
+  const storedRouter = JSON.parse(router.storage.get('ro-router-core-request'));
+  const routerPost = router.calls.find(call => call.path === '/api/router-core/tasks' && call.options.method === 'POST');
+  assert.equal(routerPost.options.headers['X-Unified-Xray-CSRF'], 'router-csrf');
+  assert.equal(JSON.parse(routerPost.options.body).request_id, storedRouter.request_id);
+  assert.match(storedRouter.request_id, /^[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$/);
+  const routerReload = page(base, null, { routerTasks: true, routerDraft: storedRouter });
+  await tick();
+  assert.ok(routerReload.calls.some(call => call.path.includes('request_id=' + storedRouter.request_id)));
+  assert.ok(routerReload.calls.every(call => call.options.method !== 'POST'));
+  assert.equal(routerReload.nodes.get('routerCoreSubmit').disabled, true);
 })().catch(error => { console.error(error); process.exitCode = 1; });

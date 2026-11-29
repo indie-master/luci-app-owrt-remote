@@ -14,6 +14,7 @@ RUN pip install --no-cache-dir -r /tmp/requirements.lock
 COPY vps/owrt-remote-hub.py /opt/owrt-remote/owrt-remote-hub.py
 COPY docker/transport_profiles.py /opt/owrt-remote/transport_profiles.py
 COPY docker/xray_releases.py /opt/owrt-remote/xray_releases.py
+COPY tools/router_xray_prepare.py /opt/owrt-remote/router_xray_prepare.py
 RUN test -n "$HUB_SOURCE_SHA256" && \
     printf '%s  %s\n' "$HUB_SOURCE_SHA256" /opt/owrt-remote/owrt-remote-hub.py | sha256sum -c -
 COPY vps/static/ /opt/owrt-remote/static/

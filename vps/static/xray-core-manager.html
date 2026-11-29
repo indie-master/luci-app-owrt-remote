@@ -6,12 +6,27 @@
 *{box-sizing:border-box}body{max-width:980px;margin:0 auto;padding:24px}a{color:#9bbfff}
 .panel{background:#19232f;border:1px solid #364457;border-radius:12px;padding:20px;margin:18px 0}
 h1{font-size:24px}h2{font-size:18px}.muted{color:#a2afbf}
-button,select{background:#294974;color:#fff;border:1px solid #53677f;padding:11px;border-radius:8px;font:inherit}
+button,select,input{background:#294974;color:#fff;border:1px solid #53677f;padding:11px;border-radius:8px;font:inherit}
 button{cursor:pointer}button.danger{background:#5f3037}button:disabled{opacity:.45}
 .actions{display:flex;flex-wrap:wrap;gap:9px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0c121b;padding:16px;border-radius:8px}
 .warning{border-left:3px solid #e9ae59;background:#2b261d;padding:12px 16px}
+[hidden]{display:none!important}
+:root[data-theme=light]{color-scheme:light;background:#f2f5fa;color:#192936}
+:root[data-theme=light] .panel{background:#fff;border-color:#becadb}
+:root[data-theme=light] pre{background:#edf2f9}
+:root[data-theme=light] .muted{color:#43556c}
+:root[data-theme=light] a{color:#2c527d}
+:root[data-theme=light] .warning{background:#fff5e2}
+@media(prefers-color-scheme:light){
+ :root[data-theme=system]{color-scheme:light;background:#f2f5fa;color:#192936}
+ :root[data-theme=system] .panel{background:#fff;border-color:#becadb}
+ :root[data-theme=system] pre{background:#edf2f9}
+ :root[data-theme=system] .muted{color:#43556c}
+ :root[data-theme=system] a{color:#2c527d}
+ :root[data-theme=system] .warning{background:#fff5e2}
+}
 </style></head>
-<body data-csrf="__CSRF_TOKEN__">
+<body data-csrf="__CSRF_TOKEN__" data-router-core-csrf="__ROUTER_CORE_CSRF__">
 <a href="/">← Router Orchestrator</a>
 <select id="language" aria-label="Language" style="float:right"><option value="ru">RU</option><option value="en">EN</option></select>
 <h1>Xray Core Manager</h1>
@@ -32,11 +47,61 @@ button{cursor:pointer}button.danger{background:#5f3037}button:disabled{opacity:.
 </section>
 <section class="panel"><h2 data-text="operation"></h2><pre id="job" aria-live="polite"></pre>
 <h2 data-text="history"></h2><div id="history"></div></section>
+<section class="panel" id="routerCore" hidden>
+<h2 data-text="routerCore"></h2>
+<div class="actions">
+<label><span data-text="routerCore"></span> <select id="coreRouter"></select></label>
+<label><span data-text="theme"></span> <select id="coreTheme"><option value="system" data-text="system"></option><option value="dark" data-text="dark"></option><option value="light" data-text="light"></option></select></label>
+</div>
+<p id="routerCoreStatus" role="status"></p>
+<pre id="routerInventory"></pre>
+<p><span data-text="routerChannels"></span> <span id="routerChannels"></span></p>
+<div class="actions"><button id="routerCatalogLoad" data-text="releases"></button>
+<select id="routerCatalog" aria-label="Xray releases"></select>
+<button id="routerDigestLoad" data-text="inspectDigest"></button>
+<label><span data-text="selectRollback"></span> <select id="routerRetained"></select></label></div>
+<form id="routerCoreForm">
+<div class="actions">
+<label><span data-text="operation"></span> <select id="routerCoreAction">
+<option value="prepare" data-text="prepare"></option><option value="activate" data-text="activate"></option>
+<option value="upgrade" data-text="upgrade"></option><option value="downgrade" data-text="downgrade"></option>
+<option value="restart" data-text="restart"></option><option value="rollback" data-text="rollback"></option>
+<option value="recover" data-text="recover"></option></select></label>
+<label id="routerVersionField">Xray <input id="routerVersion" placeholder="v26.10.21" size="12" maxlength="14"></label>
+<label id="routerChannelField">Stable / Testing <select id="routerChannel"><option value="stable">Stable</option><option value="testing">Testing</option></select></label>
+<label id="routerDigestField">SHA-256 <input id="routerDigest" size="20" maxlength="64"></label>
+<button id="routerCoreSubmit" disabled data-text="submit"></button>
+</div>
+</form>
+<p id="routerCoreWatch" role="status"></p>
+<h2 data-text="history"></h2><pre id="routerCoreHistory"></pre>
+</section>
 <script>
 const byId=id=>document.getElementById(id);
 const csrf=document.body.dataset.csrf,version=byId('version'),rollback=byId('rollback'),job=byId('job'),info=byId('running');
 const buttons=[...document.querySelectorAll('[data-action]')];
 const words={
+ routerCore:['Ядро роутера','Router core'],theme:['Тема','Theme'],system:['Системная','System'],
+ dark:['Тёмная','Dark'],light:['Светлая','Light'],activate:['Активировать','Activate'],
+ recover:['Восстановить','Recover'],submit:['Отправить','Submit'],
+ routerDisconnect:['Операция может прервать LuCI и SSH на выбранном роутере. Продолжить?',
+                   'This operation may interrupt LuCI and SSH on the selected router. Continue?'],
+ inspectDigest:['Проверить SHA-256','Verify SHA-256'],
+ routerWatch:['Проверяется запрос','Checking request'],
+ routerChannels:['Удалённые LuCI и SSH','Remote LuCI and SSH'],
+ trialVerified:['Проверены во время испытания','Verified during trial'],
+ unverified:['Не подтверждены','Unverified'],
+ 'Secure router required':['Требуется защищённый роутер без Legacy','Secure router required'],
+ 'Router core tasks unsupported':['Агент не поддерживает операции с ядром','Router core tasks unsupported'],
+ 'Fresh authenticated heartbeat required':['Требуется свежий аутентифицированный heartbeat','Fresh authenticated heartbeat required'],
+ 'Individual router identity required':['Требуется индивидуальное удостоверение роутера','Individual router identity required'],
+ 'Router transport task pending':['Выполняется операция транспорта','Router transport task pending'],
+ 'Core operations are held':['Операции заблокированы HOLD','Core operations are held'],
+ 'Router core task pending':['Выполняется операция с ядром','Router core task pending'],
+ queued:['В очереди','Queued'],preparing:['Подготовка','Preparing'],validating:['Проверка','Validating'],
+ switching:['Переключение','Switching'],trial:['Испытание','Trial'],restoring:['Восстановление','Restoring'],
+ committed:['Зафиксировано','Committed'],rolled_back:['Откачено','Rolled back'],
+ unknownResult:['Результат неизвестен','Result unknown'],
  state:['Текущее состояние','Current state'],refresh:['Обновить сведения','Refresh status'],
  start:['Запустить','Start'],stop:['Остановить','Stop'],restart:['Перезапустить','Restart'],
  releases:['Релизы Xray','Xray releases'],prepare:['Подготовить','Prepare'],upgrade:['Повысить версию','Upgrade'],
@@ -188,8 +253,8 @@ async function watch(id,accepted=null){
   await new Promise(resolve=>setTimeout(resolve,2000));
  }
 }
-function requestId(){
- const [serverTime, observedAt]=requestClock;
+function requestId(clock=requestClock){
+ const [serverTime, observedAt]=clock;
  const timestamp=BigInt(serverTime+Math.floor(performance.now()-observedAt));
  const bytes=crypto.getRandomValues(new Uint8Array(16));
  for(let index=0;index<6;index++)bytes[index]=Number((timestamp>>BigInt(40-index*8))&255n);
@@ -250,4 +315,145 @@ let stored=null;
 try{stored=localStorage.getItem(receiptKey)}catch{}
 if(stored&&/^[0-9a-f-]{36}$/.test(stored))void watch(stored);
 refresh();
+
+function initRouterCore(){
+ const token=document.body.dataset.routerCoreCsrf;
+ if(!token||token.startsWith('__'))return;
+ const path='/api/router-core/tasks',key='ro-router-core-request';
+ const router=byId('coreRouter'),action=byId('routerCoreAction'),submit=byId('routerCoreSubmit');
+ const state=byId('routerCoreStatus'),watchStatus=byId('routerCoreWatch');
+ const theme=byId('coreTheme');
+ let draft=null,blocked=true,posting=false;
+ const terminal=new Set(['committed','rolled_back','failed']);
+ try{
+  draft=JSON.parse(localStorage.getItem(key)||'null');
+  theme.value=localStorage.getItem('ro-core-theme')||'system';
+ }catch{}
+ document.documentElement.dataset.theme=theme.value;
+ theme.onchange=()=>{
+  document.documentElement.dataset.theme=theme.value;
+  try{localStorage.setItem('ro-core-theme',theme.value)}catch{}
+ };
+ function controls(){
+  const pinned=!['restart','recover'].includes(action.value);
+  byId('routerVersionField').hidden=byId('routerDigestField').hidden=!pinned;
+  byId('routerChannelField').hidden=!pinned||action.value==='rollback';
+  submit.disabled=posting||!router.value||(blocked&&!draft);
+  router.disabled=Boolean(draft)||posting;
+ }
+ action.onchange=controls;
+ const catalog=byId('routerCatalog'),routerVersion=byId('routerVersion'),routerChannel=byId('routerChannel'),routerDigest=byId('routerDigest');
+ let releases=[];
+ const retained=byId('routerRetained');
+ retained.onchange=()=>{
+  if(!retained.value)return;
+  const [version,digest]=retained.value.split(' ');
+  action.value='rollback';routerVersion.value=version;routerDigest.value=digest;controls();
+ };
+ function phaseLabel(phase){return phase==='unknown'?t('unknownResult'):t(phase)}
+ function releaseOptions(){
+  catalog.replaceChildren();
+  for(const release of releases.filter(row=>row.channel===routerChannel.value)){
+   const option=document.createElement('option');option.value=release.version;
+   option.textContent=release.version+' · '+release.router_asset_status;
+   catalog.append(option);
+  }
+ }
+ byId('routerCatalogLoad').onclick=async()=>{
+  const id=router.value;
+  if(!id)return;
+  try{
+   const data=await api('/api/router-core/catalog?'+new URLSearchParams({router_id:id}));
+   if(id!==router.value)return;
+   releases=data.releases;releaseOptions();
+   if(catalog.value){routerVersion.value=catalog.value;routerDigest.value=''}
+  }catch(e){watchStatus.textContent=e.message}
+ };
+ catalog.onchange=()=>{routerVersion.value=catalog.value;routerDigest.value=''};
+ routerChannel.onchange=()=>{releaseOptions();routerVersion.value=catalog.value;routerDigest.value=''};
+ routerVersion.oninput=()=>{routerDigest.value=''};
+ byId('routerDigestLoad').onclick=async()=>{
+  const id=router.value,version=routerVersion.value,channel=routerChannel.value;
+  if(!id||!version)return;
+  try{
+   const data=await api('/api/router-core/manifest',{method:'POST',
+    headers:{'Content-Type':'application/json','X-Unified-Xray-CSRF':token},
+    body:JSON.stringify({router_id:id,version,channel})});
+   if(id===router.value&&version===routerVersion.value&&channel===routerChannel.value)routerDigest.value=data.digest;
+  }catch(e){watchStatus.textContent=e.message}
+ };
+ let routerClock=null;
+ async function read(){
+  const id=router.value;
+  if(!id)return;
+  const request=draft?.request_id||'';
+  try{
+   const data=await api(path+'?'+new URLSearchParams({router_id:id,request_id:request}));
+   if(router.value!==id||(draft?.request_id||'')!==request)return;
+   routerClock=Number.isSafeInteger(data.request_time_ms)?[data.request_time_ms,performance.now()]:null;
+   blocked=Boolean(data.blocker);
+   state.textContent=t(data.blocker);
+   byId('routerInventory').textContent=JSON.stringify(data.inventory,null,2);
+   const transaction=data.inventory.core_transaction;
+   byId('routerChannels').textContent=t(transaction?.phase==='COMMITTED'?'trialVerified':'unverified');
+   const selection=retained.value;
+   retained.replaceChildren(new Option(t('selectRollback'),''));
+   for(const row of data.inventory.retained_rollbacks||[])retained.append(new Option(row.version,row.version+' '+row.digest));
+   if(selection&&[...retained.options].some(option=>option.value===selection))retained.value=selection;
+   byId('routerCoreHistory').textContent=data.tasks.map(row=>[t(row.action),row.version,phaseLabel(row.state),row.request_id].filter(Boolean).join(' · ')).join('\n');
+   if(draft){
+    watchStatus.textContent=[draft.request_id,data.watch?phaseLabel(data.watch.state):t('routerWatch')].join(' · ');
+    if(data.watch){
+     blocked=true;
+     if(terminal.has(data.watch.state)){
+      try{localStorage.removeItem(key);draft=null;blocked=Boolean(data.blocker)}catch{}
+     }
+    }
+   }
+   controls();
+   if(draft&&data.watch)submit.disabled=true;
+  }catch(e){blocked=true;state.textContent=e.message;controls()}
+ }
+ byId('routerCoreForm').onsubmit=async event=>{
+  event.preventDefault();
+  if(posting)return;
+  if(!draft){
+   const op=action.value,pinned=!['restart','recover'].includes(op);
+   const version=pinned?byId('routerVersion').value.trim():null;
+   const digest=pinned?byId('routerDigest').value.trim():null;
+   if(pinned&&(!/^v[0-9]{1,4}\.[0-9]{1,3}\.[0-9]{1,3}$/.test(version)||!/^([0-9a-f]{64})$/.test(digest))){
+    watchStatus.textContent=t('rejected');return;
+   }
+   if(!confirm(t(op==='prepare'?'confirm':'routerDisconnect')+' '+router.value))return;
+   try{
+    const id=requestId(routerClock).replace(/-/g,'');
+    const payload={request_id:id,router_id:router.value,action:op,version,digest,
+                   channel:pinned&&op!=='rollback'?byId('routerChannel').value:null,confirmed:true};
+    localStorage.setItem(key,JSON.stringify(payload));draft=payload;
+   }catch{watchStatus.textContent=t('storage');return}
+  }
+  posting=true;controls();
+  try{
+   await api(path,{method:'POST',headers:{'Content-Type':'application/json','X-Unified-Xray-CSRF':token},
+                   body:JSON.stringify(draft)});
+  }catch(e){
+   if(e.requestState==='rejected'){
+    try{localStorage.removeItem(key);draft=null}catch{}
+   }
+   watchStatus.textContent=e.message;
+  }finally{posting=false;void read()}
+ };
+ byId('routerCore').hidden=false;
+ router.onchange=()=>{blocked=true;releases=[];retained.replaceChildren();releaseOptions();routerVersion.value='';routerDigest.value='';controls();void read()};
+ api(path).then(data=>{
+  for(const row of data.routers){
+   const option=document.createElement('option');option.value=row.id;option.textContent=row.name+' · '+row.id;
+   router.append(option);
+  }
+  if(draft)router.value=draft.router_id;
+  controls();void read();
+  setInterval(read,5000);
+ }).catch(e=>{state.textContent=e.message});
+}
+initRouterCore();
 </script></body></html>

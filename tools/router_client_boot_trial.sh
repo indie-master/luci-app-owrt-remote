@@ -175,6 +175,9 @@ runtime_ok() {
 request_reboot() { /sbin/reboot; }
 case "${1:-}" in
 arm)
+    # These historical rollback bundles may restore an agent predating the core selector.
+    [ ! -e "$S/core.journal" ] && [ ! -L "$S/core.journal" ] ||
+        fail 'managed core requires a core-aware rollback bundle'
     [ "$#" = 3 ] || [ "$#" = 4 ] || fail 'arm ROUTER_ID BUNDLE_SHA256 [NEXT_SHA256]'
     [ -z "$(phase)" ] && [ ! -e "$INIT" ] && [ ! -L "$INIT" ] && [ ! -e "$BOOT" ] && [ ! -L "$BOOT" ] || fail 'trial already exists'
     [ -f "$TX" ] && [ ! -L "$TX" ] && sh -n "$TX" || fail 'disk recovery runner unavailable'

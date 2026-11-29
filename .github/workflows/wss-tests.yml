@@ -42,6 +42,19 @@ jobs:
         run: python3 -m unittest discover -s tests -p 'test_router_fresh_install.py' -v
       - name: Run WSS backwards-compatibility tests
         run: python3 -m unittest discover -s tests -p 'test_wss_transport.py' -v
+      - name: Check OpenWrt Core inventory and heartbeat schema
+        run: python3 -m unittest discover -s tests -p 'test_router_core_inventory.py' -v
+      - name: Exercise router core transaction and HUB receipt regressions
+        run: python3 -m unittest discover -s tests -p 'test_router_core_transaction.py' -v
+      - name: Exercise individual Router Core tasks and browser reload
+        run: |
+          python3 -m unittest discover -s tests -p 'test_router_core_tasks.py' -v
+          node tests/test_xray_core_manager_ui.cjs
+      - name: Check local OpenWrt Xray preparation against isolated fixtures
+        run: |
+          python3 -m py_compile tools/router_xray_prepare.py docker/xray_releases.py
+          python3 -m unittest discover -s tests -p 'test_router_xray_prepare.py' -v
+          python3 -m unittest discover -s tests -p 'test_router_core_lightweight.py' -v
       - name: Run strictly isolated hardware compatibility probe in CI
         run: |
           sh tools/openwrt_hardware_compat_probe.sh
@@ -90,13 +103,21 @@ jobs:
           sudo apt-get install -y -qq busybox-static
           BB="$(command -v busybox)"
           mkdir -p "$RUNNER_TEMP/ro-busybox"
-          for app in sh tar awk grep sed sort sha256sum cp mv rm mkdir rmdir chmod ln df wc head tr od nohup sleep cat date dirname mktemp cmp dd hexdump; do
+          for app in sh tar awk grep sed sort sha256sum cp mv rm mkdir rmdir chmod ln df wc head tr od nohup sleep cat date dirname mktemp cmp dd hexdump stat timeout env gzip sync cut; do
             ln -s "$BB" "$RUNNER_TEMP/ro-busybox/$app"
           done
           RO_TEST_SHELL="$BB sh" PATH="$RUNNER_TEMP/ro-busybox:$PATH" \
             python3 -m unittest discover -s tests -p 'test_router_bundle_guard.py' -v
           RO_TEST_SHELL="$BB sh" PATH="$RUNNER_TEMP/ro-busybox:$PATH" \
             python3 -m unittest discover -s tests -p 'test_router_pilot_transaction.py' -v
+          RO_TEST_SHELL="$BB ash" PATH="$RUNNER_TEMP/ro-busybox:$PATH" \
+            python3 -m unittest discover -s tests -p 'test_router_core_lightweight.py' -v
+          RO_TEST_SHELL="$BB ash" PATH="$RUNNER_TEMP/ro-busybox:$PATH" \
+            python3 -m unittest discover -s tests -p 'test_router_xray_prepare.py' -v
+          RO_TEST_SHELL="$BB ash" PATH="$RUNNER_TEMP/ro-busybox:$PATH" \
+            python3 -m unittest discover -s tests -p 'test_router_core_transaction.py' -v
+          RO_TEST_SHELL="$BB ash" PATH="$RUNNER_TEMP/ro-busybox:$PATH" \
+            python3 -m unittest discover -s tests -p 'test_router_core_tasks.py' -v
           PATH="$RUNNER_TEMP/ro-busybox:$PATH" "$BB" sh tools/openwrt_synthetic_update_cycle.sh
           PATH="$RUNNER_TEMP/ro-busybox:$PATH" "$BB" sh tools/openwrt_synthetic_update_cycle.sh --self-test-procd
       - name: Test original v119 features and protocol surfaces are retained

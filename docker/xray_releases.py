@@ -15,6 +15,8 @@ import urllib.request
 import urllib.error
 
 RELEASES = "https://api.github.com/repos/XTLS/Xray-core/releases?per_page=10"
+TAG_RELEASE = "https://api.github.com/repos/XTLS/Xray-core/releases/tags/"
+ASSET_BASE = "https://github.com/XTLS/Xray-core/releases/download/"
 VERSION = re.compile(r"^v([0-9]{1,4}\.[0-9]{1,3}\.[0-9]{1,3})$")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 REGISTRY = "ghcr.io/xtls/xray-core"
@@ -32,27 +34,73 @@ def version_key(tag):
     return tuple(map(int, tag[1:].split(".")))
 
 
-def release_catalog():
+class NoReleaseRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise RuntimeError("Unexpected GitHub releases redirect")
+
+
+def read_release_document(url, *, strict=False):
+    request = urllib.request.Request(
+        url, headers={"Accept": "application/vnd.github+json",
+                      "User-Agent": "Router-Orchestrator-release-checker"})
+    open_url = urllib.request.urlopen
+    if strict:
+        open_url = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoReleaseRedirect()).open
+    with open_url(request, timeout=8) as response:
+        require(response.status == 200 and response.geturl() == request.full_url,
+                "GitHub releases unavailable")
+        raw = response.read(MAX_BYTES + 1)
+        require(len(raw) <= MAX_BYTES, "GitHub release document exceeds limit")
+    return json.loads(raw)
+
+
+def release_entry(item):
+    if not isinstance(item, dict) or item.get("draft") is not False:
+        return None
+    tag, date, testing = (item.get(key) for key in ("tag_name", "published_at", "prerelease"))
+    if (isinstance(tag, str) and VERSION.fullmatch(tag) and type(testing) is bool and
+            isinstance(date, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", date)):
+        return {"version": tag, "published_at": date, "testing": testing}
+    return None
+
+
+def release_assets(item, tag):
+    assets = item.get("assets")
+    require(isinstance(assets, list) and len(assets) <= 256, "Invalid release assets")
+    result = {}
+    for asset in assets:
+        require(isinstance(asset, dict), "Invalid release asset")
+        name = asset.get("name")
+        if not isinstance(name, str) or not re.fullmatch(r"Xray-linux-[\w.-]+\.zip(?:\.dgst)?", name, re.ASCII):
+            continue
+        url = ASSET_BASE + tag + "/" + name
+        size = asset.get("size")
+        require(name not in result and asset.get("browser_download_url") == url
+                and type(size) is int and size > 0, "Invalid official Linux release asset")
+        result[name] = {"url": url, "size": size, "digest": asset.get("digest")}
+    return result
+
+
+def release_for_tag(tag):
+    version_key(tag)
+    item = read_release_document(TAG_RELEASE + tag, strict=True)
+    entry = release_entry(item)
+    require(entry is not None and entry["version"] == tag, "Release tag metadata mismatch")
+    return {**entry, "assets": release_assets(item, tag)}
+
+
+def release_catalog(*, include_assets=False):
     entries = {}
     for page in range(1, 4):
-        request = urllib.request.Request(
-            RELEASES + "&page=" + str(page),
-            headers={"Accept": "application/vnd.github+json",
-                     "User-Agent": "Router-Orchestrator-release-checker"})
-        with urllib.request.urlopen(request, timeout=8) as response:
-            require(response.status == 200 and response.geturl() == request.full_url,
-                    "GitHub releases unavailable")
-            raw = response.read(MAX_BYTES + 1)
-            require(len(raw) <= MAX_BYTES, "GitHub release page exceeds limit")
-        items = json.loads(raw)
+        items = read_release_document(RELEASES + "&page=" + str(page), strict=include_assets)
         require(isinstance(items, list) and len(items) <= 10, "Invalid releases document")
         for item in items:
-            if not isinstance(item, dict) or item.get("draft") is not False:
-                continue
-            tag, date, testing = (item.get(key) for key in ("tag_name", "published_at", "prerelease"))
-            if (isinstance(tag, str) and VERSION.fullmatch(tag) and type(testing) is bool and
-                    isinstance(date, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", date)):
-                entries.setdefault(tag, {"version": tag, "published_at": date, "testing": testing})
+            entry = release_entry(item)
+            if entry:
+                tag = entry["version"]
+                if include_assets:
+                    entry["assets"] = release_assets(item, tag)
+                entries.setdefault(tag, entry)
         if len(items) < 10:
             break
     require(any(not item["testing"] for item in entries.values()), "No published stable releases")

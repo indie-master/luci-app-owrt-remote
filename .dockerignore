@@ -13,3 +13,5 @@
 !vps/owrt-remote-hub.py
 !vps/static/
 !vps/static/**
+!tools/
+!tools/router_xray_prepare.py
