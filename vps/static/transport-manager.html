@@ -35,7 +35,8 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
 <label>Идентификатор<input name="name" required maxlength="64" pattern="[A-Za-z0-9_\-]{1,64}"></label>
 <label>Название<input name="label" required maxlength="100"></label>
 <label>Транспорт<select name="transport">
-<option value="wss">WSS/TLS</option><option value="reality-tcp">REALITY TCP</option>
+<option value="wss">WSS/TLS</option><option value="tcp-tls">TCP/TLS</option><option value="reality-tcp">REALITY TCP</option>
+<option value="reality-xhttp">XHTTP/REALITY</option><option value="reality-grpc">gRPC/REALITY</option>
 <option value="xhttp">XHTTP/TLS</option><option value="grpc">gRPC/TLS</option>
 </select></label>
 <label>Публичный порт<input name="public_port" type="number" readonly></label>
@@ -62,6 +63,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
 <label>Второй резерв<select id="second-fallback"></select></label>
 </div>
 <p id="router-active-profile"></p>
+<p id="router-transport-health"></p>
 <div class="actions">
 <button type="button" id="issue-router-identity" disabled>Выпустить токен роутера</button>
 <button type="button" id="save-assignment" disabled>Сохранить назначение</button>
@@ -81,14 +83,16 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
 </div>
 <p id="agent-task-status" role="status"></p>
 </section>
-<section><h2>TCP Legacy</h2><p>Совместимость с существующими роутерами.</p><ul id="legacy"></ul></section>
+<section id="legacy-section" hidden><h2>TCP Legacy</h2><p>Совместимость с существующими роутерами.</p><ul id="legacy"></ul></section>
 <script>
 'use strict';
 const get = id => document.getElementById(id);
 const form = get('editor'), input = form.elements, fields = get('editor-fields');
+const realityFields = ['target_host', 'target_port', 'server_names'];
 const kinds = {
- wss: ['path'], 'reality-tcp': ['target_host', 'target_port', 'server_names'],
- xhttp: ['path'], grpc: ['service_name'],
+ 'tcp-tls': [], wss: ['path'], xhttp: ['path'], grpc: ['service_name'],
+ 'reality-tcp': realityFields, 'reality-xhttp': [...realityFields, 'path'],
+ 'reality-grpc': [...realityFields, 'service_name'],
 };
 let publicPort, busy = false, catalogData, assignmentBusy = false, identityTimer;
 
@@ -156,27 +160,29 @@ function revisionRow(revision) {
    finally { buttons.forEach(button => {button.disabled = false;}); }
   }));
  }
- if (!revision.published) {
-  add('В новую ревизию', async () => {
+ for (const [caption, clone] of [['В новую ревизию', false], ['Клонировать', true]]) {
+  add(caption, async () => {
    const detail = await api('detail', ref);
    if (busy) return 'Дождитесь окончания сохранения формы.';
    const {profile} = detail;
-   input.name.value = profile.name;
+   input.name.value = clone ? '' : profile.name;
    input.label.value = label;
    input.remote_host.value = detail.remote_host;
    input.transport.value = profile.transport;
-   input.server_name.value = profile.server_name;
+   input.server_name.value = clone ? '' : profile.server_name;
    input.port.value = 0;
    for (const key of kinds[profile.transport]) {
     input[key].value = key === 'server_names'
-     ? profile[key].filter(name => name !== profile.server_name).join(', ') : profile[key];
+     ? (clone ? '' : profile[key].filter(name => name !== profile.server_name).join(', ')) : profile[key];
    }
    updateFields();
-   get('editor-title').textContent = 'Новая ревизия ' + profile_id;
+   get('editor-title').textContent = (clone ? 'Копия ' : 'Новая ревизия ') + profile_id;
    get('editor-status').textContent = '';
-   input.label.focus();
+   (clone ? input.name : input.label).focus();
    return 'Параметры загружены в форму.';
   });
+ }
+ if (!revision.published) {
   const syntax = data => data.xray_validated && data.client_syntax_validated
    ? 'Синтаксис серверной и клиентской конфигураций проверен Xray.'
    : 'Проверка конфигураций не подтверждена.';
@@ -251,6 +257,20 @@ function assignmentEditor(reset = true) {
  get('router-active-profile').textContent = router?.active_profile
   ? 'На роутере активна ревизия ' + value(router.active_profile)
   : router ? 'На роутере используется исходный канал WSS.' : '';
+ const health = router?.transport_health;
+ const reasons = {manual: 'ручное переключение', activate: 'ручное переключение', rollback: 'откат',
+  loss: 'потеря связи', checks: 'доля неуспешных проверок', latency: 'высокая задержка',
+  enrollment: 'переход с исходного канала', primary_return: 'возврат на основной'};
+ get('router-transport-health').textContent = health ? [
+  health.enabled ? 'Автопереключение включено' : 'Автопереключение выключено',
+  'потеря ' + health.loss_seconds + ' с',
+  'задержка ' + health.critical_latency_ms + ' мс',
+  'ошибки ' + health.failed_percent + '%',
+  'возврат через ' + health.primary_stable_seconds + ' с стабильной связи',
+  'пауза ' + health.cooldown_seconds + ' с',
+  'heartbeat ' + health.heartbeat_seconds + ' с',
+  reasons[health.reason] ? 'последняя причина — ' + reasons[health.reason] : ''
+ ].filter(Boolean).join(' · ') : '';
  get('issue-router-identity').disabled = !router || assignmentBusy;
  const task = router?.task;
  const ongoing = task && ['queued', 'running'].includes(task.state);
@@ -356,11 +376,7 @@ async function refresh(message = '') {
    entry.textContent = router.name + ' · ' + router.id;
    return entry;
   }));
-  if (!data.legacy_routers.length) {
-   const entry = document.createElement('li');
-   entry.textContent = 'Зарегистрированных устройств TCP Legacy нет.';
-   get('legacy').append(entry);
-  }
+  get('legacy-section').hidden = data.legacy_routers.length === 0;
   status.textContent = message + (data.revisions.length ? '' : 'Каталог пуст. ') +
    'Обновлено в ' + new Date().toLocaleTimeString();
  } catch (error) {
@@ -380,7 +396,7 @@ form.addEventListener('submit', async event => {
  const profile = {name: values.name, port: Number(values.port), transport: values.transport,
   server_name: values.server_name};
  for (const key of kinds[profile.transport]) profile[key] = values[key];
- if (profile.transport === 'reality-tcp') {
+ if (kinds[profile.transport].includes('target_host')) {
   profile.target_port = Number(profile.target_port);
   profile.server_names = [...new Set([profile.server_name, ...profile.server_names.split(',')]
    .map(name => name.trim()).filter(Boolean))];

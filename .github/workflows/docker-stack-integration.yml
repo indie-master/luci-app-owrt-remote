@@ -18,6 +18,7 @@ on:
       - 'tests/test_unified_xray_adapter.py'
       - 'tests/test_unified_core_manager.py'
       - 'tests/test_openwrt_transport_pilot.py'
+      - 'tests/test_transport_manager_agent.py'
       - 'tests/openwrt_transport_lifecycle_fixture.sh'
       - 'vps/**'
   workflow_dispatch:
@@ -53,9 +54,18 @@ jobs:
           python3 -m unittest discover -s tests -p test_docker_backup_recovery.py
           python3 -m unittest discover -s tests -p test_openwrt_transport_pilot.py
           sh -n tests/openwrt_transport_lifecycle_fixture.sh
+          python3 -m unittest discover -s tests -p test_transport_manager_agent.py
           sudo env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_unified_xray_adapter.py
           sudo env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_unified_core_manager.py
           sudo env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_stack_host_install.py
+      - name: Test OpenWrt transport state handling with BusyBox ash
+        run: |
+          if ! command -v busybox >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends busybox-static
+          fi
+          busybox ash -n files/usr/sbin/owrt-remote
+          RO_TEST_BUSYBOX=1 python3 -m unittest discover -s tests -p test_transport_manager_agent.py
       - name: Verify pinned Docker Compose plugin
         run: |
           set -euo pipefail

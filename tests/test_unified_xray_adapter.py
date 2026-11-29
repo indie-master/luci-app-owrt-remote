@@ -27,7 +27,9 @@ from docker_stack_integration_ci import (AdapterCheckFailed, adapter_check, adap
                                          probe_log_categories)
 from stack_runtime import OWNER, REVISION, Stack
 from unified_xray_adapter import MAX_REQUEST, XRAY_TMPFS, Adapter, parameters, read_request
-from unified_transport_runtime import Runtime as TransportRuntime, receipt, reserve_probe_sockets
+from unified_transport_runtime import (
+    Runtime as TransportRuntime, check_reality_ingress_loop, receipt, reserve_probe_sockets,
+)
 from secure_profile_store import connection, load_artifact
 from unified_xray_state import XrayState, assignment_id, encode
 
@@ -36,6 +38,26 @@ hub = importlib.util.module_from_spec(HUB_SPEC)
 sys.modules[HUB_SPEC.name] = hub
 with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"OWRT_REMOTE_STATE_DIR": directory}):
     HUB_SPEC.loader.exec_module(hub)
+
+
+class RealityIngressLoopTest(unittest.TestCase):
+    def test_alias_and_loopback_targets_are_rejected_on_stack_ports(self):
+        item = {"remote_host": "dial.example.invalid", "public_port": 443,
+                "profile": {"transport": "reality-xhttp", "target_host": "alias.example.invalid",
+                            "target_port": 443}}
+        for alias in ("192.0.2.10", "::ffff:192.0.2.10", "127.0.0.1"):
+            with self.subTest(alias=alias):
+                addresses = iter((alias, "192.0.2.10"))
+
+                def lookup(host, port, **kwargs):
+                    return [(None, None, None, None, (next(addresses), port))]
+
+                with patch("unified_transport_runtime.socket.getaddrinfo", side_effect=lookup):
+                    with self.assertRaisesRegex(m.Blocked, "may loop"):
+                        check_reality_ingress_loop(item, {443, 30123})
+        with patch("unified_transport_runtime.socket.getaddrinfo") as lookup:
+            check_reality_ingress_loop(item, {30123})
+            lookup.assert_not_called()
 
 
 def router(port=30100):
@@ -264,6 +286,19 @@ class WebAuthorizationTests(unittest.TestCase):
                 self.assertIn("X-Unified-Xray-CSRF", page)
                 self.assertNotIn("/api/transports/router/pilot", page)
 
+    def test_reported_transport_health_is_strict_and_optional(self):
+        policy = {"enabled": True, "reason": "loss", "loss_seconds": 60, "critical_latency_ms": 1500,
+                  "failed_percent": 50, "primary_stable_seconds": 180, "cooldown_seconds": 120,
+                  "heartbeat_seconds": 30}
+        self.assertEqual(hub.reported_transport_health({"status_json": json.dumps({
+            "transport_health": policy,
+        })}), policy)
+        for invalid in ({**policy, "loss_seconds": True}, {**policy, "reason": "unknown"},
+                        {**policy, "extra": "ignored"}, None):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(hub.transport_health_report(invalid))
+        self.assertIsNone(hub.reported_transport_health({"status_json": "{}"}))
+
     def test_unified_delete_rejects_boolean_confirmation(self):
         handler = Mock()
         handler.read_payload.return_value = {"profile_id": "demo", "revision": 1, "confirmed": True}
@@ -423,6 +458,41 @@ class TransactionTests(unittest.TestCase):
             with self.subTest(op=op), self.assertRaisesRegex(m.Blocked, "intentionally stopped"):
                 self.call(op)
         self.adapter.restart.assert_not_called()
+
+    def test_new_secure_profiles_seal_and_validate_through_catalog(self):
+        host = "lifecycle.example.invalid"
+        tls = self.root / "tls"
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+             "-subj", "/CN=" + host, "-addext", "subjectAltName=DNS:" + host,
+             "-keyout", str(tls / "privkey.pem"), "-out", str(tls / "fullchain.pem")],
+            check=True, capture_output=True, timeout=10,
+        )
+        transports = {
+            "tcp-tls": {},
+            "reality-xhttp": {"path": "/reverse/"},
+            "reality-grpc": {"service_name": "reverse"},
+        }
+        with patch("unified_transport_catalog.live_tcp_ports", return_value=set()):
+            for index, (transport, fields) in enumerate(transports.items(), start=1):
+                with self.subTest(transport=transport):
+                    ref = {"profile_id": transport, "revision": 1}
+                    sni = host if transport == "tcp-tls" else transport + "." + host
+                    if transport.startswith("reality-"):
+                        fields = {**fields, "target_host": "decoy.example.invalid",
+                                  "target_port": 443, "server_names": [sni]}
+                    profile = {"name": transport, "transport": transport, "port": 30130 + index,
+                               "server_name": sni, **fields}
+                    self.call("transport.draft", profile=profile, label=transport,
+                              remote_host="127.0.0.1", public_port=self.stack.plan["public"])
+                    self.assertEqual(self.call("transport.detail", **ref)["profile"], profile)
+                    self.assertTrue(self.call("transport.validate", **ref)["client_syntax_validated"])
+                    with connection(self.stack.transport_store) as db:
+                        sealed, _, published = load_artifact(db, **ref)
+                    self.assertFalse(published)
+                    if transport.startswith("reality-"):
+                        self.assertEqual(len(sealed["profile"]["private_key"]), 43)
+                        self.assertEqual(len(sealed["profile"]["short_ids"][0]), 16)
 
     def test_profile_publish_requires_approval_and_commits_matching_receipt(self):
         host = "lifecycle.example.invalid"

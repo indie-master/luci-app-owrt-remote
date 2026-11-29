@@ -28,7 +28,7 @@ from stack_runtime import Ingress, Stack, docker, websocket
 from secure_profile_store import connection, load_artifact, reality_keys, save_draft
 from secure_reverse_probe import build_probe
 from rehearse_secure_reverse import Proof, proof_matches, reserve
-from transport_profiles import ProfileError
+from transport_profiles import REALITY_PROFILES, SECURE_PROFILES, ProfileError
 from orchestrator_stack_config import STREAM_MODULE, render_external, render_internal, stack_plan
 from unified_core_manager import PINNED_CORE, baseline as core_baseline, preparation_directory
 from xray_releases import VERSION as CORE_VERSION
@@ -39,7 +39,7 @@ from unified_transport_catalog import initialize_stage, record_stage, stage_stat
 HUB = "hub.example.invalid"
 PASSTHROUGH = "pass.example.invalid"
 LIFECYCLE_HOST = "lifecycle.example.invalid"
-PROFILE_TRANSPORTS = ("wss", "reality-tcp", "xhttp", "grpc")
+ADDITIONAL_PROFILES = tuple(profile for profile in SECURE_PROFILES if profile != "wss")
 WS_PATH = "/owrt-ws/"
 CI_LABEL = "org.router-orchestrator.integration"
 
@@ -112,7 +112,7 @@ def fixture(root, mode, project, hub_image, nginx, xray, backend="external_reado
     if backend == "unified_adapter":
         cert(root / "tls" / LIFECYCLE_HOST, LIFECYCLE_HOST)
         if mode == "standalone":
-            for transport in PROFILE_TRANSPORTS[1:]:
+            for transport in ADDITIONAL_PROFILES:
                 host = f"{transport}.{LIFECYCLE_HOST}"
                 cert(root / "tls" / host, host)
     (root / "xray").mkdir()
@@ -294,7 +294,7 @@ render_client_config --stdout
 def verify_secure_reverse(root, config, module, project):
     """Exercise real transport I/O with synthetic clients on loopback."""
     version = "Xray " + os.environ["RO_CI_XRAY_VERSION"]
-    for transport in PROFILE_TRANSPORTS:
+    for transport in SECURE_PROFILES:
         with adapter_check("secure-reverse", transport), contextlib.ExitStack() as resources:
             directory = root / ("reverse-" + transport)
             directory.mkdir(mode=0o700)
@@ -309,7 +309,7 @@ def verify_secure_reverse(root, config, module, project):
                 resources.callback(proof.close)
             profile = {"name": "ci-probe", "transport": transport, "port": backend,
                        "server_name": host, "path": "/ci-reverse/", "service_name": "ci_reverse"}
-            if transport == "reality-tcp":
+            if transport in REALITY_PROFILES:
                 profile.update(server_names=[host], target_host="127.0.0.1", target_port=decoy)
                 reality_keys(profile)
                 sockets[6].close()
@@ -1317,11 +1317,11 @@ def test_profile_lifecycle(env, config, project, backend_port, transport="wss", 
     name = "lifecycle-" + transport
     host = LIFECYCLE_HOST if transport == "wss" else f"{transport}.{LIFECYCLE_HOST}"
     profile = {"name": name, "transport": transport, "server_name": host, "port": backend_port}
-    if transport == "reality-tcp":
+    if transport in REALITY_PROFILES:
         profile.update(target_host="127.0.0.1", target_port=target_port, server_names=[host])
-    elif transport == "grpc":
+    if transport in {"grpc", "reality-grpc"}:
         profile["service_name"] = "lifecycle_ci"
-    else:
+    if transport in {"wss", "xhttp", "reality-xhttp"}:
         profile["path"] = "/lifecycle/"
     class FixtureTrustAdapter(Adapter):
         def test_config(self, stack, release, data):
@@ -1341,7 +1341,7 @@ def test_profile_lifecycle(env, config, project, backend_port, transport="wss", 
                 if args[:3] == ("rm", "-f", "-v") and len(args) == 4 and args[3] == probe_id:
                     summaries["client"] = fixture_probe_summary(probe_id)
                     summaries["server"] = fixture_probe_summary(stack.name + "-xray")
-                if args[:2] == ("run", "-d") and transport != "reality-tcp":
+                if args[:2] == ("run", "-d") and transport not in REALITY_PROFILES:
                     certificate = f"/etc/router-orchestrator/tls/{host}/fullchain.pem"
                     tls = stack.config["RO_TLS_DIR"]
                     options = ("--mount", f"type=bind,src={tls},dst=/etc/router-orchestrator/tls,readonly",
@@ -1548,19 +1548,22 @@ with check('profile-recovery', 'committed-disable-recovered'):
 
 
 def test_additional_profiles(env, config, project):
-    backend, target = choose_ports(2)
-    tls = env.parent / "tls" / f"reality-tcp.{LIFECYCLE_HOST}"
-    with subprocess.Popen(
-            ["openssl", "s_server", "-accept", f"127.0.0.1:{target}", "-tls1_3", "-alpn", "h2",
-             "-cert", str(tls / "fullchain.pem"), "-key", str(tls / "privkey.pem"), "-quiet"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as server:
-        try:
-            test_profile_lifecycle(env, config, project, backend, "reality-tcp", target)
-        finally:
-            server.terminate()
-            server.wait(timeout=5)
-    for transport in ("xhttp", "grpc"):
-        test_profile_lifecycle(env, config, project, choose_ports(1)[0], transport)
+    for transport in ADDITIONAL_PROFILES:
+        if transport not in REALITY_PROFILES:
+            test_profile_lifecycle(env, config, project, choose_ports(1)[0], transport)
+            continue
+
+        backend, target = choose_ports(2)
+        tls = env.parent / "tls" / f"{transport}.{LIFECYCLE_HOST}"
+        with subprocess.Popen(
+                ["openssl", "s_server", "-accept", f"127.0.0.1:{target}", "-tls1_3", "-alpn", "h2",
+                 "-cert", str(tls / "fullchain.pem"), "-key", str(tls / "privkey.pem"), "-quiet"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as server:
+            try:
+                test_profile_lifecycle(env, config, project, backend, transport, target)
+            finally:
+                server.terminate()
+                server.wait(timeout=5)
 
 
 def main():

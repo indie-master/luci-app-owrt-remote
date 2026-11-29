@@ -9,7 +9,7 @@ fail() { printf '%s\n' "OpenWrt transport fixture: $*" >&2; exit 1; }
 	fail 'virtual fixture marker missing'
 slot="${2:-}"
 case "$slot" in 0|1|2) ;; *) fail 'expected assigned revision slot 0, 1 or 2' ;; esac
-case "${3:-}" in wss|xhttp|grpc|reality-tcp) ;; *) fail 'expected transport name' ;; esac
+case "${3:-}" in tcp-tls|wss|xhttp|grpc|reality-tcp|reality-xhttp|reality-grpc) ;; *) fail 'expected transport name' ;; esac
 [ -s /etc/router-orchestrator/transport/identity ] ||
 	[ -n "$(uci -q get owrtremote.main.transport_identity)" ] || fail 'fixture identity missing'
 [ "$(uci -q get owrtremote.main.transport_fallback_enabled || printf '0')" = 0 ] ||
@@ -37,7 +37,13 @@ primary_pid() {
 	return 1
 }
 
-case "${3:-}" in wss) expected=ws ;; reality-tcp) expected=tcp ;; *) expected="$3" ;; esac
+security=tls
+case "$3" in
+	tcp-tls) expected=tcp ;;
+	wss) expected=ws ;;
+	reality-*) expected="${3#reality-}"; security=reality ;;
+	*) expected="$3" ;;
+esac
 "$agent" heartbeat >/dev/null
 "$agent" transport-stage enrollment
 "$agent" transport-probe >/dev/null
@@ -48,10 +54,8 @@ before="$(primary_pid)" || fail 'enrollment Xray is missing'
 "$agent" transport-activate
 [ "$(primary_pid)" != "$before" ] || fail 'activation did not replace the owned Xray'
 [ "$(transport_network)" = "$expected" ] || fail 'running configuration selected the wrong transport'
-if [ "$3" = reality-tcp ]; then
-	[ "$(jsonfilter -i "$xray_config" -e '@.outbounds[2].streamSettings.security')" = reality ] ||
-		fail 'REALITY security missing'
-fi
+[ "$(jsonfilter -i "$xray_config" -e '@.outbounds[2].streamSettings.security')" = "$security" ] ||
+	fail 'running configuration selected the wrong security'
 committed="$(jsonfilter -i "$active" -e '@.remarks')"
 case "$committed" in ro-profile:*) ;; *) fail 'profile was not persisted' ;; esac
 "$agent" transport-probe >/dev/null

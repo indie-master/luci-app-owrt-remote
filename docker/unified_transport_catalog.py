@@ -16,15 +16,19 @@ from secure_profile_store import (
     connection, discard_draft, list_revisions, load_artifact, save_allocated_draft,
 )
 from stack_runtime import protected
-from transport_profiles import ProfileError, render_router_outbound
+from transport_profiles import REALITY_PROFILES, ProfileError, render_router_outbound
 from unified_xray_state import MAX_CONFIG, encode, read_private
 import unified_transport_runtime as lifecycle
 
+REALITY_FIELDS = {"target_host", "target_port", "server_names"}
 FIELDS = {
+    "tcp-tls": set(),
     "wss": {"path"},
     "xhttp": {"path"},
     "grpc": {"service_name"},
-    "reality-tcp": {"target_host", "target_port", "server_names"},
+    "reality-tcp": REALITY_FIELDS,
+    "reality-xhttp": REALITY_FIELDS | {"path"},
+    "reality-grpc": REALITY_FIELDS | {"service_name"},
 }
 COMMON = {"name", "transport", "port", "server_name"}
 OPERATIONS = {
@@ -104,7 +108,7 @@ def record_stage(db, op, ref, stage_sha256, requested_digest=None):
 
 
 def tls_binding(stack, profile):
-    if profile["transport"] == "reality-tcp":
+    if profile["transport"] in REALITY_PROFILES:
         return None
     root = Path(stack.config["RO_TLS_DIR"])
     paths = [Path(profile[field]).relative_to(CONTAINER_TLS)
@@ -162,6 +166,9 @@ def validate_draft_input(profile):
     fields = FIELDS.get(profile["transport"])
     if fields is None or set(profile) != COMMON | fields:
         raise ProfileError("invalid fields for transport type")
+    if "path" in fields and (not isinstance(profile["path"], str) or
+                             not re.fullmatch(r"/[A-Za-z0-9/._~-]{0,255}", profile["path"])):
+        raise ProfileError("path is incompatible with the router transport renderer")
 
 
 def handle(adapter, stack, release, state, op, args, *, container=None, runtime=None):
@@ -235,12 +242,12 @@ def handle(adapter, stack, release, state, op, args, *, container=None, runtime=
             if args["public_port"] != stack.plan["public"]:
                 raise ProfileError("public port is outside the configured ingress")
             # The only certificate inventory this adapter can use is its own mount.
-            if profile["transport"] != "reality-tcp":
+            if profile["transport"] not in REALITY_PROFILES:
                 profile.update(mounted_certificate(profile["server_name"],
                                                    root=Path(stack.config["RO_TLS_DIR"])))
             elif not isinstance(profile["server_names"], list):
                 raise ProfileError("invalid SNI names")
-            names = (profile["server_names"] if profile["transport"] == "reality-tcp"
+            names = (profile["server_names"] if profile["transport"] in REALITY_PROFILES
                      else [profile["server_name"]])
             proposed = {domain(name) for name in names}
             used = {route["sni"] for route in stack_routes}

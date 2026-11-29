@@ -1,0 +1,190 @@
+"""Execute Transport Manager's POSIX functions without touching host services."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+AGENT = (ROOT / "files/usr/sbin/owrt-remote").read_text()
+sys.path.insert(0, str(ROOT / "docker"))
+from transport_profiles import REALITY_PROFILES, SECURE_PROFILES
+
+
+class TransportManagerAgentTest(unittest.TestCase):
+    def shell(self, code, directory, **env):
+        shell = ["sh"]
+        if os.getenv("RO_TEST_BUSYBOX"):
+            shell = ["busybox", "ash"]
+            self.assertIsNotNone(shutil.which(shell[0]))
+        return subprocess.run(
+            [*shell, "-c", code, "transport-test", str(directory)],
+            env={**os.environ, **env}, capture_output=True, text=True, timeout=15,
+        )
+
+    def test_saved_secure_assignments_preserve_network_and_security(self):
+        functions = AGENT.split("transport_render_assignment() (", 1)[1].split("\ntransport_stage()", 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            parser = root / "field.py"
+            parser.write_text(r"""
+import json, sys
+try:
+    expr = sys.argv[2][1:].replace('[', '.').replace(']', '')
+    value = json.load(open(sys.argv[1]))
+    for part in expr.strip('.').split('.'):
+        value = value[int(part)] if isinstance(value, list) else value[part]
+except (KeyError, IndexError):
+    sys.exit(1)
+print(value)
+""")
+            for kind in (*SECURE_PROFILES, "tcp"):
+                with self.subTest(kind=kind):
+                    network = {"wss": "ws", "tcp-tls": "tcp"}.get(kind, kind.removeprefix("reality-"))
+                    security = "reality" if kind in REALITY_PROFILES else "none" if kind == "tcp" else "tls"
+                    pair = [
+                        {"settings": {"address": "dial.example.invalid", "port": 443, "id": f"uuid-{role}",
+                                      "reverse": {"tag": f"reverse-{role}"}},
+                         "streamSettings": {"network": network, "security": security,
+                                            "tlsSettings": {"serverName": "tls.example.invalid"},
+                                            "realitySettings": {"serverName": "reality.example.invalid",
+                                                                "publicKey": "fixture", "shortId": "abcd"},
+                                            "wsSettings": {"path": "/ws/"},
+                                            "xhttpSettings": {"path": "/xhttp/"},
+                                            "grpcSettings": {"serviceName": "service"}}}
+                        for role in ("admin", "ssh")
+                    ]
+                    if security == "reality":
+                        for item in pair:
+                            del item["streamSettings"]["tlsSettings"]
+                    (root / "saved.json").write_text(json.dumps({
+                        "remarks": "ro-profile:example:1|original.example.invalid",
+                        "outbounds": [{}, {}, *pair],
+                    }))
+                    (root / "assignments.json").write_text(json.dumps({
+                        "profiles": [{"profile_id": "example", "revision": 1, "transport": kind,
+                                      "outbounds": pair}],
+                    }))
+                    for source, address in (("saved.json", "original"), ("", "dial")):
+                        code = r'''
+jsonfilter() { python3 "$transport_work/field.py" "$2" "$4"; }
+render_client_config() {
+    printf '%s %s %s %s %s %s\n' "$OWRT_REMOTE_CANDIDATE_TRANSPORT" \
+        "$OWRT_REMOTE_CANDIDATE_SNI" "$OWRT_REMOTE_CANDIDATE_HOST" \
+        "$OWRT_REMOTE_CANDIDATE_UUID" "$OWRT_REMOTE_CANDIDATE_SSH_UUID" \
+        "${OWRT_REMOTE_CANDIDATE_REALITY_SHORT_ID:-none}"
+}
+transport_work="$1"
+''' + "transport_render_assignment() (" + functions + r'''
+if [ -n "$SOURCE" ]; then
+    transport_render_assignment 0 "$1/$SOURCE"
+else
+    transport_render_assignment 0
+fi
+'''
+                        result = self.shell(code, root, SOURCE=source)
+                        if kind == "tcp":
+                            self.assertNotEqual(result.returncode, 0)
+                            continue
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        sni = "reality" if security == "reality" else "tls"
+                        short_id = "abcd" if sni == "reality" else "none"
+                        agent_kind = "ws" if kind == "wss" else kind
+                        self.assertEqual(result.stdout.strip(),
+                                         f'{agent_kind} {sni}.example.invalid '
+                                         f'{address}.example.invalid uuid-admin uuid-ssh {short_id}')
+
+    def test_interrupted_trial_boots_previous_config_offline(self):
+        functions = AGENT.split("transport_active_config() (", 1)[1].split("\n# Report the userspace", 1)[0]
+        code = r'''
+transport_dir="$1"
+transport_ref() { printf '%s' verified; }
+uci_get() { printf '%s' "$transport_dir/running.json"; }
+core_pending() { return 1; }
+transport_render_assignment() { cat "$2"; }
+validate_xray_config() { [ -s "$1" ]; }
+transport_store() { cp "$1" "$2"; }
+transport_active_config
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "active.json").write_text("candidate")
+            (root / "pending.json").write_text("previous")
+            (root / "trial-boot").write_text("a-different-boot-id")
+            launch = "transport_active_config() (" + functions + code
+            result = self.shell(launch, root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((root / "running.json").read_text(), "previous")
+            (root / "trial-boot").write_text(Path("/proc/sys/kernel/random/boot_id").read_text())
+            result = self.shell(launch, root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((root / "running.json").read_text(), "candidate")
+
+    def test_agent_reports_effective_fallback_policy_and_allowlisted_reason(self):
+        functions = AGENT.split("transport_threshold() {", 1)[1].split("\ntransport_tick()", 1)[0]
+        code = r'''
+transport_dir="$1"
+truthy() { [ "$1" = 1 ]; }
+safe_num() { printf '%s' "$1"; }
+uci_get() {
+    case "$1" in
+        transport_fallback_enabled) printf 1 ;;
+        transport_loss_seconds) printf 0090 ;;
+        transport_failed_percent) printf 9999 ;;
+        heartbeat_interval) printf 0045 ;;
+        *) printf '%s' "$2" ;;
+    esac
+}
+''' + "transport_threshold() {" + functions + "\ntransport_health_report"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "last-reason").write_text("latency")
+            result = self.shell(code, root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {
+                "enabled": True, "reason": "latency", "loss_seconds": 90, "critical_latency_ms": 1500,
+                "failed_percent": 50, "primary_stable_seconds": 180, "cooldown_seconds": 120,
+                "heartbeat_seconds": 45,
+            })
+            (root / "last-reason").write_text('unexpected"field')
+            result = self.shell(code, root)
+            self.assertEqual(json.loads(result.stdout)["reason"], "")
+
+    def test_loss_preserves_running_channel_and_limits_failed_trial_retries(self):
+        functions = AGENT.split("transport_tick() {", 1)[1].split("\ntransport_active_config()", 1)[0]
+        code = r'''
+transport_dir="$1"
+transport_work="$1"
+xray_runtime_dir() { printf '%s' "$transport_dir"; }
+awk() { printf '%s\n' "$NOW"; }
+uci_get() { printf '%s\n' "$2"; }
+safe_num() { printf '%s\n' "$1"; }
+transport_threshold() { printf '%s\n' "$2"; }
+transport_ref() { basename "$1"; }
+transport_request() {
+    case "$1" in probe) return 1 ;; profiles) [ "$REACHABLE" = yes ] ;; esac
+}
+jsonfilter() { printf false; }
+transport_assignment_target() { printf primary; }
+transport_stage() {
+    printf '%s\n' "$1" >>"$transport_dir/trials"
+    return 1
+}
+stop_xray() { touch "$transport_dir/stopped"; }
+xray_running() { [ "$RUNNING" = yes ]; }
+wan_recover_xray() { touch "$transport_dir/recovered"; }
+''' + "transport_tick() {" + functions + "\ntransport_stage_file=\"$1/staged.json\"\ntransport_tick || :"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "transport-health").write_text("1 0 1100 30 primary 55\n")
+            for now, reachable, running in ((62, "no", "no"), (92, "yes", "yes"), (122, "yes", "yes")):
+                result = self.shell(code, root, NOW=str(now), REACHABLE=reachable, RUNNING=running)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((root / "recovered").exists())
+            self.assertFalse((root / "stopped").exists())
+            self.assertEqual((root / "trials").read_text().splitlines(), ["0", "1", "2"])
+            self.assertEqual((root / "transport-health").read_text().split()[3:6], ["0", "none", "0"])

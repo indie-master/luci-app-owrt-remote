@@ -5122,6 +5122,28 @@ def reported_rollback_target(row):
     return {}
 
 
+def transport_health_report(value):
+    limits = {"loss_seconds": (10, 900), "critical_latency_ms": (100, 10000),
+              "failed_percent": (25, 100), "primary_stable_seconds": (30, 900),
+              "cooldown_seconds": (10, 900), "heartbeat_seconds": (10, 99999)}
+    reasons = {"", "manual", "activate", "rollback", "loss", "checks", "latency", "enrollment", "primary_return"}
+    if (not isinstance(value, dict) or set(value) != limits.keys() | {"enabled", "reason"}
+            or type(value["enabled"]) is not bool or not isinstance(value["reason"], str)
+            or value["reason"] not in reasons
+            or any(type(value[key]) is not int or not lower <= value[key] <= upper
+                   for key, (lower, upper) in limits.items())):
+        return None
+    return value
+
+
+def reported_transport_health(row):
+    try:
+        status = json.loads(row["status_json"] or "{}")
+    except (ValueError, TypeError):
+        return None
+    return transport_health_report(status.get("transport_health")) if isinstance(status, dict) else None
+
+
 def heartbeat(conn, payload):
     router_id = clean_router_id(payload.get("id"))
     row = get_router(conn, router_id)
@@ -20764,7 +20786,8 @@ exit 127
         result["managed_routers"] = [
             {"id": row["id"], "name": row["name"], "identity_bound": row["id"] in identities,
              "active_profile": json.loads(row["transport_active_ref"]) if row["transport_active_ref"] else None,
-             "task": tasks.get(row["id"]), **reported_rollback_target(row)}
+             "task": tasks.get(row["id"]), "transport_health": reported_transport_health(row)
+             if row["id"] in identities else None, **reported_rollback_target(row)}
             for row in rows if row["vps_transport"] == "ws"
         ]
         result["legacy_routers"] = [
@@ -21497,6 +21520,8 @@ exit 127
                             payload.pop("transport_rollback_target", None)
                         elif "transport_rollback_target" in payload:
                             transport_target(payload["transport_rollback_target"])
+                    if not authorized or transport_health_report(payload.get("transport_health")) is None:
+                        payload.pop("transport_health", None)
                     if authorized and "core_inventory" in payload:
                         payload["core_inventory"] = router_core_inventory(payload["core_inventory"])
                         core_campaign_note_rollback(conn, router_id, payload["core_inventory"])

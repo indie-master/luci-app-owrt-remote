@@ -57,6 +57,14 @@ class ManagementPageContractTests(unittest.TestCase):
         self.assertLess(source.index('<details class="advanced">'),source.index('name="router_uuid"'))
         self.assertIn("pilotPanel').hidden=!stageAvailable",source)
 
+    def test_unified_transport_catalog_offers_only_the_seven_secure_profiles(self):
+        page = (ROOT / "vps/static/transport-manager.html").read_text(encoding="utf-8")
+        selector = page.split('<select name="transport">', 1)[1].split("</select>", 1)[0]
+        self.assertCountEqual(re.findall(r'<option value="([^"]+)">', selector),
+                              ("tcp-tls", "wss", "reality-tcp", "xhttp", "grpc",
+                               "reality-xhttp", "reality-grpc"))
+        self.assertIn('id="legacy-section" hidden', page)
+
     def test_core_permissions_and_release_errors(self):
         source = (ROOT / "vps/static/xray-core-manager.html").read_text(encoding="utf-8")
         start = source.index("async function refreshVersions()")

@@ -2,9 +2,11 @@
 import contextlib
 import copy
 import hashlib
+import ipaddress
 import json
 import os
 import re
+import socket
 import stat
 import time
 import uuid
@@ -18,7 +20,7 @@ from secure_publication_transaction import atomic
 from secure_reverse_probe import build_probe
 from stack_runtime import protected
 from rehearse_secure_reverse import Proof, proof_matches, reserve
-from transport_profiles import render_router_outbound
+from transport_profiles import REALITY_PROFILES, render_router_outbound
 from unified_xray_state import MAX_CONFIG, TOKEN, assignment_id, assignment_tag, encode, profile_ports, profile_tag
 
 
@@ -43,6 +45,28 @@ def receipt(db):
     db.execute("CREATE TABLE IF NOT EXISTS unified_transport_commit (token TEXT PRIMARY KEY)")
     row = db.execute("SELECT token FROM unified_transport_commit").fetchone()
     return row[0] if row else None
+
+
+def check_reality_ingress_loop(item, listener_ports):
+    profile = item["profile"]
+    if profile["transport"] not in REALITY_PROFILES or profile["target_port"] not in listener_ports:
+        return
+
+    def addresses(host, port):
+        result = set()
+        for entry in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+            address = ipaddress.ip_address(entry[4][0].split("%")[0])
+            if isinstance(address, ipaddress.IPv6Address):
+                address = address.ipv4_mapped or address
+            result.add(address)
+        m.require(result, "REALITY ingress addresses could not be resolved")
+        return result
+
+    target = addresses(profile["target_host"], profile["target_port"])
+    dial = addresses(item["remote_host"], item["public_port"])
+    m.require(not target.intersection(dial) and
+              not any(address.is_loopback or address.is_unspecified for address in target),
+              "REALITY target may loop into a managed ingress listener")
 
 
 def reserve_probe_sockets(resources, excluded):
@@ -268,6 +292,12 @@ class Runtime:
                 m.require(route["sni"] not in occupied, "Profile SNI conflicts with another route")
                 occupied.add(route["sni"])
         data = self.state.render(record, record["routers"], profiles=candidate)
+        listener_ports = {entry["port"] for entry in json.loads(data)["inbounds"]
+                          if type(entry.get("port")) is int}
+        listener_ports.update(item["public_port"] for item in candidate)
+        for entry in additions:
+            check_reality_ingress_loop(entry, listener_ports)
+
         def commit_catalog():
             for entry in additions:
                 stored, _, _ = load_artifact(db, *key(entry))
