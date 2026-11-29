@@ -1725,7 +1725,8 @@ core_verify_file() {
 # The parent still holds every lock throughout the bounded operation.
 core_timeout() (
 	exec 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-
-	exec timeout "$@"
+	# The subshell already isolates descriptors; retain shell fixture overrides.
+	timeout "$@"
 )
 
 core_test_candidate() (
