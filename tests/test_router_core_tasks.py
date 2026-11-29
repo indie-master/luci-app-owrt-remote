@@ -1,13 +1,15 @@
 """Local SQLite and shell replay regressions for individual core operations."""
+from contextlib import closing
 from email.message import Message
 import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import shlex
 import sqlite3
 import subprocess
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -286,10 +288,8 @@ class WorkerTests(unittest.TestCase):
         (self.root / "functions").write_text(agent)
         (self.root / "core-tasks").mkdir()
 
-    def run_worker(self, commands):
-        result = subprocess.run(
-            SHELL, text=True, capture_output=True, timeout=10,
-            input=r'''
+    def worker_fixture(self):
+        return r'''
 . "$TEST_DIR/functions"
 core_update_dir="$TEST_DIR"
 core_now() { printf 10; }
@@ -323,13 +323,13 @@ jsonfilter() {
     if [ "$1" = -e ]; then
         /usr/bin/python3 -c 'import json,sys
 d=json.load(sys.stdin)
-for key in sys.argv[1][2:].split("."): d=d.get(key, "")
+for key in sys.argv[1][2:].split("."): d=d.get(key, "") if isinstance(d, dict) else ""
 print(d)' "$2"
         return
     fi
     /usr/bin/python3 -c 'import json,sys
 d=json.load(open(sys.argv[2]))
-for key in sys.argv[4][2:].split("."): d=d.get(key, "")
+for key in sys.argv[4][2:].split("."): d=d.get(key, "") if isinstance(d, dict) else ""
 print("" if d is None else d)' "$@"
 }
 core_manager() {
@@ -338,9 +338,13 @@ core_manager() {
     core_worker_bind "$core_task_action" || return 1
     printf 'COMMITTED %s %s %s\n' "$operation" "$generation" "$target" >"$TEST_DIR/journal"
 }
-''' + commands,
+'''
+
+    def run_worker(self, commands):
+        return subprocess.run(
+            SHELL, text=True, capture_output=True, timeout=10,
+            input=self.worker_fixture() + commands,
             env={**os.environ, "TEST_DIR": str(self.root)})
-        return result
 
     def task(self, ttl=60):
         (self.root / "response").write_text(json.dumps({
@@ -578,6 +582,141 @@ core_worker_poll "$TEST_DIR/core-tasks" one "$TEST_DIR"
         self.task()
         self.assertEqual(json.loads(self.run_worker(poll).stdout)["state"], "failed")
         self.assertFalse((self.root / "runs").exists())
+
+
+class CoreDeliveryIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        # Reuse the existing router and worker fixtures without inheriting their tests.
+        self.hub_fixture = CoreTaskTests()
+        self.addCleanup(self.hub_fixture.doCleanups)
+        self.hub_fixture.setUp()
+        self.worker = WorkerTests()
+        self.addCleanup(self.worker.doCleanups)
+        self.worker.setUp()
+        self.database = self.worker.root / "hub.sqlite"
+        with closing(self.connect()) as conn:
+            self.hub_fixture.conn.backup(conn)
+        self.messages = []
+
+    def connect(self):
+        conn = sqlite3.connect(self.database)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def call_hub(self, payload=None, *, agent=False, heartbeat=False):
+        # New connection per handler dispatch, including after injected response loss.
+        with closing(self.connect()) as conn:
+            handler = hub.Handler.__new__(hub.Handler)
+            handler.server = SimpleNamespace(app=SimpleNamespace(conn=lambda: conn, public_url="https://hub.example"))
+            handler.headers = Message()
+            handler.headers["Authorization"] = "Bearer " + TOKEN
+            handler.headers["X-Forwarded-Proto"] = "https"
+            handler.headers["X-Unified-Xray-CSRF"] = hub.UNIFIED_XRAY_CSRF
+            handler.headers["Origin"] = "https://hub.example"
+            handler.request_origin = lambda: "https://hub.example"
+            handler.client_address = ("127.0.0.1", 0)
+            handler.request = None
+            handler.require_owner = lambda **kwargs: True
+            handler.path = "/api/router-core/tasks?router_id=one&request_id=" + REQUEST
+            handler.read_payload = lambda **kwargs: payload
+            responses = []
+            handler.send_json = lambda code, result: responses.append((code, result))
+            if heartbeat:
+                handler.path = "/api/heartbeat"
+                handler.agent_ok = lambda: False
+                handler.log_message = lambda *args: None
+                # Leave identity, inventory, tuple validation and receipt signing intact.
+                handler.core_channel_evidence = lambda router: self.assertEqual(router, "one")
+                handler.do_POST()
+            elif payload is None:
+                handler.get_router_core_tasks()
+            else:
+                handler.post_router_core_task(agent=agent)
+            (code, result), = responses
+            self.assertEqual(code, 200 if agent or heartbeat or payload is None else 202, result)
+            return result
+
+    def cycle(self, *, drop=None):
+        fixture = self.worker.worker_fixture() + r'''
+exec 3>&1
+core_trial_post() {
+    case "$1" in api/agent/core-task|api/heartbeat) ;; *) return 1 ;; esac
+    { printf '%s ' "$1"; cat "$scratch_dir/request"; } >&3
+    IFS= read -r reply && [ "$reply" != lost ] &&
+        printf '%s\n' "$reply" >"$scratch_dir/response"
+}
+# Simulated Xray/procd after validation. Use the production trial tuple
+# serializer and receipt parser at the HUB/worker boundary.
+core_manager() {
+    printf '%s\n' "$core_task_operation" >>"$TEST_DIR/runs"
+    local generation=1 operation="$core_task_operation" target=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa target_version=v1.2.3
+    core_worker_bind "$core_task_action" || return 1
+    printf 'TRIAL %s %s %s\n' "$operation" "$generation" "$target" >"$TEST_DIR/journal"
+    printf '{"id":"one","core_trial":%s,"core_inventory":{"schema":1,"core_manager":true,"task_protocol":2,"transport":"ws","state":"running","version":"1.2.3","core_transaction":{"phase":"TRIAL","generation":1,"operation":"%s","target_sha256":"%s"}}}\n' \
+        "$(core_trial_tuple)" "$operation" "$target" >"$scratch_dir/request"
+    core_trial_post api/heartbeat && core_receipt >"$TEST_DIR/accepted" || return 1
+    printf 'COMMITTED %s %s %s\n' "$operation" "$generation" "$target" >"$TEST_DIR/journal"
+}
+core_worker_cycle "$TEST_DIR/core-tasks" one "$TEST_DIR"
+'''
+        with TemporaryFile(mode="w+t") as errors, subprocess.Popen(
+            SHELL + ["-c", fixture], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=errors, text=True, env={**os.environ, "TEST_DIR": str(self.worker.root)},
+        ) as worker:
+            try:
+                for _ in range(5):
+                    ready, _, _ = select.select([worker.stdout], [], [], 10)
+                    self.assertTrue(ready, "worker did not send a request or exit")
+                    message = worker.stdout.readline()
+                    if not message:
+                        return worker.wait(timeout=10)
+                    endpoint, body = message.split(" ", 1)
+                    payload = json.loads(body)
+                    self.messages.append(payload)
+                    response = self.call_hub(payload, agent=True, heartbeat=endpoint == "api/heartbeat")
+                    if endpoint == "api/heartbeat":
+                        self.assertEqual(self.call_hub()["watch"]["state"], "trial")
+                    worker.stdin.write(("lost" if drop in payload else json.dumps(response)) + "\n")
+                    worker.stdin.flush()
+                self.fail("unexpected extra worker requests")
+            finally:
+                if worker.poll() is None:
+                    worker.kill()
+                    worker.wait(timeout=10)
+                errors.seek(0)
+                self.assertEqual(errors.read(), "")
+
+    def test_claim_then_terminal_ack_can_each_lose_their_response(self):
+        payload = self.hub_fixture.payload
+        self.call_hub({
+            "id": "one",
+            "core_inventory": {"schema": 1, "core_manager": True, "task_protocol": 2,
+                               "transport": "ws", "state": "running", "version": "1.2.3"},
+        }, heartbeat=True)
+        self.assertEqual(self.call_hub(payload)["task"]["state"], "queued")
+        ledger = self.worker.root / "core-tasks" / REQUEST
+        runs = self.worker.root / "runs"
+
+        self.cycle(drop="claim")
+        self.assertTrue(ledger.read_text().startswith("offered "))
+        self.assertFalse(runs.exists())
+        self.assertEqual(self.call_hub()["watch"]["claimed"], 1)
+        self.assertEqual(self.call_hub(payload)["task"]["state"], "preparing")
+
+        self.cycle(drop="state")
+        self.assertTrue(ledger.read_text().startswith("committed "))
+        self.assertRegex((self.worker.root / "accepted").read_text(), r"^[0-9a-f]{64}$")
+        watch = self.call_hub()
+        self.assertEqual(watch["watch"]["state"], "committed")
+        self.assertEqual(watch["tasks"], [watch["watch"]])
+        self.assertEqual(watch["watch"]["receipt_seq"], 4)
+        terminal = self.messages[-1]
+
+        self.assertEqual(self.cycle(), 0)
+        self.assertEqual(self.messages[-2], terminal)
+        self.assertFalse(ledger.exists())
+        self.assertEqual(len(runs.read_text().splitlines()), 1)
+        self.assertEqual(self.call_hub()["watch"], watch["watch"])
 
 
 class LocalCgiTests(unittest.TestCase):

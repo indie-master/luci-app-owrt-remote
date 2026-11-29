@@ -104,6 +104,25 @@ for fd in 4 5 6 7 8 9; do flock -nx "$PWD/l$fd" true || exit 96; done
 if core_timeout -s KILL 1 sleep 5; then exit 97; fi
 ''')
 
+    def test_timeout_children_cannot_inherit_transaction_fds(self):
+        self.call(r'''
+(
+    exec 4>lock-4 5>lock-5 6>lock-6 7>lock-7 8>lock-8 9>lock-9
+    for fd in 4 5 6 7 8 9; do flock -nx "$fd" || exit 60; done
+    core_timeout -k 1 2 sh -c '
+        for fd in 4 5 6 7 8 9; do
+            [ ! -e "/proc/self/fd/$fd" ] || exit 61
+        done
+    ' || exit 62
+    core_timeout -k 1 1 sh -c 'while :; do :; done' 2>/dev/null && exit 63
+    for fd in 4 5 6 7 8 9; do
+        flock -nx "lock-$fd" true && exit 64
+    done
+    exit 0
+) || exit "$?"
+for fd in 4 5 6 7 8 9; do flock -nx "lock-$fd" true || exit 65; done
+''')
+
     def test_unmodified_private_dir_requires_root_and_safe_mode(self):
         self.call('core_private_dir "$PWD"', expected=0 if os.geteuid() == 0 else 1)
         self.call('mkdir -m 0777 unsafe; chmod 0777 unsafe; ! core_private_dir "$PWD/unsafe"')
