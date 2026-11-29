@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 
 const html = fs.readFileSync('vps/static/xray-core-manager.html', 'utf8');
-const script = html.match(/<script>([\s\S]+)<\/script>/)[1];
+const script = html.match(/<script>([\s\S]+?)<\/script>/)[1];
 const id = '12345678-1234-4234-8234-123456789abc';
 
 function page(info, stored, { states = [], reject = false, failStorage = false, routerDraft = null, routerTasks = false } = {}) {

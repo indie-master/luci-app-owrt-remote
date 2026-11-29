@@ -30,6 +30,7 @@ class ArtifactAuthorizationTests(unittest.TestCase):
                                   last_seen int, status_json text);
             create table transport_router_identity (router_id text, active_hash text, pending_hash text);
         """)
+        hub.init_core_campaigns(self.conn)
         self.platform = {"machine": "x86_64", "openwrt_arch": "x86_64", "openwrt_release": "24.10.0",
                          "userspace_elf": {"class": 64, "endian": "little", "machine": 62,
                                            "flags": 0, "float_abi": "unknown"}}

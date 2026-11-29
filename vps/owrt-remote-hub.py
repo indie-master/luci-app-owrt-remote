@@ -3565,6 +3565,7 @@ def init_db(conn):
             on router_core_task(router_id, state)""")
         conn.execute("""create unique index if not exists router_core_task_active
             on router_core_task(router_id) where state not in ('committed','rolled_back','failed')""")
+        init_core_campaigns(conn)
         conn.execute("update transport_router_task set state='failed' where target is null and state='queued'")
     conn.execute(
         """
@@ -4432,7 +4433,9 @@ def prune_core_tasks(conn, now):
         and substr(request_id,1,12)>?""", (now - CORE_TASK_HISTORY_SECONDS, threshold))
     conn.execute("""delete from router_core_task
         where state in ('committed','rolled_back','failed') and coalesce(finished, expires)<=?
-        and (admission_version=1 or substr(request_id,1,12)<=?)""",
+        and (admission_version=1 or substr(request_id,1,12)<=?)
+        and not exists (select 1 from router_core_campaign_member m
+            where m.task_id=router_core_task.request_id and m.state='dispatched')""",
                  (now - CORE_TASK_HISTORY_SECONDS, threshold))
     conn.execute("""delete from router_core_task_legacy_tombstone
         where substr(request_id,1,12)<=?""", (threshold,))
@@ -4483,7 +4486,7 @@ def core_task_pending(conn, router_id):
         and state not in ('committed','rolled_back','failed') limit 1""", (router_id,)).fetchone() is not None
 
 
-def check_core_task_router(conn, router_id):
+def check_core_task_router(conn, router_id, *, status=None):
     row = get_active_router(conn, router_id)
     if not row or row["vps_transport"] != "ws" or row["vps_allow_legacy"]:
         raise ValueError("Secure router required")
@@ -4499,12 +4502,14 @@ def check_core_task_router(conn, router_id):
     if conn.execute("""select 1 from transport_router_task where router_id=?
                       and state in ('queued','running')""", (router_id,)).fetchone():
         raise ValueError("Router transport task pending")
-    status = unified_xray_request("status")
+    if status is None:
+        status = unified_xray_request("status")
     if status["maintenance_hold"] or not status["ready"]:
         raise ValueError("Core operations are held")
+    return row
 
 
-def queue_core_task(conn, payload):
+def queue_core_task(conn, payload, *, campaign_id=None, status=None):
     fields = validate_core_task(payload)
     request_id, router_id = fields[:2]
     now = now_ts()
@@ -4520,8 +4525,10 @@ def queue_core_task(conn, payload):
         raise CoreTaskExpired("Core request ID expired or legacy")
     if timestamp > now * 1000 + CORE_TASK_FUTURE_MS:
         raise ValueError("Core request ID is in the future")
-    check_core_task_router(conn, router_id)
-    if core_task_pending(conn, router_id):
+    check_core_task_router(conn, router_id, status=status)
+    reservation = conn.execute("""select campaign_id from router_core_campaign_member
+        where router_id=? and state in ('waiting','dispatched')""", (router_id,)).fetchone()
+    if core_task_pending(conn, router_id) or (reservation and reservation[0] != campaign_id):
         raise ValueError("Router core task pending")
     prune_core_tasks(conn, now)
     if conn.execute("select count(*) from router_core_task").fetchone()[0] >= CORE_TASK_LIMIT:
@@ -4541,7 +4548,13 @@ def claim_core_task(conn, router_id, request_id=None, *, legacy=False):
         return None
     if legacy and (not row["claimed"] or row["admission_version"] != 1):
         return None
-    if request_id is not None and row["state"] != "unknown":
+    if not row["claimed"]:
+        allowed = core_campaign_claim_allowed(conn, row["request_id"], claiming=request_id is not None)
+        if allowed is False:
+            return None
+    else:
+        allowed = None
+    if request_id is not None and row["state"] != "unknown" and allowed is None:
         check_core_task_router(conn, router_id)
     if request_id is not None and not row["claimed"]:
         conn.execute("""update router_core_task set state='preparing', claimed=1
@@ -4610,6 +4623,393 @@ def acknowledge_core_task(conn, router_id, request_id, sequence, state, *, allow
     conn.execute("""update router_core_task set state=?, receipt_state=?, receipt_seq=?, finished=?, receipt_binding=coalesce(?,receipt_binding)
         where request_id=?""", (visible, state, sequence, effective_now if state in CORE_TASK_TERMINAL else None,
                                  encoded, request_id))
+    core_campaign_receipt(conn, request_id, visible, effective_now)
+
+
+CORE_FLEET_LIMIT = 500
+CORE_FLEET_HISTORY = 12 * 3600
+CORE_FLEET_ACTIONS = ("upgrade", "downgrade", "restart", "rollback")
+CORE_FLEET_LOCAL_BLOCKERS = {
+    "worker-unavailable": "Router core tasks unsupported",
+    "active-instance-unverified": "An active managed core is required",
+    "cpu-abi-unverified": "Core platform or preflight verification failed",
+    "persistent-storage-unavailable": "Persistent router storage unavailable",
+    "dependencies-unavailable": "Router core tasks unsupported",
+    "secure-transport-required": "Secure router required",
+    "individual-identity-required": "Individual router identity required",
+    "resources-insufficient": "Insufficient RAM, scratch or flash",
+}
+
+
+def init_core_campaigns(conn):
+    conn.execute("""create table if not exists router_core_campaign (
+        id text primary key, username text not null, plan text not null,
+        state text not null, reason text not null default '', created integer not null,
+        finished integer)""")
+    conn.execute("""create table if not exists router_core_campaign_member (
+        campaign_id text not null, router_id text not null, name text not null,
+        position integer not null, wave integer not null, platform text not null,
+        digest text, size_kib integer not null default 0, task_id text unique,
+        state text not null, reason text not null default '', journal_reason text,
+        primary key(campaign_id, router_id))""")
+    ensure_column(conn, "router_core_campaign_member", "journal_reason", "text")
+    conn.execute("""create unique index if not exists router_core_campaign_reservation
+        on router_core_campaign_member(router_id)
+        where state in ('waiting','dispatched')""")
+
+
+def core_campaign_reserved(conn, router_id):
+    return conn.execute("""select 1 from router_core_campaign_member where router_id=?
+        and state in ('waiting','dispatched')""", (router_id,)).fetchone() is not None
+
+
+def core_campaign_in_flight(conn):
+    return conn.execute("""select 1 from router_core_campaign_member
+        where state='dispatched' limit 1""").fetchone() is not None
+
+
+def core_campaign_artifact_pin(conn, router_id, version, channel):
+    row = conn.execute("""select m.digest,c.plan from router_core_campaign_member m
+        join router_core_campaign c on c.id=m.campaign_id
+        where m.router_id=? and m.state='dispatched'""", (router_id,)).fetchone()
+    if row:
+        plan = json.loads(row["plan"])
+        if plan["version"] == version and plan["channel"] == channel:
+            return row["digest"]
+    return None
+
+
+def core_campaign_plan(payload):
+    fields = {"id", "router_ids", "canary", "action", "version", "channel",
+              "batch_size", "parallelism", "confirmed"}
+    if not isinstance(payload, dict) or set(payload) != fields or payload["confirmed"] is not True:
+        raise ValueError("Invalid or unconfirmed campaign")
+    ids = payload["router_ids"]
+    action, version, channel = (payload[key] for key in ("action", "version", "channel"))
+    size, parallel = payload["batch_size"], payload["parallelism"]
+    if (core_task_timestamp(payload["id"]) is None
+            or not isinstance(ids, list) or not 1 <= len(ids) <= CORE_FLEET_LIMIT
+            or any(not core_task_token(rid, r"[A-Za-z0-9_.-]{1,64}") or clean_router_id(rid) != rid for rid in ids)
+            or len(set(ids)) != len(ids) or payload["canary"] not in ids
+            or action not in CORE_FLEET_ACTIONS
+            or type(size) is not int or not 1 <= size <= 50
+            or type(parallel) is not int or not 1 <= parallel <= min(10, size)):
+        raise ValueError("Invalid campaign targets or limits")
+    if action == "restart":
+        if version is not None or channel is not None:
+            raise ValueError("Unexpected core target")
+    elif (not core_task_token(version, r"v[0-9]{1,4}\.[0-9]{1,3}\.[0-9]{1,3}")
+          or (channel is not None if action == "rollback" else channel not in ("stable", "testing"))):
+        raise ValueError("Invalid core campaign version or channel")
+    return json.dumps({key: payload[key] for key in sorted(fields - {"id", "confirmed"})},
+                      separators=(",", ":"))
+
+
+def router_core_artifact_cache(app):
+    from router_xray_prepare import HubArtifactCache
+
+    with app.router_core_init:
+        if app.router_core_cache is None:
+            app.router_core_cache = HubArtifactCache(None)
+        return app.router_core_cache
+
+
+def core_campaign_platform(row, plan, size_kib=0):
+    from router_xray_prepare import hub_platform, version_key
+
+    inv = router_core_inventory(json.loads(row["status_json"] or "{}").get("core_inventory"))
+    if (inv.get("state") != "running" or inv.get("binary_source") not in ("agent-pin", "agent-runtime")
+            or not inv.get("version")):
+        raise ValueError("An active managed core is required")
+    blocker = CORE_FLEET_LOCAL_BLOCKERS.get(inv.get("local_preparation"))
+    if blocker:
+        raise ValueError(blocker)
+    if inv.get("core_transaction", {}).get("phase") not in ("idle", "COMMITTED", "ROLLED_BACK"):
+        raise ValueError("Core recovery pending")
+    user, asset = hub_platform(inv, inv.get("cpu_features", "").split())
+    if (inv.get("ram_available_kib", 0) < 32768 + size_kib
+            or inv.get("scratch_available_kib", 0) < 2048 + size_kib
+            or inv.get("flash_available_kib", 0) < 3072 + size_kib):
+        raise ValueError("Insufficient RAM, scratch or flash")
+    current = version_key("v" + inv["version"])
+    action = plan["action"]
+    digest = None
+    if action == "rollback":
+        matches = {item["digest"] for item in inv.get("retained_rollbacks", [])
+                   if item["version"] == plan["version"]}
+        if len(matches) != 1:
+            raise ValueError("Rollback image missing or ambiguous")
+        digest = matches.pop()
+    elif action in ("upgrade", "downgrade"):
+        target = version_key(plan["version"])
+        if not (target > current if action == "upgrade" else target < current):
+            raise ValueError("Version direction does not match action")
+    fingerprint = json.dumps([asset, inv["userspace_elf"], inv["openwrt_release"], inv["version"],
+                              inv["transport"], inv.get("cpu_features", "")], sort_keys=True)
+    return user, asset, fingerprint, digest
+
+
+def core_campaign_allowed(profile, campaign, plan):
+    return bool(profile and (profile["is_owner"] or (
+        profile["username"] == campaign["username"]
+        and all(account_has_router_flag(profile, rid, "G") for rid in plan["router_ids"]))))
+
+
+def queue_core_campaign(conn, profile, payload):
+    encoded = core_campaign_plan(payload)
+    plan = json.loads(encoded)
+    campaign_id = payload["id"]
+    existing = conn.execute("select * from router_core_campaign where id=?", (campaign_id,)).fetchone()
+    if existing:
+        if existing["username"] != profile["username"] or not core_campaign_allowed(profile, existing, plan):
+            raise PermissionError
+        if existing["plan"] != encoded:
+            raise ValueError("Campaign request ID already used")
+        return
+    if not core_campaign_allowed(profile, profile, plan):
+        raise PermissionError
+    now = now_ts()
+    effective_now = expire_core_tasks(conn, None, now)
+    timestamp = core_task_timestamp(campaign_id)
+    if timestamp <= core_task_cutoff(conn) or timestamp > now * 1000 + CORE_TASK_FUTURE_MS:
+        raise CoreTaskExpired("Campaign request ID expired or in the future")
+    prune_core_campaigns(conn, effective_now)
+    if conn.execute("select count(*) from router_core_campaign").fetchone()[0] >= 1000:
+        raise ValueError("Campaign storage limit reached")
+    status = unified_xray_request("status")
+    order = [plan["canary"], *(rid for rid in plan["router_ids"] if rid != plan["canary"])]
+    members = []
+    platforms = set()
+    regular = 0
+    for pos, rid in enumerate(order):
+        try:
+            row = check_core_task_router(conn, rid, status=status)
+            if core_task_pending(conn, rid) or core_campaign_reserved(conn, rid):
+                raise ValueError("Router core task pending")
+            _, _, platform, digest = core_campaign_platform(row, plan)
+        except (ValueError, RuntimeError, KeyError, OSError, ImportError) as exc:
+            # Use the approved public preflight messages below, never filesystem or network errors.
+            raise ValueError(f"{rid}: {core_campaign_error(exc)}") from None
+        wave = 0
+        cohort = (platform, digest)
+        if cohort in platforms:
+            wave = 1 + regular // plan["batch_size"]
+            regular += 1
+        platforms.add(cohort)
+        members.append((campaign_id, rid, row["name"], pos, wave, platform, digest))
+    conn.execute("""insert into router_core_campaign(id,username,plan,state,created)
+        values (?,?,?,'running',?)""", (campaign_id, profile["username"], encoded, effective_now))
+    conn.executemany("""insert into router_core_campaign_member
+        (campaign_id,router_id,name,position,wave,platform,digest,state)
+        values (?,?,?,?,?,?,?,'waiting')""", members)
+
+
+CORE_FLEET_PREFLIGHT_ERRORS = frozenset({
+    "Secure router required", "Router core tasks unsupported", "Fresh authenticated heartbeat required",
+    "Individual router identity required", "Router transport task pending", "Core operations are held",
+    "Router core task pending", "An active managed core is required", "Core recovery pending",
+    "Insufficient RAM, scratch or flash", "Rollback image missing or ambiguous",
+    "Version direction does not match action", "Router platform or active version changed",
+    "Router core task storage limit reached", "Persistent router storage unavailable",
+    "Core platform or preflight verification failed",
+})
+
+
+def core_campaign_error(exc):
+    return str(exc) if str(exc) in CORE_FLEET_PREFLIGHT_ERRORS else "Core platform or preflight verification failed"
+
+
+def prune_core_campaigns(conn, now):
+    # Advance the existing monotonic admission cutoff before removing replay records.
+    cutoff = core_task_cutoff(conn)
+    old = """select id from router_core_campaign where finished<=? and substr(id,1,12)<=?"""
+    args = (now - CORE_FLEET_HISTORY, f"{cutoff:012x}")
+    conn.execute(f"delete from router_core_campaign_member where campaign_id in ({old})", args)
+    conn.execute(f"delete from router_core_campaign where id in ({old})", args)
+
+
+def core_campaign_halt(conn, campaign_id, reason, *, stopped=False):
+    conn.execute("""update router_core_campaign set state=?, reason=?
+        where id=? and state='running'""", ("stopping" if stopped else "failing", reason, campaign_id))
+    conn.execute("""update router_core_task set state='failed', finished=?
+        where state='queued' and claimed=0 and request_id in
+        (select task_id from router_core_campaign_member where campaign_id=?)""",
+                 (expire_core_tasks(conn, None, now_ts()), campaign_id))
+    conn.execute("""update router_core_campaign_member set state='skipped', reason=?
+        where campaign_id=? and (state='waiting' or (state='dispatched' and task_id in
+            (select request_id from router_core_task where claimed=0 and state='failed')))""",
+                 (reason, campaign_id))
+
+
+def core_campaign_result_reason(state, claimed, binding):
+    if state == "failed":
+        if not claimed:
+            return "Claim deadline elapsed"
+        if binding and json.loads(binding)["generation"] == "-":
+            return "Router failed before switching core"
+        return "Router rejected the operation"
+    return {"committed": "", "rolled_back": "Router restored the previous core",
+            "unknown": "Claimed operation has no conclusive receipt"}[state]
+
+
+def reconcile_core_campaign(conn, campaign_id, now):
+    campaign = conn.execute("select * from router_core_campaign where id=?", (campaign_id,)).fetchone()
+    if campaign["finished"] is not None:
+        return
+    for row in conn.execute("""select m.router_id, t.state, t.claimed, t.receipt_binding
+        from router_core_campaign_member m join router_core_task t on t.request_id=m.task_id
+        where m.campaign_id=? and m.state='dispatched' and
+        t.state in ('committed','rolled_back','failed','unknown')""", (campaign_id,)).fetchall():
+        state = row["state"]
+        reason = core_campaign_result_reason(state, row["claimed"], row["receipt_binding"])
+        changed = conn.execute("""update router_core_campaign_member set state=?,reason=?
+            where campaign_id=? and router_id=? and state='dispatched'""",
+                               (state, reason, campaign_id, row["router_id"])).rowcount
+        if changed and state != "committed":
+            core_campaign_halt(conn, campaign_id, reason)
+    if not conn.execute("""select 1 from router_core_campaign_member where campaign_id=?
+            and state in ('waiting','dispatched')""", (campaign_id,)).fetchone():
+        conn.execute("""update router_core_campaign set finished=?,state=case state
+            when 'running' then 'committed' when 'stopping' then 'stopped' else 'failed' end
+            where id=?""", (now, campaign_id))
+
+
+def core_campaign_member_check(conn, member, plan, *, status=None):
+    row = check_core_task_router(conn, member["router_id"], status=status)
+    _, _, platform, digest = core_campaign_platform(row, plan, member["size_kib"])
+    if platform != member["platform"] or (plan["action"] == "rollback" and digest != member["digest"]):
+        raise ValueError("Router platform or active version changed")
+
+
+def core_campaign_claim_allowed(conn, request_id, *, claiming):
+    member = conn.execute("select * from router_core_campaign_member where task_id=?", (request_id,)).fetchone()
+    if not member:
+        return None
+    cid = member["campaign_id"]
+    now = expire_core_tasks(conn, None, now_ts())
+    reconcile_core_campaign(conn, cid, now)
+    campaign = conn.execute("select * from router_core_campaign where id=?", (cid,)).fetchone()
+    if campaign["state"] != "running":
+        return False
+    plan = json.loads(campaign["plan"])
+    reason = ""
+    if not core_campaign_allowed(account_profile(load_auth(), campaign["username"]), campaign, plan):
+        reason = "Campaign permission revoked"
+    elif claiming:
+        try:
+            core_campaign_member_check(conn, member, plan)
+        except (ValueError, RuntimeError, TypeError, KeyError, OSError, ImportError) as exc:
+            reason = core_campaign_error(exc)
+    if reason:
+        conn.execute("update router_core_campaign_member set state='failed',reason=? where task_id=?",
+                     (reason, request_id))
+        core_campaign_halt(conn, cid, reason)
+        reconcile_core_campaign(conn, cid, now)
+        return False
+    return True
+
+
+def core_campaign_tick(conn):
+    """Reconcile receipts and dispatch ready waves. Return one artifact check for the worker."""
+    now = expire_core_tasks(conn, None, now_ts())
+    prune_core_campaigns(conn, now)
+    prepare, status = None, None
+    total = conn.execute("select count(*) from router_core_campaign_member where state='dispatched'").fetchone()[0]
+    for campaign in conn.execute("""select * from router_core_campaign where finished is null
+            order by created,id""").fetchall():
+        cid = campaign["id"]
+        reconcile_core_campaign(conn, cid, now)
+        if conn.execute("select state from router_core_campaign where id=?", (cid,)).fetchone()[0] != "running":
+            continue
+        plan = json.loads(campaign["plan"])
+        members = conn.execute("""select * from router_core_campaign_member where campaign_id=?
+            and state in ('waiting','dispatched') order by wave,position""", (cid,)).fetchall()
+        try:
+            if not core_campaign_allowed(account_profile(load_auth(), campaign["username"]), campaign, plan):
+                raise ValueError("Campaign permission revoked")
+            if now > campaign["created"] + CORE_FLEET_HISTORY:
+                raise ValueError("Campaign deadline elapsed")
+            if status is None:
+                try:
+                    status = unified_xray_request("status")
+                except (RuntimeError, OSError, KeyError, TypeError):
+                    raise ValueError("Core control status unavailable") from None
+            if not isinstance(status, dict):
+                raise ValueError("Core control status unavailable")
+            if status.get("maintenance_hold") is not False or status.get("ready") is not True:
+                raise ValueError("Core operations are held")
+            if plan["action"] in ("upgrade", "downgrade"):
+                unverified = next((m for m in members if not m["digest"]), None)
+                if unverified:
+                    if prepare is None:
+                        prepare = (dict(unverified), plan)
+                    continue
+            wave = members[0]["wave"]
+            waiting = [m for m in members if m["wave"] == wave and m["state"] == "waiting"]
+            active = sum(m["state"] == "dispatched" for m in members)
+            slots = min((1 if wave == 0 else plan["parallelism"]) - active, 10 - total)
+            for member in waiting[:max(0, slots)]:
+                rid = member["router_id"]
+                try:
+                    core_campaign_member_check(conn, member, plan, status=status)
+                    task_id = f"{now_ts() * 1000:012x}7{secrets.token_hex(2)[:3]}8{secrets.token_hex(8)[:15]}"
+                    task = {"request_id": task_id, "router_id": rid, "action": plan["action"],
+                            "version": plan["version"], "channel": plan["channel"],
+                            "digest": member["digest"], "confirmed": True}
+                    queue_core_task(conn, task, campaign_id=cid, status=status)
+                    conn.execute("""update router_core_campaign_member set task_id=?,state='dispatched'
+                        where campaign_id=? and router_id=?""", (task_id, cid, rid))
+                    total += 1
+                except (ValueError, RuntimeError, TypeError, KeyError, OSError, ImportError) as exc:
+                    reason = core_campaign_error(exc)
+                    conn.execute("""update router_core_campaign_member set state='failed',reason=?
+                        where campaign_id=? and router_id=?""", (reason, cid, rid))
+                    raise ValueError(reason) from None
+        except ValueError as exc:
+            core_campaign_halt(conn, cid, str(exc))
+            reconcile_core_campaign(conn, cid, now)
+    return prepare
+
+
+def record_core_campaign_artifact(conn, member, digest, size_kib, reason):
+    cid, rid = member["campaign_id"], member["router_id"]
+    if not conn.execute("select 1 from router_core_campaign where id=? and state='running'", (cid,)).fetchone():
+        return
+    if reason:
+        conn.execute("""update router_core_campaign_member set state='failed',reason=?
+            where campaign_id=? and router_id=? and state='waiting'""", (reason, cid, rid))
+        core_campaign_halt(conn, cid, reason)
+        reconcile_core_campaign(conn, cid, expire_core_tasks(conn, None, now_ts()))
+    else:
+        conn.execute("""update router_core_campaign_member set digest=?,size_kib=?
+            where campaign_id=? and platform=? and state='waiting' and digest is null""",
+                     (digest, size_kib, cid, member["platform"]))
+
+
+def core_campaign_note_rollback(conn, router_id, inventory):
+    journal = inventory.get("core_transaction", {})
+    if journal.get("phase") != "ROLLED_BACK" or not journal.get("reason"):
+        return
+    task_id = journal.get("operation", "").replace("-", "")
+    conn.execute("""update router_core_campaign_member set journal_reason=?
+        where router_id=? and task_id=? and journal_reason is null
+        and (digest is null or digest=?) and state in ('dispatched','unknown','rolled_back')
+        and exists (select 1 from router_core_task t where t.request_id=? and t.claimed=1
+            and t.state not in ('committed','failed'))""",
+                 (journal["reason"], router_id, task_id, journal.get("target_sha256"), task_id))
+
+
+def core_campaign_receipt(conn, request_id, state, now):
+    member = conn.execute("""select campaign_id,state from router_core_campaign_member where task_id=?""",
+                          (request_id,)).fetchone()
+    if member and state in (*CORE_TASK_TERMINAL, "unknown"):
+        if member["state"] == "unknown" and state in CORE_TASK_TERMINAL:
+            binding = conn.execute("select receipt_binding from router_core_task where request_id=?",
+                                   (request_id,)).fetchone()[0]
+            reason = core_campaign_result_reason(state, True, binding)
+            conn.execute("update router_core_campaign_member set state=?,reason=? where task_id=?",
+                         (state, reason, request_id))
+        reconcile_core_campaign(conn, member["campaign_id"], now)
 
 
 TRANSPORT_TARGET_KEYS = {"profile_id", "revision", "assignment_id"}
@@ -4628,6 +5028,8 @@ def transport_target(target):
 
 
 def queue_transport_task(conn, router_id, action, slot, target):
+    if core_task_pending(conn, router_id) or core_campaign_reserved(conn, router_id):
+        raise ValueError("Wait for the router core task to finish")
     if action not in {"stage", "probe", "activate", "rollback"} or slot not in {"0", "1", "2", "enrollment"}:
         raise ValueError("Invalid transport action")
     target_json = transport_target(target)
@@ -5265,6 +5667,8 @@ def unified_router_edit(conn, router_id, payload, *, create=False):
     if not isinstance(payload, dict):
         raise ValueError("Router fields must be an object")
     conn.execute("begin immediate")
+    if core_task_pending(conn, router_id) or core_campaign_reserved(conn, router_id):
+        raise ValueError("Wait for the router core task to finish")
     status = reconcile_unified_xray(conn)
     current = get_active_router(conn, router_id)
     if create == bool(current):
@@ -6227,6 +6631,8 @@ input,select{{min-width:0;border:1px solid var(--line);border-radius:8px;padding
             <a class="badge" id="vpsTerminalLink" href="/vps-terminal/" target="_blank" rel="noopener noreferrer" {'hidden' if not is_owner else ''}>Терминал VPS</a>
             <a class="badge" id="transportCatalogLink" href="/secure-profiles/" target="_blank" rel="noopener noreferrer" {'hidden' if not is_owner else ''}>Транспорты</a>
             <a class="badge" id="xrayCoreLink" href="/xray-core/" target="_blank" rel="noopener noreferrer" {'hidden' if not is_owner else ''}>Xray Core</a>
+            <a class="badge" id="fleetCoreLink" href="/xray-core/#fleetCore" target="_blank" rel="noopener noreferrer"
+               {'hidden' if not unified_xray_enabled() or not (auth_bootstrap or {}).get("can_add_router") else ''}>Ядро роутеров</a>
             <button class="badge" id="xrayReload" type="button" {'hidden' if not is_owner else ''}>Обновить Xray CFG</button>
             <button class="badge" id="xrayRestart" type="button" {'hidden' if not is_owner else ''}>Рестарт Xray VPS</button>
             <button class="badge authToggle" id="authToggle" type="button">{safe_username}</button>
@@ -10905,6 +11311,8 @@ function syncOwnerChrome() {{
     const node = document.getElementById(id);
     if (node) node.hidden = !owner || mobileLayoutMq.matches;
   }});
+  const fleetCoreLink = document.getElementById('fleetCoreLink');
+  if (fleetCoreLink) fleetCoreLink.hidden = !{str(unified_xray_enabled()).lower()} || !canAddRouter || (owner && !mobileLayoutMq.matches);
   if (mobileOwnerTools) mobileOwnerTools.hidden = !owner || !mobileLayoutMq.matches || !!(headerActions && headerActions.hidden);
   if (mobileVpsTerminal) mobileVpsTerminal.hidden = !owner;
   if (mobileXrayReload) mobileXrayReload.hidden = !owner;
@@ -16760,6 +17168,45 @@ class App:
                     _XRAY_RELOAD_LOCK.release()
             self.router_monitor_stop.wait(30)
 
+    def verify_core_campaign_artifact(self, member, plan):
+        with self.conn() as conn:
+            row = get_active_router(conn, member["router_id"])
+        if row is None:
+            raise ValueError("Secure router required")
+        user, asset, platform, _ = core_campaign_platform(row, plan)
+        if platform != member["platform"]:
+            raise ValueError("Router platform or active version changed")
+        cache = router_core_artifact_cache(self)
+        with cache.operation():
+            manifest = cache.manifest(user, asset, plan["version"], plan["channel"])
+        return manifest["xray"]["sha256"], (manifest["xray"]["size"] + 1023) // 1024
+
+    def core_campaign_loop(self):
+        while not self.router_monitor_stop.wait(2):
+            try:
+                with _XRAY_RELOAD_LOCK, self.conn() as conn:
+                    conn.execute("pragma synchronous=FULL")
+                    conn.execute("begin immediate")
+                    prepare = core_campaign_tick(conn)
+                if prepare is None:
+                    continue
+                member, plan = prepare
+                digest, size, reason = None, 0, ""
+                try:
+                    digest, size = self.verify_core_campaign_artifact(member, plan)
+                except (ValueError, RuntimeError, TypeError, KeyError, OSError, EOFError,
+                        zipfile.BadZipFile, zlib.error, ImportError) as exc:
+                    if str(exc) == "artifact preparation busy":
+                        continue
+                    reason = (core_campaign_error(exc) if str(exc) in CORE_FLEET_PREFLIGHT_ERRORS
+                              else "Official artifact checksum or ABI verification unavailable")
+                with _XRAY_RELOAD_LOCK, self.conn() as conn:
+                    conn.execute("pragma synchronous=FULL")
+                    conn.execute("begin immediate")
+                    record_core_campaign_artifact(conn, member, digest, size, reason)
+            except (RuntimeError, OSError, sqlite3.Error):
+                print("WARNING: fleet core scheduler could not advance durable state", file=sys.stderr)
+
     def start_router_state_monitor(self):
         if self.router_monitor_thread and self.router_monitor_thread.is_alive():
             return
@@ -16768,6 +17215,7 @@ class App:
         self.router_monitor_thread.start()
         if unified_xray_enabled():
             threading.Thread(target=self.unified_xray_recovery_loop, daemon=True).start()
+            threading.Thread(target=self.core_campaign_loop, daemon=True).start()
 
     def stop_router_state_monitor(self):
         self.router_monitor_stop.set()
@@ -19881,6 +20329,9 @@ exit 127
 
     def do_GET(self):
         path = self.parsed().path
+        if unified_xray_enabled() and path == "/api/router-core/campaigns":
+            self.get_core_campaigns()
+            return
         if unified_xray_enabled() and path == "/api/router-core/tasks":
             self.get_router_core_tasks()
             return
@@ -19948,10 +20399,18 @@ exit 127
                             [("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")])
             return
         if path in ("/xray-core", "/xray-core/"):
-            if not self.require_owner():
-                return
+            if unified_xray_enabled():
+                profile = self.core_campaign_profile(json_mode=False)
+                if not profile:
+                    return
+                owner = profile["is_owner"]
+            else:
+                if not self.require_owner():
+                    return
+                owner = True
             template = (Path(__file__).resolve().parent / "static" / "xray-core-manager.html").read_text(encoding="utf-8")
-            page = template.replace("__CSRF_TOKEN__", html.escape(XRAY_CORE_ACTION_CSRF))
+            page = template.replace("__CSRF_TOKEN__", html.escape(XRAY_CORE_ACTION_CSRF) if owner else "")
+            page = page.replace("__CORE_OWNER_HIDDEN__", "" if owner else "hidden")
             page = page.replace("__ROUTER_CORE_CSRF__", html.escape(UNIFIED_XRAY_CSRF) if unified_xray_enabled() else "")
             self.send_bytes(200, page.encode("utf-8"), "text/html; charset=utf-8",
                             [("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")])
@@ -20344,6 +20803,10 @@ exit 127
                 with _XRAY_RELOAD_LOCK, self.app.conn() as conn:
                     conn.execute("begin immediate")
                     expire_core_tasks(conn, router_id, now_ts())
+                    if (core_campaign_reserved(conn, router_id)
+                            or (operation in {"assign", "unassign"} and core_campaign_in_flight(conn))):
+                        self.send_json(409, {"ok": False, "error": "Fleet core campaign is using router transports"})
+                        return
                     if core_task_pending(conn, router_id):
                         raise ValueError("Wait for the router core task to finish")
                     if operation == "identity":
@@ -20375,12 +20838,22 @@ exit 127
                     result = unified_xray_request("transport." + operation, **payload)
                 self.send_json(200, result)
                 return
-            self.send_json(200, unified_xray_request("transport." + operation, **payload))
+            if operation in {"publish", "activate", "disable", "rollback"}:
+                # These operations can reload shared ingress, including routes to other routers.
+                with _XRAY_RELOAD_LOCK, self.app.conn() as conn:
+                    conn.execute("begin immediate")
+                    if core_campaign_in_flight(conn):
+                        self.send_json(409, {"ok": False, "error": "Fleet core campaign is using router transports"})
+                        return
+                    result = unified_xray_request("transport." + operation, **payload)
+            else:
+                result = unified_xray_request("transport." + operation, **payload)
+            self.send_json(200, result)
         except (ValueError, TypeError, RuntimeError, OSError, sqlite3.Error):
             self.send_json(400, {"ok": False, "error": "Transport operation rejected"})
 
     def agent_transport_probe(self, conn, router_id, profile, *, activate):
-        if activate and core_task_pending(conn, router_id):
+        if activate and (core_task_pending(conn, router_id) or core_campaign_reserved(conn, router_id)):
             raise ValueError("Wait for the router core task to finish")
         row = get_active_router(conn, router_id)
         if not row or now_ts() - int(row["last_seen"] or 0) > 90:
@@ -20466,7 +20939,7 @@ exit 127
 
     def router_core_api(self, operation):
         try:
-            from router_xray_prepare import HubArtifactCache, catalog_for_asset, hub_platform
+            from router_xray_prepare import catalog_for_asset, hub_platform
             if not self.core_https() or not unified_xray_enabled():
                 raise PermissionError
             payload = self.read_payload(max_bytes=2048)
@@ -20497,63 +20970,212 @@ exit 127
             if operation != "catalog" and (not re.fullmatch(r"v[0-9]{1,4}\.[0-9]{1,3}\.[0-9]{1,3}", payload["version"])
                                            or payload["channel"] not in ("stable", "testing")):
                 raise ValueError("invalid release selection")
-            with self.app.router_core_init:
-                if self.app.router_core_cache is None:
-                    self.app.router_core_cache = HubArtifactCache(None)
-                cache = self.app.router_core_cache
-            with cache.operation():
-                if operation == "catalog":
-                    entries = catalog_for_asset(asset)
-                    for entry in entries:
-                        assets = entry.pop("assets")
-                        name = entry["router_asset"]
-                        if name:
-                            entry["archive_size"] = assets[name]["size"]
-                    result = {"releases": entries, "architecture": asset}
-                elif operation == "manifest":
-                    manifest = {**cache.manifest(user, asset, payload["version"], payload["channel"]), "id": router_id}
-                    expires = now_ts() + 180
-                    result = {"manifest": manifest, "expires": expires,
-                              "grant": router_core_grant(router_id, platform, manifest, expires)}
-                else:
-                    expires = payload["expires"]
-                    selection = {**payload, "xray": {"sha256": payload["sha256"]}}
-                    if (asset != payload["architecture"] or type(expires) is not int or expires < now_ts()
-                            or any(not re.fullmatch(r"[0-9a-f]{64}", payload[k])
-                                   for k in ("archive_sha256", "sha256", "grant"))
-                            or not hmac.compare_digest(payload["grant"],
-                                                       router_core_grant(router_id, platform, selection, expires))):
-                        raise PermissionError
-                    authorize()
-                    stream, size = cache.artifact(user, asset, payload["version"], payload["channel"],
-                                                  payload["archive_sha256"], payload["sha256"])
-                    self.close_connection = True
-                    try:
-                        with stream:
-                            self.send_response(200)
-                            self.send_header("Content-Type", "application/octet-stream")
-                            self.send_header("Content-Length", str(size))
-                            self.send_header("Cache-Control", "no-store")
-                            self.send_header("Connection", "close")
-                            self.end_headers()
-                            deadline = time.monotonic() + 60
-                            for block in iter(lambda: stream.read(65536), b""):
-                                remaining = deadline - time.monotonic()
-                                if remaining <= 0:
-                                    break
-                                self.connection.settimeout(min(remaining, 10))
-                                self.wfile.write(block)
-                    except OSError:
-                        # Headers may already be committed. Closing leaves an incomplete body.
-                        pass
-                    return
+            if operation == "catalog":
+                entries = catalog_for_asset(asset)
+                for entry in entries:
+                    assets = entry.pop("assets")
+                    name = entry["router_asset"]
+                    if name:
+                        entry["archive_size"] = assets[name]["size"]
                 authorize()
-                self.send_json(200, result)
+                self.send_json(200, {"ok": True, "releases": entries, "architecture": asset})
+                return
+            cache = router_core_artifact_cache(self.app)
+            if operation == "manifest":
+                with self.app.conn() as conn:
+                    pinned = core_campaign_artifact_pin(conn, router_id, payload["version"], payload["channel"])
+                with cache.operation(timeout=20):
+                    manifest = {**cache.manifest(user, asset, payload["version"], payload["channel"], pinned=pinned),
+                                "id": router_id}
+                authorize()
+                expires = now_ts() + 180
+                self.send_json(200, {"ok": True, "manifest": manifest, "expires": expires,
+                                     "grant": router_core_grant(router_id, platform, manifest, expires)})
+                return
+            expires = payload["expires"]
+            selection = {**payload, "xray": {"sha256": payload["sha256"]}}
+            if (asset != payload["architecture"] or type(expires) is not int or expires < now_ts()
+                    or any(not re.fullmatch(r"[0-9a-f]{64}", payload[k])
+                           for k in ("archive_sha256", "sha256", "grant"))
+                    or not hmac.compare_digest(payload["grant"],
+                                               router_core_grant(router_id, platform, selection, expires))):
+                raise PermissionError
+            with cache.transfer(user, asset, payload["version"], payload["channel"],
+                                payload["archive_sha256"], payload["sha256"]) as (stream, size):
+                authorize()
+                if expires < now_ts():
+                    raise PermissionError
+                self.close_connection = True
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(size))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    deadline = time.monotonic() + 60
+                    for block in iter(lambda: stream.read(65536), b""):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self.connection.settimeout(min(remaining, 10))
+                        self.wfile.write(block)
+                except OSError:
+                    # Headers may already be committed. Closing leaves an incomplete body.
+                    pass
         except PermissionError:
             self.send_json(403, {"ok": False, "error": "Router core authorization rejected"})
         except (ValueError, TypeError, KeyError, AttributeError, RuntimeError, OSError, EOFError,
                 zipfile.BadZipFile, zlib.error, sqlite3.Error, ImportError):
             self.send_json(409, {"ok": False, "error": "Router core preparation unavailable"})
+
+    def core_campaign_profile(self, *, json_mode=True):
+        profile = self.current_account_profile(touch=False)
+        if profile and (profile["is_owner"] or account_can_add_router(profile)):
+            return profile
+        if json_mode:
+            self.send_json(403 if profile else 401, {"ok": False, "error": "Fleet core management permission required"})
+        elif profile:
+            self.send_text(403, "Недостаточно прав")
+        else:
+            self.send_bytes(401, login_html().encode("utf-8"), "text/html; charset=utf-8")
+        return None
+
+    def get_core_campaigns(self):
+        profile = self.core_campaign_profile()
+        if not profile:
+            return
+        campaign_id = self.query().get("id", [""])[0]
+        with self.app.conn() as conn:
+            if campaign_id:
+                campaign = conn.execute("select * from router_core_campaign where id=?", (campaign_id,)).fetchone()
+                if not campaign or not core_campaign_allowed(profile, campaign, json.loads(campaign["plan"])):
+                    self.send_json(404, {"ok": False, "error": "Campaign not found"})
+                    return
+                members = []
+                for row in conn.execute("""select m.*, t.state as task_state, r.status_json, r.last_seen
+                    from router_core_campaign_member m left join router_core_task t on t.request_id=m.task_id
+                    left join routers r on r.id=m.router_id where m.campaign_id=? order by m.wave,m.position""",
+                                        (campaign_id,)):
+                    item = {key: row[key] for key in ("router_id", "name", "wave", "digest", "state", "reason", "journal_reason")}
+                    if row["state"] == "dispatched":
+                        item["state"] = row["task_state"] or "unknown"
+                    if item["state"] in ("rolled_back", "committed"):
+                        item["remote_channels"] = "trialVerified" if item["state"] == "committed" else "unverified"
+                    journal = router_core_inventory(json.loads(row["status_json"] or "{}").get(
+                        "core_inventory")).get("core_transaction", {})
+                    if (row["task_id"] and 0 <= now_ts() - int(row["last_seen"] or 0) <= 90
+                            and row["task_id"] == journal.get("operation", "").replace("-", "")
+                            and (not row["digest"] or row["digest"] == journal.get("target_sha256"))):
+                        phase = journal.get("phase", "").lower()
+                        if row["state"] == "dispatched" and phase in CORE_TASK_RANK and (
+                                CORE_TASK_RANK[phase] > CORE_TASK_RANK.get(item["state"], -1)):
+                            item["state"] = phase
+                        item["journal_reason"] = item["journal_reason"] or journal.get("reason")
+                        if journal.get("remote_channels") and item["state"] != "committed":
+                            item["remote_channels"] = journal["remote_channels"]
+                    members.append(item)
+                result = {"campaign": {**dict(campaign), "plan": json.loads(campaign["plan"])},
+                          "members": members}
+            else:
+                campaigns = []
+                for campaign in conn.execute("""select * from router_core_campaign
+                    where (? or username=?) order by finished is null desc, created desc, id desc""",
+                                             (profile["is_owner"], profile["username"])):
+                    plan = json.loads(campaign["plan"])
+                    if core_campaign_allowed(profile, campaign, plan):
+                        campaigns.append({**{key: campaign[key] for key in
+                                             ("id", "state", "reason", "created", "finished")}, "plan": plan})
+                    if len(campaigns) == 50:
+                        break
+                routers = []
+                for row in conn.execute("""select * from routers where coalesce(deleted_at,0)=0
+                    order by name,id"""):
+                    if account_has_router_flag(profile, row["id"], "G"):
+                        inv = router_core_inventory(json.loads(row["status_json"] or "{}").get("core_inventory"))
+                        routers.append({"id": row["id"], "name": row["name"], "group_id": row["group_id"],
+                                        "inventory": inv, "last_seen": row["last_seen"],
+                                        "busy": core_campaign_reserved(conn, row["id"]) or core_task_pending(conn, row["id"])})
+                groups = {row["group_id"] for row in routers}
+                result = {"campaigns": campaigns, "routers": routers,
+                          "groups": [{"id": g["id"], "name": g["name"]} for g in list_router_groups(conn)
+                                     if g["id"] in groups], "request_time_ms": now_ts() * 1000}
+        self.send_json(200, {"ok": True, **result})
+
+    def post_core_campaign(self, operation):
+        profile = self.core_campaign_profile()
+        if not profile or not self.unified_xray_csrf():
+            return
+        try:
+            payload = self.read_payload(max_bytes=40000)
+            if operation == "catalog":
+                self.core_campaign_catalog(profile, payload)
+                return
+            with _XRAY_RELOAD_LOCK, self.app.conn() as conn:
+                conn.execute("pragma synchronous=FULL")
+                conn.execute("begin immediate")
+                if operation == "create":
+                    queue_core_campaign(conn, profile, payload)
+                else:
+                    if (not isinstance(payload, dict) or set(payload) != {"id", "confirmed"}
+                            or payload["confirmed"] is not True
+                            or core_task_timestamp(payload["id"]) is None):
+                        raise ValueError("Invalid or unconfirmed campaign stop")
+                    campaign = conn.execute("select * from router_core_campaign where id=?",
+                                            (payload["id"],)).fetchone()
+                    if not campaign or not core_campaign_allowed(profile, campaign, json.loads(campaign["plan"])):
+                        raise PermissionError
+                    now = expire_core_tasks(conn, None, now_ts())
+                    reconcile_core_campaign(conn, campaign["id"], now)
+                    if conn.execute("select state from router_core_campaign where id=?",
+                                    (campaign["id"],)).fetchone()[0] == "running":
+                        core_campaign_halt(conn, campaign["id"], "Stopped by operator", stopped=True)
+                        reconcile_core_campaign(conn, campaign["id"], now)
+            self.send_json(202, {"ok": True, "id": payload["id"]})
+        except PermissionError:
+            self.send_json(403, {"ok": False, "error": "Fleet core management permission required",
+                                 "request_state": "rejected"})
+        except ValueError as exc:
+            self.send_json(409, {"ok": False, "error": str(exc), "request_state": "rejected"})
+        except (TypeError, KeyError, RuntimeError, OSError, sqlite3.Error, ImportError):
+            self.send_json(409, {"ok": False, "error": "Fleet core operation unavailable"})
+
+    def core_campaign_catalog(self, profile, payload):
+        from router_xray_prepare import catalog_for_asset, hub_platform, release_catalog, version_key
+
+        if (not isinstance(payload, dict) or set(payload) != {"router_ids", "action"}
+                or payload["action"] not in ("upgrade", "downgrade")
+                or not isinstance(payload["router_ids"], list) or not 1 <= len(payload["router_ids"]) <= CORE_FLEET_LIMIT
+                or any(not core_task_token(rid, r"[A-Za-z0-9_.-]{1,64}") for rid in payload["router_ids"])):
+            raise ValueError("Invalid campaign targets")
+        if not all(account_has_router_flag(profile, rid, "G") for rid in payload["router_ids"]):
+            raise PermissionError
+        assets = set()
+        versions = []
+        with self.app.conn() as conn:
+            for rid in payload["router_ids"]:
+                row = get_active_router(conn, rid)
+                if row is None:
+                    raise ValueError("Router not found")
+                inv = router_core_inventory(json.loads(row["status_json"] or "{}").get("core_inventory"))
+                try:
+                    _, asset = hub_platform(inv, inv.get("cpu_features", "").split())
+                    versions.append(version_key("v" + inv["version"]))
+                except (ValueError, KeyError, RuntimeError):
+                    raise ValueError(f"{rid}: Core platform or preflight verification failed") from None
+                assets.add(asset)
+        catalog = release_catalog(include_assets=True)
+        common = None
+        for asset in sorted(assets):
+            eligible = {row["version"] for row in catalog_for_asset(asset, entries=catalog)
+                        if row["router_asset_status"] == "validation-required"}
+            common = eligible if common is None else common & eligible
+        upgrade = payload["action"] == "upgrade"
+        limit = max(versions) if upgrade else min(versions)
+        self.send_json(200, {"ok": True, "releases": [
+            {key: row[key] for key in ("version", "published_at", "testing")}
+            for row in catalog if row["version"] in common
+            and (version_key(row["version"]) > limit if upgrade else version_key(row["version"]) < limit)]})
 
     def get_router_core_catalog(self):
         if not self.require_owner(json_mode=True):
@@ -20578,7 +21200,7 @@ exit 127
         if not self.require_owner(json_mode=True) or not self.unified_xray_csrf():
             return
         try:
-            from router_xray_prepare import HubArtifactCache, hub_platform
+            from router_xray_prepare import hub_platform
             payload = self.read_payload(max_bytes=1024)
             if (not isinstance(payload, dict) or set(payload) != {"router_id", "version", "channel"}
                     or not core_task_token(payload["router_id"], r"[A-Za-z0-9_.-]{1,64}")
@@ -20590,10 +21212,7 @@ exit 127
                 row = get_active_router(conn, payload["router_id"])
                 inventory = router_core_inventory(json.loads(row["status_json"] or "{}").get("core_inventory"))
             user, asset = hub_platform(inventory, inventory.get("cpu_features", "").split())
-            with self.app.router_core_init:
-                if self.app.router_core_cache is None:
-                    self.app.router_core_cache = HubArtifactCache(None)
-                cache = self.app.router_core_cache
+            cache = router_core_artifact_cache(self.app)
             with cache.operation():
                 manifest = cache.manifest(user, asset, payload["version"], payload["channel"])
             self.send_json(200, {"ok": True, "digest": manifest["xray"]["sha256"], "architecture": asset})
@@ -20630,7 +21249,7 @@ exit 127
         with self.app.conn() as conn:
             try:
                 check_core_task_router(conn, router_id)
-                if core_task_pending(conn, router_id):
+                if core_task_pending(conn, router_id) or core_campaign_reserved(conn, router_id):
                     reason = "Router core task pending"
             except ValueError as exc:
                 reason = str(exc)
@@ -20704,6 +21323,10 @@ exit 127
 
     def do_POST(self):
         path = self.parsed().path
+        if unified_xray_enabled() and path in {"/api/router-core/campaigns", "/api/router-core/campaigns/stop",
+                                               "/api/router-core/campaigns/catalog"}:
+            self.post_core_campaign("create" if path.endswith("/campaigns") else path.rsplit("/", 1)[1])
+            return
         if unified_xray_enabled() and path == "/api/router-core/manifest":
             self.post_router_core_manifest()
             return
@@ -20876,6 +21499,7 @@ exit 127
                             transport_target(payload["transport_rollback_target"])
                     if authorized and "core_inventory" in payload:
                         payload["core_inventory"] = router_core_inventory(payload["core_inventory"])
+                        core_campaign_note_rollback(conn, router_id, payload["core_inventory"])
                     else:
                         payload.pop("core_inventory", None)
                     router = heartbeat(conn, payload)
@@ -21892,6 +22516,8 @@ exit 127
                 try:
                     with _XRAY_RELOAD_LOCK, self.app.conn() as conn:
                         conn.execute("begin immediate")
+                        if core_task_pending(conn, router_id) or core_campaign_reserved(conn, router_id):
+                            raise ValueError("Wait for the router core task to finish")
                         reconcile_unified_xray(conn)
                         row = get_active_router(conn, router_id)
                         if row:

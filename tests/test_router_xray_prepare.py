@@ -424,6 +424,28 @@ class HubArtifactTests(unittest.TestCase):
                 with self.assertRaisesRegex(stage.GateError, "busy"), cache.operation():
                     pass
 
+            binary = manifest["xray"]["sha256"]
+            with patch.object(stage, "release_for_tag", side_effect=AssertionError("pinned cache hit needs no fetch")):
+                with cache.operation():
+                    self.assertEqual(cache.manifest(user, "64", TAG, "stable", pinned=binary), manifest)
+            with cache.transfer(user, "64", TAG, "stable", digest, binary) as (first, _):
+                with cache.transfer(user, "64", TAG, "stable", digest, binary) as (second, _):
+                    self.assertEqual(second.read(), elf())
+                with cache.operation():
+                    key, (old, _) = cache.entries.popitem()
+                    self.assertEqual(key[-1], digest)
+                    old.cleanup()
+                self.assertEqual(first.read(), elf())
+            # A verified grant survives eviction only if the same official archive and binary return.
+            with self.assertRaisesRegex(stage.GateError, "pinned archive digest changed"):
+                with cache.transfer(user, "64", TAG, "stable", "1" * 64, binary):
+                    pass
+            self.assertEqual(dl.call_count, 1)
+            with cache.transfer(user, "64", TAG, "stable", digest, binary) as (stream, size):
+                self.assertEqual(stream.read(), elf())
+                self.assertEqual(size, len(elf()))
+            self.assertEqual(dl.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

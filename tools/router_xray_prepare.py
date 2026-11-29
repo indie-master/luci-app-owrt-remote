@@ -429,9 +429,11 @@ def active_snapshot(context):
     return (active, birth, data)
 
 
-def catalog_for_asset(asset):
-    entries = release_catalog(include_assets=True)
-    for entry in entries:
+def catalog_for_asset(asset, *, entries=None):
+    catalog = release_catalog(include_assets=True) if entries is None else entries
+    result = []
+    for release in catalog:
+        entry = dict(release)
         entry["channel"] = "testing" if entry["testing"] else "stable"
         name = f"Xray-linux-{asset}.zip"
         archive = entry["assets"].get(name)
@@ -445,29 +447,36 @@ def catalog_for_asset(asset):
             (not isinstance(archive["digest"], str) or not DIGEST.fullmatch(archive["digest"])) else
             "validation-required"
         )
-    return entries
+        result.append(entry)
+    return result
 
 
 class HubArtifactCache:
-    """At most two extracted executables and one in-flight archive per HUB."""
+    """Cache two executables and extract one archive at a time. Bound open transfers separately."""
     def __init__(self, scratch):
         self.scratch = scratch
         self.lock = threading.Lock()
+        self.transfers = threading.BoundedSemaphore(10)
         self.entries = OrderedDict()
 
     @contextmanager
-    def operation(self):
-        require(self.lock.acquire(blocking=False), "artifact preparation busy")
+    def operation(self, *, timeout=0):
+        require(self.lock.acquire(timeout=timeout), "artifact preparation busy")
         try:
             yield
         finally:
             self.lock.release()
 
-    def manifest(self, user, asset, version, channel):
+    def manifest(self, user, asset, version, channel, *, pinned=None, archive_pin=None):
         version_key(version)
+        if pinned is not None and archive_pin is None:
+            for key, (_, manifest) in self.entries.items():
+                if key[:3] == (version, channel, asset) and manifest["xray"]["sha256"] == pinned:
+                    return self.cached_manifest(user, key)
         release = release_for_tag(version)
         require(release["testing"] is (channel == "testing"), "release channel mismatch")
         archive, digest, source = release_archive(release, asset)
+        require(archive_pin is None or digest == archive_pin, "pinned archive digest changed")
         key = (version, channel, asset, digest)
         if key not in self.entries:
             if len(self.entries) == 2:
@@ -489,15 +498,35 @@ class HubArtifactCache:
             except BaseException:
                 work.cleanup()
                 raise
-        work, manifest = self.entries[key]
+        manifest = self.cached_manifest(user, key)
         require(manifest["archive_size"] == archive["size"], "official archive size changed")
+        require(pinned is None or manifest["xray"]["sha256"] == pinned, "pinned executable digest changed")
+        return manifest
+
+    def cached_manifest(self, user, key):
+        work, manifest = self.entries[key]
         with (Path(work.name) / "xray").open("rb") as stream:
             check_candidate(user, elf_identity(stream))
         self.entries.move_to_end(key)
         return manifest
 
-    def artifact(self, user, asset, version, channel, archive_digest, binary_digest):
+    @contextmanager
+    def transfer(self, user, asset, version, channel, archive_digest, binary_digest):
+        require(self.transfers.acquire(timeout=20), "artifact transfer busy")
+        try:
+            with self.operation(timeout=20):
+                stream, size = self.artifact(user, asset, version, channel, archive_digest, binary_digest,
+                                             reload=True)
+            # An open file on Linux remains readable even if its cache directory is evicted.
+            with stream:
+                yield stream, size
+        finally:
+            self.transfers.release()
+
+    def artifact(self, user, asset, version, channel, archive_digest, binary_digest, *, reload=False):
         key = (version, channel, asset, archive_digest)
+        if reload and key not in self.entries:
+            self.manifest(user, asset, version, channel, pinned=binary_digest, archive_pin=archive_digest)
         require(key in self.entries, "artifact unavailable; request manifest")
         work, manifest = self.entries[key]
         require(hmac.compare_digest(manifest["xray"]["sha256"], binary_digest), "artifact digest mismatch")
