@@ -71,7 +71,13 @@ class ManagementPageContractTests(unittest.TestCase):
 
     def test_core_job_reloads_and_polling_cannot_resubmit(self):
         source = (ROOT / "vps/static/xray-core-manager.html").read_text(encoding="utf-8")
-        self.assertEqual(source.count("method:'POST'"), 1)
+        server, marker, router = source.partition("function initRouterCore(){")
+        self.assertTrue(marker, "router core UI missing")
+        self.assertEqual(server.count("method:'POST'"), 1)
+        self.assertEqual(router.count("method:'POST'"), 2)
+        read_start = router.index("async function read(){")
+        read_end = router.index("byId('routerCoreForm').onsubmit", read_start)
+        self.assertNotIn("method:'POST'", router[read_start:read_end])
         self.assertIn("if(s.active_job&&!watching&&!sending)void watch(s.active_job.id)", source)
         self.assertIn("void watch(id)", source)
         self.assertIn("localStorage.getItem(receiptKey)", source)

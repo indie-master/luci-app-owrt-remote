@@ -46,6 +46,19 @@ umask 077
 mkdir -p "$PWD/runtime" "$PWD/cache/core" "$PWD/update"
 core_update_dir="$PWD/update"
 core_journal="$core_update_dir/core.journal"
+# Map the fixture owner's UID to simulated root, only for this disposable tree.
+# Keep the real mode, symlink, mount and lock checks in the agent under test.
+stat() {{
+    if [ "$#" = 3 ] && [ "$1:$2" = '-c:%u' ]; then
+        case "$3" in
+            "$PWD"|"$PWD"/*)
+                if [ "$(command stat "$@")" = "{os.geteuid()}" ]; then
+                    printf '0\\n'; return 0
+                fi ;;
+        esac
+    fi
+    command stat "$@"
+}}
 xray_runtime_dir() {{ printf '%s/runtime' "$PWD"; }}
 xray_cache_dir() {{ printf '%s/cache' "$PWD"; }}
 xray_cache_mount() {{ printf '%s %s rw\n' "$1" "${{test_filesystem:-ext4}}"; }}
@@ -71,6 +84,11 @@ older=-; older_version=-; oldest=-; oldest_version=-
 phase=TRIAL; generation=4; owner=123; birth=9; deadline=80
 operation={OP}; boot={BOOT}; reason=pending; receipt=-; assets=/tmp/owrt-xray
 '''
+
+    def test_unmodified_private_dir_requires_root_and_safe_mode(self):
+        self.call('core_private_dir "$PWD"', expected=0 if os.geteuid() == 0 else 1)
+        self.call('mkdir -m 0777 unsafe; chmod 0777 unsafe; ! core_private_dir "$PWD/unsafe"')
+        self.call('ln -s "$PWD" alias; ! core_private_dir "$PWD/alias"')
 
     def test_power_loss_restores_previous_selection_in_each_pending_phase(self):
         for phase in ("SWITCHING", "TRIAL", "RESTORING"):
