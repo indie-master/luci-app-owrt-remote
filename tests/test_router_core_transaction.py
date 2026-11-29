@@ -85,6 +85,25 @@ phase=TRIAL; generation=4; owner=123; birth=9; deadline=80
 operation={OP}; boot={BOOT}; reason=pending; receipt=-; assets=/tmp/owrt-xray
 '''
 
+    def test_bounded_commands_do_not_leak_transaction_locks(self):
+        # BusyBox timeout's monitor can outlive the foreground command.
+        # The holder must retain its locks until the operation returns;
+        # after it exits, even the still-living monitor must not own them.
+        self.call(r'''
+(
+    exec 4>"$PWD/l4" 5>"$PWD/l5" 6>"$PWD/l6" 7>"$PWD/l7" 8>"$PWD/l8" 9>"$PWD/l9"
+    for fd in 4 5 6 7 8 9; do flock -nx "$fd" || exit 91; done
+    core_timeout -k 2 20 true || exit 92
+    core_timeout -k 2 20 sh -c 'exit 7'
+    [ "$?" = 7 ] || exit 93
+    for fd in 4 5 6 7 8 9; do
+        if flock -nx "$PWD/l$fd" true; then exit 94; fi
+    done
+) || exit 95
+for fd in 4 5 6 7 8 9; do flock -nx "$PWD/l$fd" true || exit 96; done
+if core_timeout -s KILL 1 sleep 5; then exit 97; fi
+''')
+
     def test_unmodified_private_dir_requires_root_and_safe_mode(self):
         self.call('core_private_dir "$PWD"', expected=0 if os.geteuid() == 0 else 1)
         self.call('mkdir -m 0777 unsafe; chmod 0777 unsafe; ! core_private_dir "$PWD/unsafe"')

@@ -1720,10 +1720,18 @@ core_verify_file() {
 		[ "$(xray_digest "$1")" = "$digest" ] && core_check_elf "$1"
 }
 
+# BusyBox timeout forks a monitor which can outlive a successful command.
+# Never let it (or the command) inherit the agent's advisory lock descriptors.
+# The parent still holds every lock throughout the bounded operation.
+core_timeout() (
+	exec 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-
+	exec timeout "$@"
+)
+
 core_test_candidate() (
 	cd "$scratch_dir" || exit 1
 	ulimit -c 0 && ulimit -t 30 && ulimit -n 64 && ulimit -v 2097152 || exit 1
-	line="$(ulimit -f 16 && timeout -k 2 12 env -i PATH=/usr/bin:/bin GOMAXPROCS=2 GOMEMLIMIT=24MiB \
+	line="$(ulimit -f 16 && core_timeout -k 2 12 env -i PATH=/usr/bin:/bin GOMAXPROCS=2 GOMEMLIMIT=24MiB \
 		"$1" version </dev/null >version.out 2>/dev/null && head -n 1 version.out)" || exit 1
 	read -r product actual rest <<EOF
 $line
@@ -1733,7 +1741,7 @@ EOF
 	case "$(jsonfilter -i "$scratch_dir/config.json" -e '@.log.access')" in ''|none) ;; *) exit 1;; esac
 	case "$(jsonfilter -i "$scratch_dir/config.json" -e '@.log.error')" in ''|none) ;; *) exit 1;; esac
 	ulimit -f 0 || exit 1
-	timeout -k 2 35 env -i PATH=/usr/bin:/bin GOMAXPROCS=2 GOMEMLIMIT=24MiB \
+	core_timeout -k 2 35 env -i PATH=/usr/bin:/bin GOMAXPROCS=2 GOMEMLIMIT=24MiB \
 		XRAY_LOCATION_ASSET="$2" "$1" run -test -config "$scratch_dir/config.json" </dev/null >/dev/null 2>&1
 )
 
@@ -2031,7 +2039,7 @@ core_unpack() (
 
 core_archive_ok() {
 	[ -f "$1" ] && [ ! -L "$1" ] && [ "$(wc -c <"$1")" -le 68157440 ] &&
-		timeout -k 2 20 gzip -t "$1" &&
+		core_timeout -k 2 20 gzip -t "$1" &&
 		[ "$(gzip -dc "$1" | head -c 67108865 | sha256sum | cut -d' ' -f1)" = "$2" ]
 }
 
@@ -2114,7 +2122,7 @@ core_procd_stop() {
 core_version() (
 	local line
 	ulimit -c 0 && ulimit -t 10 && ulimit -v 2097152 || return 1
-	line="$(timeout -k 2 5 "$1" version 2>/dev/null)" || return 1
+	line="$(core_timeout -k 2 5 "$1" version 2>/dev/null)" || return 1
 	printf '%s\n' "$line" |
 		awk 'NR == 1 && $1 == "Xray" && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+$/ {print "v" $2}'
 )
@@ -3197,7 +3205,7 @@ core_record_version() (
 	# The supervising shell is the one that will exec Xray.
 	runtime="$(xray_runtime_dir)"
 	mkdir -p "$runtime" || return 0
-	version="$(timeout -s KILL 3 "$binary" version 2>/dev/null | awk 'NR == 1 && $1 == "Xray" && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+$/ {print $2}')"
+	version="$(core_timeout -s KILL 3 "$binary" version 2>/dev/null | awk 'NR == 1 && $1 == "Xray" && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+$/ {print $2}')"
 	[ -n "$version" ] || return 0
 	marker="$(mktemp "$runtime/.core-version.XXXXXX")" || return 0
 	if printf '%s %s %s\n' "$2" "$3" "$version" >"$marker"; then
@@ -4612,7 +4620,7 @@ run_xray() {
 	[ -n "$xray_config" ] && [ -s "$xray_config" ] || die "Xray configuration is missing or empty"
 	[ -x "$xray_bin" ] || die "xray not found or not executable: $xray_bin"
 	if core_has_journal; then
-		if timeout -k 2 5 "$xray_bin" help 2>/dev/null | grep -q 'run'; then run_arg=run; fi
+		if core_timeout -k 2 5 "$xray_bin" help 2>/dev/null | grep -q 'run'; then run_arg=run; fi
 	elif "$xray_bin" help 2>/dev/null | grep -q 'run'; then
 		run_arg=run
 	fi
