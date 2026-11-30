@@ -26,6 +26,47 @@ class TransportManagerAgentTest(unittest.TestCase):
             env={**os.environ, **env}, capture_output=True, text=True, timeout=15,
         )
 
+    def test_assignment_snapshot_replacement_revocation_and_corruption(self):
+        store = AGENT.split("transport_store() (", 1)[1].split("\ntransport_profile_target()", 1)[0]
+        cache = AGENT.split("transport_cache_assignments() (", 1)[1].split("\ntransport_wait()", 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            code = r'''
+transport_dir="$1/state"
+transport_work="$1"
+mkdir "$transport_dir"
+jsonfilter() {
+    case "$4" in
+        '@.profiles') cat "$2" ;;
+        '@.profiles[0]') ! grep -qx '\[\]' "$2" ;;
+        *) return 1 ;;
+    esac
+}
+transport_assignment_target() { printf 'profile:1'; }
+transport_render_assignment() { printf 'profile:1'; }
+transport_ref() { cat "$1"; }
+validate_xray_config() { [ "${INCOMPATIBLE:-0}" = 0 ]; }
+''' + "transport_store() (" + store + "transport_cache_assignments() (" + cache + r'''
+set -e
+source="$1/assignments.json"
+snapshot="$transport_dir/assignments.snapshot"
+printf '[1]\n' >"$source"
+transport_cache_assignments
+transport_read_cached_assignments "$1/read.json"
+cmp "$source" "$1/read.json"
+[ "$(stat -c %a "$snapshot")" = 600 ]
+printf 'damage\n' >>"$snapshot"
+if transport_read_cached_assignments "$1/read.json"; then exit 1; fi
+printf '[2]\n' >"$source"
+if INCOMPATIBLE=1 transport_cache_assignments; then exit 1; fi
+if transport_read_cached_assignments "$1/read.json"; then exit 1; fi
+printf '[]\n' >"$source"
+transport_cache_assignments
+transport_read_cached_assignments "$1/read.json"
+cmp "$source" "$1/read.json"
+'''
+            result = self.shell(code, directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_saved_secure_assignments_preserve_network_and_security(self):
         functions = AGENT.split("transport_render_assignment() (", 1)[1].split("\ntransport_stage()", 1)[0]
         with tempfile.TemporaryDirectory() as directory:

@@ -1052,6 +1052,45 @@ transport_stage() {
 	fi
 }
 
+# The cache is a single atomic snapshot. Its digest detects storage corruption.
+# Current authorization must come from an online verifier before using a snapshot.
+transport_cache_assignments() (
+	umask 077
+	local source="$transport_work/assignments.json" snapshot="$transport_work/cache.json"
+	local rendered="$transport_work/cache-rendered.json" profiles index expected actual digest
+	profiles="$(jsonfilter -i "$source" -e '@.profiles')" || return 1
+	case "$profiles" in \[*\]) ;; *) return 1 ;; esac
+	digest="$(sha256sum <"$source")" || return 1
+	{ printf '%s\n' "${digest%% *}" && cat "$source"; } >"$snapshot" || return 1
+	if transport_read_cached_assignments "$rendered" && cmp -s "$source" "$rendered"; then return 0; fi
+	# Invalidate an older assignment as soon as an authenticated replacement
+	# arrives, even if this core cannot use the replacement.
+	if [ -e "$transport_dir/assignments.snapshot" ]; then
+		: >"$rendered" && transport_store "$rendered" "$transport_dir/assignments.snapshot" || return 1
+	fi
+	for index in 0 1 2; do
+		jsonfilter -i "$source" -e "@.profiles[$index]" >/dev/null 2>&1 || break
+		expected="$(transport_assignment_target "$source" "$index")" &&
+			transport_render_assignment "$index" >"$rendered" &&
+			actual="$(transport_ref "$rendered")" &&
+			[ "$expected" = "$actual" ] &&
+			validate_xray_config "$rendered" >/dev/null 2>&1 || return 1
+	done
+	if jsonfilter -i "$source" -e '@.profiles[3]' >/dev/null 2>&1; then return 1; fi
+	transport_store "$snapshot" "$transport_dir/assignments.snapshot"
+)
+
+transport_read_cached_assignments() (
+	umask 077
+	local snapshot="$transport_dir/assignments.snapshot" output="$1" expected digest
+	[ -f "$snapshot" ] && [ ! -L "$snapshot" ] || return 1
+	{
+		read -r expected && cat >"$output"
+	} <"$snapshot" || return 1
+	digest="$(sha256sum <"$output")" || return 1
+	[ "$expected" = "${digest%% *}" ]
+)
+
 transport_wait() {
 	local operation="$1" ref="$2" attempts=0 response
 	while [ "$attempts" -lt 5 ]; do
@@ -1455,6 +1494,7 @@ transport_tick() {
 		fi
 		return 1
 	fi
+	transport_cache_assignments || log 'Transport: assignment snapshot could not be saved'
 	[ "$(jsonfilter -i "$transport_work/assignments.json" -e '@.maintenance_hold')" = false ] || return 0
 	bit=0; latency=0; reason=''
 	response="$(TRANSPORT_SAMPLE_NEGATIVE=1 transport_request probe "$active")" || {
