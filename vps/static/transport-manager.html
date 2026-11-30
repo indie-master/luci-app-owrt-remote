@@ -25,6 +25,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
 <section>
 <h2>Каталог</h2>
 <p id="catalog-status" role="status">Загрузка…</p>
+<p id="verifier-status" hidden></p>
 <button id="refresh" type="button">Обновить</button>
 <div id="catalog"></div>
 </section>
@@ -474,6 +475,11 @@ async function refresh(message = '') {
  try {
   const data = await api();
   catalogData = data;
+  const verifierStatus = get('verifier-status');
+  verifierStatus.hidden = !data.health_verifier;
+  verifierStatus.textContent = data.health_verifier === 'reachable'
+   ? 'Служба независимой проверки каналов доступна.'
+   : 'Служба независимой проверки каналов недоступна.';
   const selected = routerSelect.value;
   routerSelect.replaceChildren(new Option('Выберите роутер', ''), ...data.managed_routers.map(
    router => new Option(router.name + ' · ' + router.id, router.id)));
@@ -492,6 +498,7 @@ async function refresh(message = '') {
   status.textContent = message + (data.revisions.length ? '' : 'Каталог пуст. ') +
    'Обновлено в ' + new Date().toLocaleTimeString();
  } catch (error) {
+  get('verifier-status').hidden = true;
   status.textContent = message + 'Каталог не обновлён. ' + error.message;
  } finally {
   fields.disabled = busy || publicPort === undefined;

@@ -246,6 +246,31 @@ transport_history_recent
             })
             self.assertEqual((root / "history").read_text(), result.stdout)
 
+    def test_offline_check_requires_matching_cache_and_positive_verifier_result(self):
+        function = AGENT.split("transport_offline_check() {", 1)[1].split("\ntransport_tick()", 1)[0]
+        code = r'''
+transport_work="$1"
+transport_read_cached_assignments() { [ "$CACHE" = valid ]; }
+transport_assignment_target() { printf '%s' "$CACHED_REF"; }
+transport_request() {
+    [ "$1:$2" = health-check:primary ] || exit 2
+    touch "$transport_work/queried"
+    [ "$RESPONSE" != unavailable ] && printf '%s' "$RESPONSE"
+}
+jsonfilter() { cat; }
+''' + "transport_offline_check() {" + function + "\ntransport_offline_check primary"
+        for cache, ref, response, queried, success in (
+            ("invalid", "primary", "true", False, False),
+            ("valid", "revoked", "true", False, False),
+            ("valid", "primary", "false", True, False),
+            ("valid", "primary", "unavailable", True, False),
+            ("valid", "primary", "true", True, True),
+        ):
+            with self.subTest(cache=cache, ref=ref, response=response), tempfile.TemporaryDirectory() as directory:
+                result = self.shell(code, directory, CACHE=cache, CACHED_REF=ref, RESPONSE=response)
+                self.assertEqual(result.returncode == 0, success, result.stderr)
+                self.assertEqual((Path(directory) / "queried").exists(), queried)
+
     def test_loss_preserves_running_channel_and_limits_failed_trial_retries(self):
         functions = AGENT.split("transport_tick() {", 1)[1].split("\ntransport_active_config()", 1)[0]
         code = r'''
@@ -265,6 +290,7 @@ transport_request() {
     esac
 }
 jsonfilter() { printf false; }
+transport_offline_check() { return 1; }
 transport_assignment_target() { printf primary; }
 transport_stage() {
     printf '%s\n' "$1" >>"$transport_dir/trials"

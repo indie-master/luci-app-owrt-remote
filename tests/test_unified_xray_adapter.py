@@ -387,6 +387,18 @@ class ContractTests(unittest.TestCase):
         channel.recv.assert_not_called()
         channel.sendall.assert_not_called()
 
+    def test_verifier_peer_cannot_request_other_operations(self):
+        adapter = Adapter(Path("/unused"))
+        channel = Mock()
+        channel.getsockopt.return_value = struct.pack("3i", 123, m.HUB_UID, m.HUB_GID)
+        channel.recv.return_value = b'{"op":"restart"}\n'
+        with patch.object(adapter, "open_project", return_value=(None, None, {"hub": {}, "verifier": {}})), \
+             patch("unified_xray_adapter.peer_is_hub", side_effect=[False, True]), \
+             patch.object(adapter, "handle") as handle:
+            adapter.serve(channel)
+        handle.assert_not_called()
+        self.assertFalse(json.loads(channel.sendall.call_args.args[0])["ok"])
+
     def test_hub_only_cannot_opt_in(self):
         with tempfile.TemporaryDirectory() as folder:
             config = fixture(Path(folder), "external-only")

@@ -34,6 +34,42 @@ services:
       retries: 3
       start_period: 20s
 
+  verifier:
+    profiles: [transport-health]
+    image: ${RO_HUB_RUNTIME_IMAGE:-${RO_IMAGE:?Set RO_IMAGE in .env}}
+    container_name: ${RO_STACK_NAME:-router-orchestrator}-verifier
+    labels:
+      org.router-orchestrator.stack-owner: "${RO_STACK_OWNER:-}"
+      org.router-orchestrator.stack-revision: "${RO_STACK_REVISION:-}"
+    entrypoint: ["python", "/opt/owrt-remote/transport_health_verifier.py"]
+    command: []
+    network_mode: host
+    restart: unless-stopped
+    user: "23088:23088"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 32
+    mem_limit: 128m
+    environment:
+      OWRT_REMOTE_STATE_DIR: /var/lib/owrt-remote
+      OWRT_REMOTE_RUNTIME: docker
+      OWRT_REMOTE_XRAY_CONTROL_BACKEND: "${RO_XRAY_BACKEND:-external_readonly}"
+      OWRT_REMOTE_PORT: "${RO_PORT:?Set RO_PORT in .env}"
+      OWRT_REMOTE_VERIFIER_PORT: "${RO_VERIFIER_PORT:-0}"
+    volumes:
+      - type: bind
+        source: ${RO_STATE_DIR:?Set RO_STATE_DIR in .env}
+        target: /var/lib/owrt-remote
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:'+os.environ['OWRT_REMOTE_VERIFIER_PORT']+'/health',timeout=2).close()"]
+      interval: 20s
+      timeout: 4s
+      retries: 3
+
   xray:
     profiles: [standalone, external-stream, external-only]
     image: ${RO_XRAY_IMAGE:-router-orchestrator-xray:unconfigured}

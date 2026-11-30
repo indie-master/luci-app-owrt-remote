@@ -19,11 +19,12 @@ MODES = ("standalone", "external-stream", "external-only")
 STACK_KEYS = {
     "RO_STACK_MODE", "RO_STACK_NAME", "RO_XRAY_IMAGE", "RO_XRAY_CONFIG_DIR",
     "RO_XRAY_ASSET_DIR", "RO_TLS_DIR", "RO_NGINX_IMAGE", "RO_NGINX_CONF",
-    "RO_NGINX_HEALTH_PORT", "RO_HTTP_PORT", "RO_TLS_PORT", "RO_WSS_PORT",
+    "RO_VERIFIER_PORT", "RO_NGINX_HEALTH_PORT", "RO_HTTP_PORT", "RO_TLS_PORT", "RO_WSS_PORT",
     "RO_WSS_PATH", "RO_STREAM_ROUTES", "RO_NGINX_STREAM_MODULE",
     "RO_ACME_EMAIL", "RO_ACME_DNS_CLOUDFLARE_INI",
 }
 IMAGE_DIGEST = re.compile(r"[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}")
+VERIFIER_PATH = "/api/transport-health/v1/check"
 STREAM_MODULE = "/usr/lib/nginx/modules/ngx_stream_module.so"
 
 
@@ -76,6 +77,13 @@ def stack_plan(config):
     check(module in {"", STREAM_MODULE} and (not module or mode == "standalone"),
           "Unsupported nginx stream module setting")
     used = [public, hub, wss]
+    verifier = None
+    if "RO_VERIFIER_PORT" in config:
+        verifier = port(config["RO_VERIFIER_PORT"], "Verifier")
+        check(verifier >= 1024 and config.get("RO_XRAY_BACKEND") == "unified_adapter",
+              "Verifier requires the unified backend and an unprivileged port")
+        check(wss_path != VERIFIER_PATH, "WSS path conflicts with the Verifier endpoint")
+        used.append(verifier)
     if mode != "external-only":
         check(IMAGE_DIGEST.fullmatch(config.get("RO_NGINX_IMAGE", "")),
               "RO_NGINX_IMAGE requires a pinned digest")
@@ -98,10 +106,13 @@ def stack_plan(config):
         routes[alias] = target_port
     check(len(set(used)) == len(used) and not (set(used) & set(routes.values())),
           "Conflicting ingress or backend ports")
-    return {"mode": mode, "name": name, "host": host, "public": public, "hub": hub,
+    plan = {"mode": mode, "name": name, "host": host, "public": public, "hub": hub,
             "wss": wss, "wss_path": wss_path, "http": http, "tls": tls,
             "health": health, "routes": routes, "nginx_conf": nginx_conf,
             "module": module}
+    if verifier is not None:
+        plan["verifier"] = verifier
+    return plan
 
 
 def stream_entries(plan):
@@ -109,8 +120,20 @@ def stream_entries(plan):
 
 
 def hub_locations(plan):
-    return proxy_locations(plan["wss_path"], upstream="127.0.0.1",
-                           hub_port=plan["hub"], wss_port=plan["wss"])
+    locations = proxy_locations(plan["wss_path"], upstream="127.0.0.1",
+                                hub_port=plan["hub"], wss_port=plan["wss"])
+    if "verifier" in plan:
+        locations += (
+            f"      location = {VERIFIER_PATH} {{\n"
+            "        client_max_body_size 1k;\n"
+            "        client_body_timeout 3s;\n"
+            "        proxy_set_header X-Forwarded-Proto $scheme;\n"
+            "        proxy_connect_timeout 1s;\n"
+            "        proxy_read_timeout 22s;\n"
+            f"        proxy_pass http://127.0.0.1:{plan['verifier']};\n"
+            "      }\n"
+        )
+    return locations
 
 
 def render_internal(plan):

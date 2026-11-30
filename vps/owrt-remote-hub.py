@@ -5651,7 +5651,7 @@ def unified_xray_request(op, **payload):
         raise ValueError("Invalid Xray request size")
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
-            channel.settimeout(180 if op in {
+            channel.settimeout(8 if op == "transport.health_portals" else 180 if op in {
                 "transport.publish", "transport.activate", "transport.disable", "transport.rollback",
                 "transport.assign", "transport.unassign", "transport.tls_rotate", "transport.tls_rollback", "transport.tls_acme",
             } else 80)

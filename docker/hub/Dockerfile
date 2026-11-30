@@ -12,6 +12,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 COPY docker/hub/requirements.lock /tmp/requirements.lock
 RUN pip install --no-cache-dir -r /tmp/requirements.lock
 COPY vps/owrt-remote-hub.py /opt/owrt-remote/owrt-remote-hub.py
+COPY vps/transport_health_verifier.py /opt/owrt-remote/transport_health_verifier.py
 COPY docker/transport_profiles.py /opt/owrt-remote/transport_profiles.py
 COPY docker/xray_releases.py /opt/owrt-remote/xray_releases.py
 COPY tools/router_xray_prepare.py /opt/owrt-remote/router_xray_prepare.py

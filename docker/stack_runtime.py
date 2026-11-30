@@ -17,12 +17,12 @@ import time
 import manager as m
 
 sys.path.insert(0, str(m.ROOT / "tools"))
-from orchestrator_stack_config import MODES, STACK_KEYS, render_external, render_internal, stack_plan
+from orchestrator_stack_config import MODES, STACK_KEYS, VERIFIER_PATH, render_external, render_internal, stack_plan
 from unified_xray_state import XrayState
 
 OWNER = "org.router-orchestrator.stack-owner"
 REVISION = "org.router-orchestrator.stack-revision"
-IMAGES = {"hub": "RO_IMAGE", "xray": "RO_XRAY_IMAGE", "nginx": "RO_NGINX_IMAGE"}
+IMAGES = {"hub": "RO_IMAGE", "verifier": "RO_IMAGE", "xray": "RO_XRAY_IMAGE", "nginx": "RO_NGINX_IMAGE"}
 UPDATE_KEYS = set(IMAGES.values()) | {"RO_XRAY_CONFIG_DIR", "RO_XRAY_ASSET_DIR",
                                      "RO_TLS_DIR", "RO_NGINX_CONF"}
 WS_KEY = "dGhlIHNhbXBsZSBub25jZQ=="
@@ -134,6 +134,8 @@ class Stack:
                   not m.LEGACY_HUB_STATE.is_relative_to(self.state),
                   "The existing HUB state is reserved")
         self.services = ("hub", "xray") if self.plan["mode"] == "external-only" else ("hub", "xray", "nginx")
+        if "verifier" in self.plan:
+            self.services += ("verifier",)
         self.journal = path.parent / (".stack-" + self.name + ".json")
         self.owner = digest(str(path))
 
@@ -211,6 +213,13 @@ class Stack:
                   mounts[0]["source"] == str(self.state) and
                   mounts[0]["target"] == "/var/lib/owrt-remote",
                   "Compose HUB must have only its private state mount and the configured Xray backend")
+        if "verifier" in self.services:
+            verifier = model["services"]["verifier"]
+            mount, = verifier["volumes"]
+            m.require(verifier["image"] == hub["image"] and verifier.get("read_only") is True and
+                      verifier["user"] == hub["user"] and mount["source"] == str(self.state) and
+                      mount["target"] == "/var/lib/owrt-remote" and mount.get("read_only") is True,
+                      "Verifier requires the HUB image and a read-only state mount")
         return digest(model)
 
     def owns_hub(self, item):
@@ -224,6 +233,22 @@ class Stack:
                 environment.get("OWRT_REMOTE_BIND") == "127.0.0.1" and
                 environment.get("OWRT_REMOTE_PORT") == str(self.plan["hub"]) and
                 len(mounts) == 1 and mounts[0]["Type"] == "bind" and mounts[0]["RW"] is True and
+                mounts[0]["Source"] == str(self.state) and
+                mounts[0]["Destination"] == "/var/lib/owrt-remote")
+
+    def owns_verifier(self, item):
+        host, config = item["HostConfig"], item["Config"]
+        mounts = [mount for mount in item["Mounts"] if mount["Type"] != "tmpfs"]
+        environment = dict(entry.split("=", 1) for entry in config["Env"])
+        return (host["ReadonlyRootfs"] is True and host["NetworkMode"] == "host" and
+                not host.get("Privileged") and not host.get("CapAdd") and not host.get("Devices") and
+                host.get("PidMode", "") in {"", "private"} and
+                config["User"] == f"{m.HUB_UID}:{m.HUB_GID}" and
+                config["Entrypoint"] == ["python", "/opt/owrt-remote/transport_health_verifier.py"] and
+                environment.get("OWRT_REMOTE_XRAY_CONTROL_BACKEND") == self.config["RO_XRAY_BACKEND"] and
+                environment.get("OWRT_REMOTE_PORT") == str(self.plan["hub"]) and
+                environment.get("OWRT_REMOTE_VERIFIER_PORT") == str(self.plan["verifier"]) and
+                len(mounts) == 1 and mounts[0]["Type"] == "bind" and mounts[0]["RW"] is False and
                 mounts[0]["Source"] == str(self.state) and
                 mounts[0]["Destination"] == "/var/lib/owrt-remote")
 
@@ -343,6 +368,9 @@ class Stack:
     def release(self, *, recover_xray=False, nginx_revision=None):
         images = {}
         for service in self.services:
+            if service == "verifier":
+                images[service] = images["hub"]
+                continue
             reference = self.config[IMAGES[service]]
             records = json.loads(self.inspect_docker("image", "inspect", reference))
             info, = records
@@ -406,9 +434,10 @@ class Stack:
                       item["Name"] == "/" + self.name + "-" + service,
                       "Unexpected container in the stack project")
             m.require(any(item["Image"] == r["images"].get(service) and
-                          (service == "hub" or labels.get(REVISION) ==
+                          (service in {"hub", "verifier"} or labels.get(REVISION) ==
                            (r.get("nginx_revision", r["revision"]) if service == "nginx" else r["revision"])) for r in releases) and
-                      (self.owns_hub(item) if service == "hub" else labels.get(OWNER) == self.owner),
+                      (self.owns_hub(item) if service == "hub" else labels.get(OWNER) == self.owner) and
+                      (service != "verifier" or self.owns_verifier(item)),
                       "Unexpected container in the stack project")
             result[service] = item
         return result
@@ -418,6 +447,8 @@ class Stack:
         ports = {"hub": [("127.0.0.1", plan["hub"])],
                  "xray": [("127.0.0.1", port) for port in
                           {plan["wss"], *plan["routes"].values(), *XrayState(self).managed_ports()}]}
+        if "verifier" in self.services:
+            ports["verifier"] = [("127.0.0.1", plan["verifier"])]
         if "nginx" in self.services:
             ports["nginx"] = [("127.0.0.1", plan["tls"]), ("127.0.0.1", plan["health"])]
         if plan["mode"] == "standalone":
@@ -440,7 +471,8 @@ class Stack:
     def readiness(self, release):
         records = self.inspect(release)
         ready = {service: False for service in self.services}
-        for service, probe in (("hub", self.hub_ready), ("xray", self.xray_ready), ("nginx", self.nginx_ready)):
+        for service, probe in (("hub", self.hub_ready), ("xray", self.xray_ready), ("nginx", self.nginx_ready),
+                               ("verifier", self.verifier_ready)):
             item = records.get(service)
             if item and item["State"]["Status"] == "running":
                 try:
@@ -448,6 +480,9 @@ class Stack:
                 except (OSError, http.client.HTTPException, ValueError):
                     ready[service] = False
         return ready
+
+    def verifier_ready(self, _item):
+        return m.health(self.plan["verifier"], attempts=1)
 
     def hub_ready(self, item):
         revision = item["Config"]["Labels"][m.SOURCE_LABEL]
@@ -497,6 +532,12 @@ class Stack:
                 if (response.status != 200 or not isinstance(payload, dict) or
                         payload.get("ok") is not True):
                     return False
+        if "verifier" in self.services:
+            with contextlib.closing(self.ingress()) as conn:
+                conn.request("POST", VERIFIER_PATH, body="{}")
+                with conn.getresponse() as response:
+                    if response.status != 403 or json.loads(response.read(1024)) != {"ok": False}:
+                        return False
         return websocket(self.ingress(), self.plan["host"], self.plan["wss_path"])
 
     def await_ready(self, release):

@@ -942,7 +942,7 @@ transport_ref() {
 
 transport_request() (
 	umask 077
-	local operation="$1" ref="${2:-}" url identity router payload response origin
+	local operation="$1" ref="${2:-}" url identity router payload response origin endpoint
 	url="$(uci_get hub_url '')"
 	identity="$(transport_active_identity)" || return 1
 	router="$(safe_id "$(uci_get router_id main)")"
@@ -963,7 +963,11 @@ transport_request() (
 	else
 		printf '{"id":"%s"}\n' "$router" >"$payload"
 	fi
-	response="$(post_json "${url%/}/api/agent/transport-$operation" "$identity" "$payload" 2>/dev/null)" || return 1
+	endpoint="${url%/}/api/agent/transport-$operation"
+	if [ "$operation" = health-check ]; then
+		endpoint="$origin/api/transport-health/v1/check"
+	fi
+	response="$(post_json "$endpoint" "$identity" "$payload" 2>/dev/null)" || return 1
 	case "$(printf '%s' "$response" | jsonfilter -e '@.ok')" in
 		true) ;;
 		false) [ "$operation" = probe ] && [ "${TRANSPORT_SAMPLE_NEGATIVE:-}" = 1 ] || return 1 ;;
@@ -1470,6 +1474,20 @@ transport_health_report() {
 		"$(transport_threshold primary_stable_seconds 180 30 900)" "$(transport_threshold cooldown_seconds 120 10 900)" "$interval"
 }
 
+transport_offline_check() {
+	local active="$1" response index ref
+	transport_read_cached_assignments "$transport_work/assignments.json" || return 1
+	if [ "$active" != null ]; then
+		for index in 0 1 2; do
+			ref="$(transport_assignment_target "$transport_work/assignments.json" "$index")" || return 1
+			[ "$ref" != "$active" ] || break
+		done
+		[ "$ref" = "$active" ] || return 1
+	fi
+	response="$(transport_request health-check "$active")" || return 1
+	[ "$(printf '%s' "$response" | jsonfilter -e '@.reachable')" = true ]
+}
+
 transport_tick() {
 	local runtime now active primary ref response latency samples bit failures last_ok changed stable stable_ref
 	local loss critical failed stable_for cooldown index reason stable_sample=0 heartbeat_seconds primary_latency retried=0
@@ -1485,10 +1503,11 @@ transport_tick() {
 	cooldown="$(transport_threshold cooldown_seconds 120 10 900)"
 	heartbeat_seconds="$(transport_heartbeat_interval)"
 	active="$(transport_ref "$transport_dir/active.json")" || return 1
-	# An API failure gives no evidence about the reverse channels. Reset the
-	# sample window and only attempt recovery of the already selected process.
+	# An offline check can confirm the active channels. Recovery still uses
+	# the already selected configuration when the result is unavailable.
 	if ! transport_request profiles >"$transport_work/assignments.json"; then
 		printf '%s %s 1111 0 none 0 %s\n' "$now" "$changed" "$retried" >"$runtime"
+		transport_offline_check "$active" && return 0
 		if ! xray_running; then
 			wan_recover_xray transport
 		fi

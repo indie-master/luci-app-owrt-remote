@@ -39,6 +39,7 @@ OPERATIONS = {
     "restart": {frozenset()},
     "rollback": {frozenset({"transaction"})},
     "transport.recover": {frozenset()},
+    "transport.health_portals": {frozenset({"router_id", "profile"})},
     **{op: {frozenset(fields)} for op, fields in transport_catalog.OPERATIONS.items()},
 }
 
@@ -100,6 +101,8 @@ def parameters(request):
         m.require(isinstance(name, str) and ROUTER_ID.fullmatch(name), "Invalid router ID")
         if "router" in args and args["router"] is not None:
             m.require(router_spec(args["router"])["id"] == name, "Router IDs differ")
+    if op == "transport.health_portals":
+        transport_catalog.validate_request("transport.router_portals", args)
     if op in transport_catalog.OPERATIONS:
         transport_catalog.validate_request(op, args)
     return op, args
@@ -301,6 +304,20 @@ class Adapter:
         stack.verify_release(release, recover_xray=bool(pending or profile_pending))
         hold = stack.xray_hold()
         runtime = Runtime(self, stack, release, state, container, docker)
+        if op == "transport.health_portals":
+            from unified_core_manager import load_record
+            m.require(not hold and not pending and not profile_pending and
+                      load_record(stack).get("core_stopped") is None and
+                      records["xray"]["State"]["Status"] == "running",
+                      "Reverse-channel inspection is unavailable")
+            profile = args["profile"]
+            if profile is not None:
+                assignments = transport_catalog.handle(
+                    self, stack, release, state, "transport.router_profiles",
+                    {"router_id": args["router_id"]}, runtime=runtime)["profiles"]
+                m.require(any(all(item.get(key) == value for key, value in profile.items())
+                              for item in assignments), "Profile assignment changed")
+            return runtime.router_portals(args["router_id"], profile)
         if op == "status":
             operations = {"status", "version", "health"}
             from unified_core_manager import load_record
@@ -326,7 +343,12 @@ class Adapter:
             return {"version": version[1], "image": release["images"]["xray"]}
 
         if op in {"transport.list", "transport.detail", "transport.router_profiles", "transport.router_portals"}:
-            return transport_catalog.handle(self, stack, release, state, op, args, runtime=runtime)
+            result = transport_catalog.handle(self, stack, release, state, op, args, runtime=runtime)
+            if op == "transport.list" and "verifier" in stack.plan:
+                item = records.get("verifier")
+                result["health_verifier"] = ("reachable" if item and item["State"]["Status"] == "running"
+                                             and stack.verifier_ready(item) else "unavailable")
+            return result
         stack.guard()
         from unified_core_manager import load_record
         m.require(load_record(stack).get("core_stopped") is None, "Xray is intentionally stopped")
@@ -409,11 +431,16 @@ class Adapter:
             if (uid, gid) != (m.HUB_UID, m.HUB_GID):
                 return
             stack, release, records = self.open_project(allow_core_pending=True)
+            service = "hub"
             if not peer_is_hub(pid, uid, gid, records["hub"]):
-                return
+                if "verifier" not in records or not peer_is_hub(pid, uid, gid, records["verifier"]):
+                    return
+                service = "verifier"
             authenticated = True
             request = read_request(channel)
             op, args = parameters(request)
+            if service == "verifier" and op != "transport.health_portals":
+                raise m.Blocked("Verifier operation denied")
             if op == "core.job":
                 from core_job_runner import missing_unified_job, settle_unified_job, unified_job_status
                 job_id = args["job_id"]
@@ -441,7 +468,7 @@ class Adapter:
             else:
                 with m.deployment_lock():
                     stack, release, records = self.open_project(allow_core_pending=op == "core.start")
-                    if not peer_is_hub(pid, uid, gid, records["hub"]):
+                    if service not in records or not peer_is_hub(pid, uid, gid, records[service]):
                         return
                     if op == "core.start":
                         from core_job_runner import queue_unified
