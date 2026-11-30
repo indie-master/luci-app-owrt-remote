@@ -11,6 +11,7 @@
 !docker/xray_releases.py
 !vps/
 !vps/owrt-remote-hub.py
+!vps/transport_health_verifier.py
 !vps/static/
 !vps/static/**
 !tools/
