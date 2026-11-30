@@ -126,6 +126,9 @@ def connection(root=STORE):
             db.execute("""CREATE TABLE IF NOT EXISTS secure_profile_discarded(
                 profile_id TEXT NOT NULL, revision INTEGER NOT NULL,
                 PRIMARY KEY(profile_id, revision))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS transport_tls_overrides(
+                profile_id TEXT NOT NULL, revision INTEGER NOT NULL, pair TEXT NOT NULL, previous_pair TEXT NOT NULL,
+                PRIMARY KEY(profile_id, revision))""")
             yield db
     finally:
         db.close()
@@ -250,3 +253,4 @@ def discard_draft(db, profile_id, revision):
     if deleted.rowcount != 1:
         raise ProfileError("draft changed")
     db.execute("INSERT INTO secure_profile_discarded VALUES (?,?)", (profile_id, revision))
+    db.execute("DELETE FROM transport_tls_overrides WHERE profile_id=? AND revision=?", (profile_id, revision))

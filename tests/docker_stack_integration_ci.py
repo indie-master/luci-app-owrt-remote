@@ -33,7 +33,7 @@ from orchestrator_stack_config import STREAM_MODULE, render_external, render_int
 from unified_core_manager import PINNED_CORE, baseline as core_baseline, preparation_directory
 from xray_releases import VERSION as CORE_VERSION
 from unified_xray_adapter import Adapter, XRAY_TMPFS, socket_address
-from unified_xray_state import XrayState, encode
+from unified_xray_state import XrayState, assignment_id, encode
 from unified_transport_catalog import initialize_stage, record_stage, stage_status
 
 HUB = "hub.example.invalid"
@@ -111,10 +111,9 @@ def fixture(root, mode, project, hub_image, nginx, xray, backend="external_reado
     cert(root / "tls" / "passthrough", PASSTHROUGH)
     if backend == "unified_adapter":
         cert(root / "tls" / LIFECYCLE_HOST, LIFECYCLE_HOST)
-        if mode == "standalone":
-            for transport in ADDITIONAL_PROFILES:
-                host = f"{transport}.{LIFECYCLE_HOST}"
-                cert(root / "tls" / host, host)
+        for transport in ADDITIONAL_PROFILES:
+            host = f"{transport}.{LIFECYCLE_HOST}"
+            cert(root / "tls" / host, host)
     (root / "xray").mkdir()
     (root / "assets").mkdir()
 
@@ -162,13 +161,13 @@ def fixture(root, mode, project, hub_image, nginx, xray, backend="external_reado
     return config, plan, module
 
 
-def external_fixture(root, config, plan, module, project, profile_port=None):
+def external_fixture(root, config, plan, module, project, profile_routes=None):
     paths = render_external(plan)
     prefix = f"load_module {module};\n" if module else ""
     prefix += "events {}\npid /var/run/nginx.pid;\n"
     rules = paths["external-stream.snippet"]
-    if profile_port is not None:
-        rules += f"    {LIFECYCLE_HOST} 127.0.0.1:{profile_port};\n"
+    for host, port in (profile_routes or {}).items():
+        rules += f"    {host} 127.0.0.1:{port};\n"
     http = ""
     if plan["mode"] == "external-only":
         rules += f"    {HUB} 127.0.0.1:{plan['tls'] or config['RO_TLS_PORT']};\n"
@@ -1306,6 +1305,106 @@ with check('core-lifecycle', 'intentional-stop-survives-adapter-restart'):
         assert_unchanged_services(items)
 
 
+@contextlib.contextmanager
+def profile_switch_client(stack, project, label, profile, credentials, reverse_tags, portals, targets):
+    _, client = build_probe(
+        profile, ingress_port=stack.plan["public"], admin_port=portals[0], ssh_port=portals[1],
+        admin_target=targets[0], ssh_target=targets[1],
+        core_version="Xray " + os.environ["RO_CI_XRAY_VERSION"], proxy_protocol=False,
+    )
+    outbounds = [item for item in client["outbounds"] if item["protocol"] == "vless"]
+    for outbound, identity, tag in zip(outbounds, credentials, reverse_tags):
+        old = outbound["settings"]["reverse"]["tag"]
+        outbound["settings"]["id"] = identity
+        outbound["settings"]["reverse"]["tag"] = tag
+        for rule in client["routing"]["rules"]:
+            if rule["inboundTag"] == [old]:
+                rule["inboundTag"] = [tag]
+    with tempfile.TemporaryDirectory(dir=stack.path.parent) as directory:
+        document = Path(directory) / "client.json"
+        document.write_text(json.dumps(fixture_tls_client(client)))
+        os.chown(document, 0, m.HUB_GID)
+        document.chmod(0o640)
+        name = project + "-switch-" + label
+        ca = profile.get("certificate_file")
+        docker("run", "-d", "--pull=never", "--name", name, "--label", f"{CI_LABEL}={project}",
+               "--network=host", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
+               "--user", f"{m.HUB_UID}:{m.HUB_GID}", *(("--env", "SSL_CERT_FILE=" + ca) if ca else ()),
+               "--mount", f"type=bind,src={document},dst=/probe.json,readonly",
+               "--mount", f"type=bind,src={stack.config['RO_TLS_DIR']},dst=/etc/router-orchestrator/tls,readonly",
+               *(arg for path, options in XRAY_TMPFS.items() for arg in ("--tmpfs", path + ":" + options)),
+               stack.config["RO_XRAY_IMAGE"], "run", "-config", "/probe.json")
+        try:
+            yield
+        finally:
+            docker("rm", "-f", name)
+
+
+def test_profile_switch(stack, project, profile_id):
+    from unified_xray_state import assignment_tag
+
+    state = XrayState(stack).load()
+    entry, = [item for item in state["profiles"] if item["profile"]["name"] == profile_id]
+    assignment = entry["assignments"]["ci-router"]
+    current = state["routers"]["ci-router"]
+    enrollment = {"name": "enrollment", "transport": "wss", "port": stack.plan["wss"],
+                  "server_name": HUB, "path": stack.plan["wss_path"],
+                  "certificate_file": "/etc/router-orchestrator/tls/fullchain.pem",
+                  "key_file": "/etc/router-orchestrator/tls/privkey.pem"}
+
+    class LuCI(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.request.settimeout(2)
+            if self.request.recv(4096).startswith(b"GET /cgi-bin/luci/ "):
+                self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nLuCI")
+
+    class SSH(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.request.sendall(b"SSH-2.0-RouterOrchestratorCI\r\n")
+
+    def select(target):
+        hub_check(project, f"target = {target!r}\n" + """
+with check('profile-switch', 'activate-after-channel-proof'):
+    auth = json.loads(request(200, 'GET', '/api/auth/meta', auth=True))['auth']
+    router = {'id': 'ci-router'}
+    token = json.loads(request(200, 'POST', '/api/secure-profiles/identity',
+        {'router_id': router['id'], 'confirmed': True},
+        auth=True, csrf=auth['unified_xray_csrf'], https=True))['router_token']
+    request(200, 'POST', '/api/agent/transport-identity', router, bearer=token, https=True)
+    probe = {**router, 'profile': target}
+    deadline = time.monotonic() + 35
+    while time.monotonic() < deadline:
+        request(200, 'POST', '/api/heartbeat', router, bearer=token, https=True)
+        if json.loads(request(200, 'POST', '/api/agent/transport-probe',
+                              probe, bearer=token, https=True))['ok']:
+            break
+        time.sleep(0.5)
+    else:
+        fail('error=timeout')
+    assert json.loads(request(200, 'POST', '/api/agent/transport-activate',
+                              probe, bearer=token, https=True))['ok']
+    with hub['connect']() as db:
+        row = hub['get_active_router'](db, router['id'])
+        assert json.loads(row['transport_active_ref'] or 'null') == target
+""")
+
+    with contextlib.ExitStack() as resources:
+        targets = []
+        for handler in (LuCI, SSH):
+            server = resources.enter_context(socketserver.ThreadingTCPServer(("127.0.0.1", 0), handler))
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            resources.callback(server.shutdown)
+            targets.append(server.server_address[1])
+        resources.enter_context(adapter_process(stack))
+        tags = [assignment_tag(assignment, index) for index in range(2)]
+        with profile_switch_client(stack, project, "candidate", entry["profile"], assignment["clients"],
+                                   tags, assignment["ports"], targets):
+            select({"profile_id": profile_id, "revision": 1, "assignment_id": assignment_id(assignment)})
+        with profile_switch_client(stack, project, "enrollment", enrollment, current["clients"],
+                                   ["reverse-ci-router", "reverse-ci-router-ssh"], current["ports"], targets):
+            select(None)
+
+
 def test_profile_lifecycle(env, config, project, backend_port, transport="wss", target_port=None):
     stack = Stack(env, config)
     state = XrayState(stack)
@@ -1415,16 +1514,8 @@ with check('profile-lifecycle', 'reactivate'):
     installed = json.loads(state.config.read_bytes())
     assert installed["inbounds"][:len(baseline["inbounds"])] == baseline["inbounds"]
     assert not installed["inbounds"][-1]["settings"]["clients"], "Probe credentials survived"
-    if transport != "wss":
-        with adapter_process(stack):
-            hub_check(project, f"""
-with check('profile-lifecycle', 'disable'):
-    assert not ipc('transport.disable', profile_id={name!r}, revision=1, confirmed=True)['active']
-""")
-        assert json.loads(state.config.read_bytes()) == baseline
-        return
     with adapter_process(stack):
-        hub_check(project, """
+        hub_check(project, f"profile_id = {name!r}\n" + """
 with check('profile-assignment', 'bind-router-identity'):
     auth = json.loads(request(200, 'GET', '/api/auth/meta', auth=True))['auth']
     csrf = auth['unified_xray_csrf']
@@ -1445,7 +1536,7 @@ with check('profile-assignment', 'bind-router-identity'):
     token = rotated
     request(401, 'POST', '/api/heartbeat', router, bearer=hub['agent_token'](), https=True)
 with check('profile-assignment', 'individual-credentials'):
-    ref = {'profile_id': 'lifecycle-wss', 'revision': 1}
+    ref = {'profile_id': profile_id, 'revision': 1}
     assign = {**issue, 'profiles': [ref]}
     request(200, 'POST', '/api/secure-profiles/assign', assign, auth=True, csrf=csrf)
     request(401, 'POST', '/api/agent/transport-profiles', router, bearer=hub['agent_token'](), https=True)
@@ -1456,6 +1547,24 @@ with check('profile-assignment', 'individual-credentials'):
     outbounds = profile['outbounds']
     assert len(outbounds) == 2 and outbounds[0]['settings']['id'] != outbounds[1]['settings']['id']
     rejected('transport.disable', **ref, confirmed=True)
+with check('profile-assignment', 'policy-and-history-sync'):
+    policy = {'enabled': False, 'loss_seconds': 60, 'critical_latency_ms': 1500,
+              'failed_percent': 50, 'primary_stable_seconds': 180, 'cooldown_seconds': 120,
+              'heartbeat_seconds': 30}
+    policy_endpoint = '/api/secure-profiles/policy'
+    request(400, 'POST', policy_endpoint, {**issue, 'policy': {**policy, 'failed_percent': 0}},
+            auth=True, csrf=csrf)
+    request(202, 'POST', policy_endpoint, {**issue, 'policy': policy}, auth=True, csrf=csrf)
+    event = {'time': int(time.time()), 'source': None, 'target': ref, 'reason': 'manual',
+             'result': 'failed', 'rollback': 'none'}
+    for _ in range(2):
+        heartbeat = json.loads(request(200, 'POST', '/api/heartbeat',
+            {**router, 'transport_history': [event]}, bearer=token, https=True))
+        assert heartbeat['transport_policy'] == policy
+    view = json.loads(request(200, 'GET', '/api/secure-profiles', auth=True))
+    summary = next(item for item in view['managed_routers'] if item['id'] == router['id'])
+    assert summary['transport_policy'] == policy
+    assert summary['transport_history'].count(event) == 1
 with check('profile-assignment', 'transport-task-replay'):
     target = {**ref, 'assignment_id': profile['assignment_id']}
     action = {**issue, 'action': 'stage', 'slot': '0', 'target': target}
@@ -1473,13 +1582,24 @@ with check('profile-assignment', 'transport-task-replay'):
     request(200, 'POST', agent_task, ack, bearer=token, https=True)
     assert json.loads(request(200, 'POST', agent_task, claim, bearer=token, https=True))['task'] is None
 """)
-    with adapter_check("core-lifecycle", "fixture"):
-        test_core_restart(stack, project, name)
+    with adapter_check("profile-switch", "fixture"):
+        test_profile_switch(stack, project, name)
+    if transport == "wss":
+        with adapter_check("core-lifecycle", "fixture"):
+            test_core_restart(stack, project, name)
     with adapter_process(stack):
         hub_check(project, """
 with check('profile-assignment', 'remove-fixture-assignment'):
     assert ipc('transport.unassign', router_id='ci-router', confirmed=True)['applied']
 """)
+    if transport != "wss":
+        with adapter_process(stack):
+            hub_check(project, f"""
+with check('profile-lifecycle', 'disable'):
+    assert not ipc('transport.disable', profile_id={name!r}, revision=1, confirmed=True)['active']
+""")
+        assert json.loads(state.config.read_bytes()) == baseline
+        return
     installed = json.loads(state.config.read_bytes())
 
     class CrashAdapter(Adapter):
@@ -1547,13 +1667,16 @@ with check('profile-recovery', 'committed-disable-recovered'):
         assert external_nginx.read_bytes() == external_bytes
 
 
-def test_additional_profiles(env, config, project):
+def test_additional_profiles(env, config, project, routes):
     for transport in ADDITIONAL_PROFILES:
+        backend = routes[f"{transport}.{LIFECYCLE_HOST}"]
         if transport not in REALITY_PROFILES:
-            test_profile_lifecycle(env, config, project, choose_ports(1)[0], transport)
+            test_profile_lifecycle(env, config, project, backend, transport)
             continue
 
-        backend, target = choose_ports(2)
+        target, = choose_ports(1)
+        while target in routes.values():
+            target, = choose_ports(1)
         tls = env.parent / "tls" / f"{transport}.{LIFECYCLE_HOST}"
         with subprocess.Popen(
                 ["openssl", "s_server", "-accept", f"127.0.0.1:{target}", "-tls1_3", "-alpn", "h2",
@@ -1601,9 +1724,12 @@ def main():
                 if mode != "external-only":
                     expected["nginx"] = True
                 assert json.loads(cli(env, "status")) == expected
-                profile_port = choose_ports(1)[0] if backend == "unified_adapter" else None
+                profile_routes = {}
+                if backend == "unified_adapter":
+                    names = [LIFECYCLE_HOST, *(f"{kind}.{LIFECYCLE_HOST}" for kind in ADDITIONAL_PROFILES)]
+                    profile_routes = dict(zip(names, choose_ports(len(names))))
                 if mode != "standalone":
-                    external_fixture(root, config, plan, module, project, profile_port)
+                    external_fixture(root, config, plan, module, project, profile_routes)
                 verify_ingress(root, plan)
                 marker(project, create=True)
                 cli(env, "stop")
@@ -1619,9 +1745,8 @@ def main():
                     with adapter_check("adapter-start", "fixture"):
                         test_adapter(env, config, project)
                     with adapter_check("profile-lifecycle", "fixture"):
-                        test_profile_lifecycle(env, config, project, profile_port)
-                        if mode == "standalone":
-                            test_additional_profiles(env, config, project)
+                        test_profile_lifecycle(env, config, project, profile_routes[LIFECYCLE_HOST])
+                        test_additional_profiles(env, config, project, profile_routes)
                     with adapter_check("stack-backup", "private-catalog-and-journal"):
                         verify_stack_backup(root, env, config)
                     verify_secure_reverse(root, config, module, project)

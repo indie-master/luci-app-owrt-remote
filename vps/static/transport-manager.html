@@ -69,6 +69,20 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
 <button type="button" id="save-assignment" disabled>Сохранить назначение</button>
 <button type="button" id="remove-assignment" disabled>Снять назначение</button>
 </div>
+<fieldset id="fallback-policy">
+<legend>Политика автопереключения</legend>
+<label><input type="checkbox" id="fallback-enabled"> Включить автопереключение</label>
+<label>Потеря связи, с<input id="loss_seconds" type="number" min="10" max="900" required></label>
+<label>Критическая задержка, мс<input id="critical_latency_ms" type="number" min="100" max="10000" required></label>
+<label>Неуспешные проверки, %<input id="failed_percent" type="number" min="25" max="100" required></label>
+<label>Стабильная связь перед возвратом, с<input id="primary_stable_seconds" type="number" min="30" max="900" required></label>
+<label>Пауза между попытками, с<input id="cooldown_seconds" type="number" min="10" max="900" required></label>
+<label>Интервал heartbeat, с<input id="heartbeat_seconds" type="number" min="10" max="99999" required></label>
+<button id="save-policy" type="button">Сохранить политику</button>
+<p id="fallback-policy-state" role="status"></p>
+</fieldset>
+<h3>История переключений за 12 часов</h3>
+<ul id="transport-history"></ul>
 <p id="assignment-status" role="status"></p>
 <pre id="router-identity" hidden></pre>
 <div class="actions">
@@ -213,6 +227,71 @@ function revisionRow(revision) {
  } else {
   lifecycleAction(revision.active ? 'Отключить' : 'Активировать', revision.active ? 'disable' : 'activate');
  }
+ if (!revision.transport.startsWith('reality-')) {
+  const tls = document.createElement('details');
+  const caption = document.createElement('summary');
+  caption.textContent = 'Сертификат TLS';
+  const slotLabel = document.createElement('label');
+  slotLabel.textContent = 'Каталог пары в хранилище TLS (. для корня)';
+  const slot = document.createElement('input');
+  slot.maxLength = 128;
+  const tlsHost = revision.server_names[0] || revision.hostname;
+  slot.value = tlsHost;
+  slotLabel.append(slot);
+  tls.append(caption, slotLabel);
+  let reviewed;
+  const rotate = action('Заменить сертификат', async () => {
+   if (!reviewed || !window.confirm('Применить сертификат ' + reviewed.certificate_sha256 + '?')) return;
+   await certificateAction(async () => {
+    const data = await api('tls_rotate', {...ref, slot: reviewed.slot,
+     certificate_sha256: reviewed.certificate_sha256, confirmed: true});
+    if (!data.applied) return 'Этот сертификат уже используется.';
+    await refresh('TLS-пара заменена и проверена через входящий маршрут.');
+   });
+  });
+  rotate.disabled = true;
+  const inspect = action('Проверить', () => certificateAction(async () => {
+   return showCertificate(await api('tls_inspect', {...ref, slot: slot.value.trim()}));
+  }));
+  const importPair = action('Импортировать внешний сертификат', async () => {
+   if (!window.confirm('Импортировать сертификат для ' + tlsHost + '?')) return;
+   await certificateAction(async () => showCertificate(await api('tls_import', {...ref, confirmed: true})));
+  });
+  const issue = action('Выпустить или продлить через ACME', async () => {
+   if (!window.confirm('Запросить сертификат для ' + tlsHost + ' через настроенный DNS-01?')) return;
+   await certificateAction(async () => showCertificate(await api('tls_acme', {...ref, confirmed: true})));
+  });
+  const restore = action('Вернуть предыдущий сертификат', async () => {
+   if (!window.confirm('Вернуть предыдущий сертификат для ' + tlsHost + '?')) return;
+   await certificateAction(async () => {
+    const data = await api('tls_rollback', {...ref, confirmed: true});
+    if (!data.applied) throw Error('Замена не подтверждена.');
+    await refresh('Предыдущий сертификат возвращён после проверки входящего маршрута.');
+   });
+  });
+  slot.addEventListener('input', () => { reviewed = undefined; rotate.disabled = true; });
+  tls.append(inspect, importPair);
+  if (catalogData?.acme_configured) tls.append(issue);
+  if (revision.active) tls.append(rotate);
+  if (revision.tls_rollback_available) tls.append(restore);
+  row.append(tls);
+  function showCertificate(data) {
+   reviewed = data;
+   slot.value = data.slot;
+   return data.server_name + ' · SHA-256 ' + data.certificate_sha256;
+  }
+  async function certificateAction(run) {
+   slot.disabled = inspect.disabled = importPair.disabled = issue.disabled = restore.disabled = rotate.disabled = true;
+   result.hidden = false;
+   result.textContent = 'Выполняется…';
+   try { result.textContent = await run(); }
+   catch (error) { reviewed = undefined; result.textContent = error.message; }
+   finally {
+    slot.disabled = inspect.disabled = importPair.disabled = issue.disabled = restore.disabled = false;
+    rotate.disabled = !reviewed;
+   }
+  }
+ }
  if (revision.rollback_available) lifecycleAction('Откатить', 'rollback');
  if (revision.delete_allowed) {
   add(revision.published ? 'Удалить ревизию' : 'Удалить черновик', async () => {
@@ -232,7 +311,8 @@ function revisionRow(revision) {
    await refresh(changed.active ? 'Профиль активен. ' : 'Профиль отключён. ');
   });
  }
- row.append(title, summary, actions, result);
+ row.prepend(title, summary, actions);
+ row.append(result);
  return row;
 }
 
@@ -244,6 +324,9 @@ function clearIdentity() {
  identityView.textContent = '';
  identityView.hidden = true;
 }
+const policyDefaults = {loss_seconds: 60, critical_latency_ms: 1500, failed_percent: 50,
+ primary_stable_seconds: 180, cooldown_seconds: 120, heartbeat_seconds: 30};
+const policyInputs = Object.keys(policyDefaults).map(get);
 function assignmentEditor(reset = true) {
  const router = catalogData?.managed_routers.find(item => item.id === routerSelect.value);
  const assigned = catalogData?.assignments?.[routerSelect.value] || [];
@@ -271,6 +354,27 @@ function assignmentEditor(reset = true) {
   'heartbeat ' + health.heartbeat_seconds + ' с',
   reasons[health.reason] ? 'последняя причина — ' + reasons[health.reason] : ''
  ].filter(Boolean).join(' · ') : '';
+ const desired = router?.transport_policy;
+ if (reset) {
+  get('fallback-enabled').checked = desired?.enabled ?? health?.enabled ?? false;
+  policyInputs.forEach(input => { input.value = desired?.[input.id] ?? health?.[input.id] ?? policyDefaults[input.id]; });
+ }
+ get('fallback-policy').disabled = !router?.identity_bound || assignmentBusy;
+ get('fallback-policy-state').textContent = desired
+  ? ['enabled', ...Object.keys(policyDefaults)].every(key => desired[key] === health?.[key])
+    ? 'Настройки подтверждены роутером.'
+    : 'Ожидается подтверждение настроек от роутера.'
+  : '';
+ const results = {activated: 'активирован', failed: 'проверка или переключение завершились ошибкой'};
+ const rollback = {restored: 'откат подтверждён', pending: 'откат ожидает подтверждения'};
+ get('transport-history').replaceChildren(...[...(router?.transport_history || [])].reverse().map(event => {
+  const item = document.createElement('li');
+  const profile = ref => ref ? value(ref) : 'исходный WSS';
+  item.textContent = [new Date(event.time * 1000).toLocaleString(),
+   profile(event.source) + ' → ' + profile(event.target), reasons[event.reason],
+   results[event.result], rollback[event.rollback]].filter(Boolean).join(' · ');
+  return item;
+ }));
  get('issue-router-identity').disabled = !router || assignmentBusy;
  const task = router?.task;
  const ongoing = task && ['queued', 'running'].includes(task.state);
@@ -291,6 +395,11 @@ profileSelects.forEach(select => select.addEventListener('change', () => assignm
 async function assignmentAction(operation) {
  if (assignmentBusy || !routerSelect.value) return;
  const payload = {router_id: routerSelect.value, confirmed: true};
+ if (operation === 'policy') {
+  if (!policyInputs.every(input => input.reportValidity())) return;
+  payload.policy = {enabled: get('fallback-enabled').checked};
+  policyInputs.forEach(input => { payload.policy[input.id] = input.valueAsNumber; });
+ }
  if (operation === 'assign') {
   const values = profileSelects.map(select => select.value);
   if (values[2] && !values[1]) return;
@@ -315,7 +424,9 @@ async function assignmentAction(operation) {
    identityTimer = setTimeout(clearIdentity, 60000);
    status.textContent = 'На роутере запустите owrt-remote transport-bind-identity и передайте токен через stdin.';
   } else {
-   status.textContent = operation === 'assign' ? 'Назначение сохранено.' : 'Назначение снято.';
+   const messages = {assign: 'Назначение сохранено.', unassign: 'Назначение снято.',
+    policy: 'Политика сохранена в HUB и будет передана при heartbeat.'};
+   status.textContent = messages[operation];
    await refresh();
   }
  } catch (error) {
@@ -328,6 +439,7 @@ async function assignmentAction(operation) {
  }
 }
 get('issue-router-identity').addEventListener('click', () => assignmentAction('identity'));
+get('save-policy').addEventListener('click', () => assignmentAction('policy'));
 get('save-assignment').addEventListener('click', () => assignmentAction('assign'));
 get('remove-assignment').addEventListener('click', () => assignmentAction('unassign'));
 get('agent-profile-slot').addEventListener('change', () => assignmentEditor(false));

@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import shutil
 import subprocess
 import sys
@@ -8,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "docker"))
-from secure_certificate_import import import_certificate, nginx_pairs
+from secure_certificate_import import import_certificate, managed_acme, nginx_pairs
 from transport_profiles import ProfileError
 
 
@@ -68,6 +69,41 @@ class ImportTests(unittest.TestCase):
         self.assertEqual((entries[0]/"privkey.pem").stat().st_mode & 0o777,0o600)
         self.assertEqual((entries[0]/"privkey.pem").read_bytes(),self.key.read_bytes())
         self.assertNotIn("PRIVATE KEY",str(result))
+
+    def test_xray_slot_keeps_read_access_scoped_to_its_group(self):
+        result = import_certificate("router.example.org", root=self.dest,
+                                    pairs=[(self.cert, self.key)], roots=[self.source],
+                                    reader_gid=os.getegid())
+        slot = self.dest / Path(result["certificate_file"]).parent.name
+        self.assertEqual(slot.stat().st_mode & 0o777, 0o710)
+        self.assertEqual((slot / "privkey.pem").stat().st_mode & 0o777, 0o640)
+        self.assertEqual((slot / "privkey.pem").stat().st_gid, os.getegid())
+
+    def test_managed_acme_requires_explicit_settings_and_uses_only_private_lineage(self):
+        from unittest.mock import Mock
+
+        store = self.root / "catalog"
+        store.mkdir(mode=0o700)
+        settings = {"RO_TLS_DIR": str(self.dest)}
+        stack = SimpleNamespace(config=settings, transport_store=store, guard=Mock())
+        with patch("secure_certificate_import.subprocess.run") as run:
+            with self.assertRaisesRegex(ProfileError, "explicit"):
+                managed_acme(stack, "router.example.org", reader_gid=os.getegid())
+            run.assert_not_called()
+        ini = self.root / "dedicated.ini"
+        ini.touch(mode=0o600)
+        settings.update(RO_ACME_EMAIL="owner@example.org", RO_ACME_DNS_CLOUDFLARE_INI=str(ini))
+        with (patch("stack_runtime.protected", side_effect=lambda path: path),
+              patch("secure_certificate_import.import_certificate", return_value={"imported": True}) as imported,
+              patch("secure_certificate_import.subprocess.run") as run):
+            self.assertEqual(managed_acme(stack, "router.example.org", reader_gid=os.getegid()),
+                             {"imported": True})
+        command = run.call_args.args[0]
+        self.assertEqual(command[:4], ["/usr/bin/certbot", "certonly", "--config", "/dev/null"])
+        self.assertEqual(command[command.index("--config-dir") + 1], str(store / "acme" / "config"))
+        self.assertNotIn("--force-renewal", command)
+        self.assertTrue(all(path.is_relative_to(store) for path in imported.call_args.kwargs["pairs"][0]))
+        self.assertEqual(stack.guard.call_count, 2)
 
     def test_wrong_name_does_not_publish_slot(self):
         with self.assertRaises(ProfileError):

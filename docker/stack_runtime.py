@@ -252,6 +252,9 @@ class Stack:
                   "HUB state requires a private directory owned by 23088:23088")
 
     def material(self, *, recover_xray=False):
+        from secure_certificate_import import MANAGED_SLOT, verify_managed_slot
+        from secure_certificate_inventory import CONTAINER_TLS
+
         paths = [Path(self.config[key]) for key in ("RO_XRAY_CONFIG_DIR", "RO_XRAY_ASSET_DIR", "RO_TLS_DIR")]
         state = XrayState(self)
         baseline = state.baseline(recover=recover_xray)
@@ -261,12 +264,21 @@ class Stack:
             m.require(recover_xray and baseline is not None, "Unexpected Xray staging directory")
             staging = state.check_staging()
         files = {}
+        managed_tls = set()
         total = 0
         for directory in paths:
             m.require(protected(directory).is_dir(), "Expected an Xray or TLS directory")
             for item in (directory, *sorted(directory.rglob("*"))):
                 if staging is not None and item.is_relative_to(staging):
                     continue
+                if self.config["RO_XRAY_BACKEND"] == "unified_adapter" and directory == paths[2] and item != directory:
+                    slot = item.relative_to(directory).parts[0]
+                    if MANAGED_SLOT.fullmatch(slot):
+                        if slot not in managed_tls:
+                            m.require(len(managed_tls) < 32, "Too many managed certificate slots")
+                            verify_managed_slot(protected(directory / slot), m.HUB_GID)
+                            managed_tls.add(slot)
+                        continue
                 protected(item)
                 info = item.stat()
                 m.require(len(files) < 256, "Too many stack input paths")
@@ -281,6 +293,18 @@ class Stack:
                   "Xray configuration must be private and no larger than 4 MiB")
         if baseline is not None:
             files[str(config)][0] = hashlib.sha256(baseline).hexdigest()
+            record = state.load()
+            retained = list(record.get("profiles", []))
+            retained.extend(entry for entry in record.get("profile_rollbacks", {}).values() if entry)
+            if record.get("profile_pending"):
+                retained.extend(record["profile_pending"]["profiles"])
+            for entry in retained:
+                for field in ("certificate_file", "key_file"):
+                    path = Path(entry["profile"].get(field, ""))
+                    if path.is_relative_to(CONTAINER_TLS):
+                        parts = path.relative_to(CONTAINER_TLS).parts
+                        if parts and MANAGED_SLOT.fullmatch(parts[0]):
+                            m.require(parts[0] in managed_tls, "Referenced managed certificate slot is missing")
         check_xray(json.loads(config.read_bytes() if baseline is None else baseline), self.plan)
         nginx = self.plan["nginx_conf"]
         if nginx is not None:

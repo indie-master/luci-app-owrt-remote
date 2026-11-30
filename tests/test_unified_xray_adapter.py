@@ -252,7 +252,7 @@ class ProfileProbeMergeTests(unittest.TestCase):
 
 class WebAuthorizationTests(unittest.TestCase):
     def test_stage_and_approval_require_owner_then_csrf(self):
-        for operation in ("stage", "approve"):
+        for operation in ("stage", "approve", "policy", "tls_inspect", "tls_import", "tls_acme", "tls_rotate", "tls_rollback"):
             handler = Mock()
             handler.parsed.return_value.path = "/api/secure-profiles/" + operation
             handler.require_owner.return_value = False
@@ -298,6 +298,15 @@ class WebAuthorizationTests(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 self.assertIsNone(hub.transport_health_report(invalid))
         self.assertIsNone(hub.reported_transport_health({"status_json": "{}"}))
+
+    def test_history_accepts_only_recent_secret_free_revision_refs(self):
+        event = {"time": 50000, "source": None, "target": {"profile_id": "backup", "revision": 2},
+                 "reason": "loss", "result": "failed", "rollback": "restored"}
+        with patch.object(hub, "now_ts", return_value=50000):
+            self.assertEqual(hub.transport_history_report([
+                event, {**event, "time": 1}, {**event, "target": {**event["target"], "key": "private"}},
+                {**event, "rollback": []},
+            ]), [event])
 
     def test_unified_delete_rejects_boolean_confirmation(self):
         handler = Mock()
@@ -632,6 +641,80 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(candidate, [unrelated, old])
         self.assertEqual(additions, [old])
         self.assertEqual(rollbacks, {"live:1": None})
+
+    def test_managed_certificate_slot_keeps_release_identity_and_tamper_fails_closed(self):
+        from secure_certificate_import import import_certificate
+        from transport_profiles import ProfileError
+
+        directory = self.root / "source-cert"
+        directory.mkdir(mode=0o700)
+        cert, key = directory / "fullchain.pem", directory / "privkey.pem"
+        hostname = "isolated.example.invalid"
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+             "-subj", "/CN=" + hostname, "-addext", "subjectAltName=DNS:" + hostname,
+             "-keyout", str(key), "-out", str(cert)], check=True, capture_output=True, timeout=10,
+        )
+        cert.chmod(0o644)
+        key.chmod(0o600)
+        original = self.stack.material()
+        with patch.object(m, "HUB_GID", os.getegid()):
+            imported = import_certificate(hostname, root=self.root / "tls", pairs=[(cert, key)],
+                                          roots=[directory], reader_gid=m.HUB_GID)
+            self.assertEqual(self.stack.material(), original)
+            slot = Path(imported["certificate_file"]).parent.name
+            selected = self.root / "tls" / slot / "fullchain.pem"
+            with selected.open("ab") as stream:
+                stream.write(b"\n")
+            with self.assertRaisesRegex(ProfileError, "digest mismatch"):
+                self.stack.material()
+
+    def test_tls_rotation_rolls_back_failed_proof_and_preserves_assignment(self):
+        from unified_transport_catalog import tls_binding
+
+        profile = {"name": "active", "transport": "tcp-tls", "server_name": "tls.fixture.invalid",
+                   "port": 30200}
+        pairs = []
+        for name in ("previous", "renewed"):
+            directory = self.root / "tls" / name
+            directory.mkdir()
+            subprocess.run(
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+                 "-subj", "/CN=" + profile["server_name"], "-addext", "subjectAltName=DNS:" + profile["server_name"],
+                 "-keyout", str(directory / "privkey.pem"), "-out", str(directory / "fullchain.pem")],
+                check=True, capture_output=True, timeout=10,
+            )
+            base = "/etc/router-orchestrator/tls/" + name
+            pairs.append({"certificate_file": base + "/fullchain.pem", "key_file": base + "/privkey.pem"})
+        previous, renewed = pairs
+        item = {"revision": 1, "public_port": self.stack.plan["public"], "remote_host": "fixture.invalid",
+                "profile": {**profile, **previous}, "assignments": {
+                    "demo": {"clients": [str(uuid.uuid4()), str(uuid.uuid4())], "ports": [30300, 30301]}}}
+        record = dict(self.state.load(), routers={"demo": self.spec}, profiles=[item])
+        self.state.save(record)
+        self.state.replace(self.state.render(record, record["routers"]))
+        self.stack.transport_store.mkdir(mode=0o700)
+        runtime = TransportRuntime(self.adapter, self.stack, self.release, self.state, self.record["Id"], Mock(return_value=""))
+        digest = tls_binding(self.stack, {**profile, **renewed})["certificate_file"]
+        with connection(self.stack.transport_store) as db:
+            with patch.object(runtime, "prove", side_effect=m.Blocked("proof failed")):
+                with self.assertRaisesRegex(m.Blocked, "proof failed"):
+                    runtime.rotate_tls(db, ("active", 1), renewed, digest)
+            self.assertEqual(self.state.load()["profiles"], [item])
+            self.assertEqual(runtime.with_tls_override(db, item), item)
+            with patch.object(runtime, "prove") as prove:
+                self.assertTrue(runtime.rotate_tls(db, ("active", 1), renewed, digest)["applied"])
+            prove.assert_called_once()
+            updated = self.state.load()["profiles"][0]
+            self.assertEqual(updated["assignments"], item["assignments"])
+            self.assertEqual(updated["profile"], {**profile, **renewed})
+            self.assertEqual(runtime.with_tls_override(db, item), updated)
+            old_pair = json.loads(db.execute("SELECT previous_pair FROM transport_tls_overrides").fetchone()[0])
+            self.assertEqual(old_pair, previous)
+            old_digest = tls_binding(self.stack, {**profile, **old_pair})["certificate_file"]
+            with patch.object(runtime, "prove"):
+                self.assertTrue(runtime.rotate_tls(db, ("active", 1), old_pair, old_digest)["applied"])
+            self.assertEqual(self.state.load()["profiles"], [item])
 
     def test_failed_rollback_restart_leaves_recoverable_prepare(self):
         self.adapter.restart.side_effect = [m.Blocked("candidate failed"), m.Blocked("restore failed"), None]

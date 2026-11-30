@@ -19,6 +19,8 @@ on:
       - 'tests/test_unified_core_manager.py'
       - 'tests/test_openwrt_transport_pilot.py'
       - 'tests/test_transport_manager_agent.py'
+      - 'tests/test_secure_certificate_import.py'
+      - 'tests/test_web_ui_javascript.py'
       - 'tests/openwrt_transport_lifecycle_fixture.sh'
       - 'vps/**'
   workflow_dispatch:
@@ -27,7 +29,7 @@ permissions:
 jobs:
   stack:
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -55,6 +57,8 @@ jobs:
           python3 -m unittest discover -s tests -p test_openwrt_transport_pilot.py
           sh -n tests/openwrt_transport_lifecycle_fixture.sh
           python3 -m unittest discover -s tests -p test_transport_manager_agent.py
+          python3 -m unittest discover -s tests -p test_secure_certificate_import.py
+          python3 -m unittest discover -s tests -p test_web_ui_javascript.py
           sudo env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_unified_xray_adapter.py
           sudo env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_unified_core_manager.py
           sudo env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_stack_host_install.py

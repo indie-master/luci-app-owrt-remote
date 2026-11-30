@@ -154,6 +154,57 @@ uci_get() {
             result = self.shell(code, root)
             self.assertEqual(json.loads(result.stdout)["reason"], "")
 
+    def test_valid_policy_is_persisted_and_malformed_update_keeps_last_policy(self):
+        functions = AGENT.split("transport_policy_apply() (", 1)[1].split("\ntransport_tick()", 1)[0]
+        code = r'''
+transport_dir="$1"
+transport_store() { cp "$1" "$2"; }
+jsonfilter() {
+    case "$4" in
+        *.enabled) printf true ;;
+        *.loss_seconds) printf "%s" "$LOSS" ;;
+        *.critical_latency_ms) printf 1700 ;;
+        *.failed_percent) printf 75 ;;
+        *.primary_stable_seconds) printf 240 ;;
+        *.cooldown_seconds) printf 150 ;;
+        *.heartbeat_seconds) printf 45 ;;
+        *) return 1 ;;
+    esac
+}
+''' + "transport_policy_apply() (" + functions + '\ntransport_policy_apply "$1/hub.json" "$1/temp.json"'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = self.shell(code, root, LOSS="90")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            policy = (root / "policy.json").read_text()
+            self.assertEqual(json.loads(policy)["loss_seconds"], 90)
+            for invalid in ("9999", "false", "090"):
+                self.assertNotEqual(self.shell(code, root, LOSS=invalid).returncode, 0)
+                self.assertEqual((root / "policy.json").read_text(), policy)
+
+    def test_history_persists_revisions_without_assignment_ids(self):
+        functions = AGENT.split("transport_history_record() (", 1)[1].split("\ntransport_verify_activation()", 1)[0]
+        code = r'''
+transport_dir="$1"
+transport_work="$1"
+transport_store() { cp "$1" "$2"; }
+date() { printf 50000; }
+''' + "transport_history_record() (" + functions + r'''
+transport_history_record null '{"profile_id":"fallback","revision":7,"assignment_id":"1234"}' loss failed pending
+transport_history_confirm_rollback
+transport_history_recent
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "history").write_text('{"time":1,"source":null}\n')
+            result = self.shell(code, root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {
+                "time": 50000, "source": None, "target": {"profile_id": "fallback", "revision": 7},
+                "reason": "loss", "result": "failed", "rollback": "restored",
+            })
+            self.assertEqual((root / "history").read_text(), result.stdout)
+
     def test_loss_preserves_running_channel_and_limits_failed_trial_retries(self):
         functions = AGENT.split("transport_tick() {", 1)[1].split("\ntransport_active_config()", 1)[0]
         code = r'''
@@ -165,8 +216,12 @@ uci_get() { printf '%s\n' "$2"; }
 safe_num() { printf '%s\n' "$1"; }
 transport_threshold() { printf '%s\n' "$2"; }
 transport_ref() { basename "$1"; }
+transport_heartbeat_interval() { printf 30; }
 transport_request() {
-    case "$1" in probe) return 1 ;; profiles) [ "$REACHABLE" = yes ] ;; esac
+    case "$1" in
+        probe) printf '{"ok":false}' ;;
+        profiles) [ "$REACHABLE" = yes ] ;;
+    esac
 }
 jsonfilter() { printf false; }
 transport_assignment_target() { printf primary; }

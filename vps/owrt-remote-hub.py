@@ -3632,6 +3632,7 @@ def init_db(conn):
     if unified_xray_enabled():
         ensure_column(conn, "routers", "transport_luci_port", "integer not null default 0")
         ensure_column(conn, "routers", "transport_ssh_port", "integer not null default 0")
+        ensure_column(conn, "routers", "transport_policy", "text not null default ''")
         ensure_column(conn, "routers", "transport_active_ref", "text not null default ''")
     conn.execute(
         """
@@ -5122,18 +5123,57 @@ def reported_rollback_target(row):
     return {}
 
 
-def transport_health_report(value):
-    limits = {"loss_seconds": (10, 900), "critical_latency_ms": (100, 10000),
-              "failed_percent": (25, 100), "primary_stable_seconds": (30, 900),
-              "cooldown_seconds": (10, 900), "heartbeat_seconds": (10, 99999)}
-    reasons = {"", "manual", "activate", "rollback", "loss", "checks", "latency", "enrollment", "primary_return"}
-    if (not isinstance(value, dict) or set(value) != limits.keys() | {"enabled", "reason"}
-            or type(value["enabled"]) is not bool or not isinstance(value["reason"], str)
-            or value["reason"] not in reasons
+TRANSPORT_POLICY_LIMITS = {
+    "loss_seconds": (10, 900), "critical_latency_ms": (100, 10000),
+    "failed_percent": (25, 100), "primary_stable_seconds": (30, 900),
+    "cooldown_seconds": (10, 900), "heartbeat_seconds": (10, 99999),
+}
+TRANSPORT_REASONS = {"manual", "activate", "rollback", "loss", "checks",
+                     "latency", "enrollment", "primary_return"}
+
+
+def validate_transport_policy(value):
+    if (not isinstance(value, dict) or set(value) != TRANSPORT_POLICY_LIMITS.keys() | {"enabled"}
+            or type(value["enabled"]) is not bool
             or any(type(value[key]) is not int or not lower <= value[key] <= upper
-                   for key, (lower, upper) in limits.items())):
+                   for key, (lower, upper) in TRANSPORT_POLICY_LIMITS.items())):
         return None
     return value
+
+
+def transport_health_report(value):
+    if not isinstance(value, dict):
+        return None
+    policy = dict(value)
+    reason = policy.pop("reason", None)
+    if not isinstance(reason, str) or reason not in TRANSPORT_REASONS | {""}:
+        return None
+    return value if validate_transport_policy(policy) is not None else None
+
+
+def transport_history_report(value):
+    if not isinstance(value, list) or len(value) > 32:
+        return []
+    events = []
+    cutoff = now_ts() - 43200
+    for event in value:
+        if (not isinstance(event, dict) or set(event) != {"time", "source", "target", "reason", "result", "rollback"}
+                or type(event["time"]) is not int or not cutoff <= event["time"] <= now_ts() + 60
+                or not isinstance(event["reason"], str) or event["reason"] not in TRANSPORT_REASONS
+                or not isinstance(event["result"], str) or event["result"] not in {"activated", "failed"}
+                or not isinstance(event["rollback"], str) or event["rollback"] not in {"none", "restored", "pending"}):
+            continue
+        try:
+            for key in ("source", "target"):
+                ref = event[key]
+                if ref is not None:
+                    transport_target({**ref, "assignment_id": "0" * 64})
+                    if set(ref) != {"profile_id", "revision"}:
+                        raise ValueError("Unexpected transport history fields")
+        except (ValueError, TypeError):
+            continue
+        events.append(event)
+    return events
 
 
 def reported_transport_health(row):
@@ -5613,7 +5653,7 @@ def unified_xray_request(op, **payload):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
             channel.settimeout(180 if op in {
                 "transport.publish", "transport.activate", "transport.disable", "transport.rollback",
-                "transport.assign", "transport.unassign",
+                "transport.assign", "transport.unassign", "transport.tls_rotate", "transport.tls_rollback", "transport.tls_acme",
             } else 80)
             channel.connect("\0router-orchestrator-xray-" + str(port))
             _, uid, gid = struct.unpack("3i", channel.getsockopt(
@@ -20786,7 +20826,9 @@ exit 127
         result["managed_routers"] = [
             {"id": row["id"], "name": row["name"], "identity_bound": row["id"] in identities,
              "active_profile": json.loads(row["transport_active_ref"]) if row["transport_active_ref"] else None,
-             "task": tasks.get(row["id"]), "transport_health": reported_transport_health(row)
+             "task": tasks.get(row["id"]), "transport_policy": json.loads(row["transport_policy"] or "null"),
+             "transport_history": transport_history_report(router_reported_status(row).get("transport_history")),
+             "transport_health": reported_transport_health(row)
              if row["id"] in identities else None, **reported_rollback_target(row)}
             for row in rows if row["vps_transport"] == "ws"
         ]
@@ -20808,6 +20850,12 @@ exit 127
             **{op: {"profile_id", "revision", "confirmed"} for op in ("activate", "disable", "rollback")},
             "identity": {"router_id", "confirmed"},
             "assign": {"router_id", "profiles", "confirmed"},
+            "policy": {"router_id", "policy", "confirmed"},
+            "tls_inspect": {"profile_id", "revision", "slot"},
+            "tls_import": {"profile_id", "revision", "confirmed"},
+            "tls_acme": {"profile_id", "revision", "confirmed"},
+            "tls_rollback": {"profile_id", "revision", "confirmed"},
+            "tls_rotate": {"profile_id", "revision", "slot", "certificate_sha256", "confirmed"},
             "unassign": {"router_id", "confirmed"},
             "agent_action": {"router_id", "action", "slot", "target", "confirmed"},
             "delete": {"profile_id", "revision", "confirmation"},
@@ -20819,7 +20867,7 @@ exit 127
             payload = self.read_payload(max_bytes=8192)
             if not isinstance(payload, dict) or set(payload) != fields:
                 raise ValueError("invalid fields")
-            if operation in {"identity", "assign", "unassign", "agent_action"}:
+            if operation in {"identity", "assign", "unassign", "agent_action", "policy"}:
                 router_id = payload["router_id"]
                 if payload["confirmed"] is not True or not isinstance(router_id, str) or clean_router_id(router_id) != router_id:
                     raise ValueError("invalid router identity request")
@@ -20844,6 +20892,18 @@ exit 127
                             "select 1 from transport_router_identity where router_id=? and active_hash is not null",
                             (router_id,)).fetchone():
                         raise ValueError("router must first authenticate with its own credential")
+                    if operation == "policy":
+                        policy = validate_transport_policy(payload["policy"])
+                        if policy is None:
+                            raise ValueError("Invalid fallback policy")
+                        health = unified_xray_request("status")
+                        if health["maintenance_hold"] or not health["ready"]:
+                            raise ValueError("Transport operations are held")
+                        conn.execute("update routers set transport_policy=? where id=?",
+                                     (json.dumps(policy, sort_keys=True), router_id))
+                        conn.commit()
+                        self.send_json(202, {"ok": True, "queued": True})
+                        return
                     if operation == "agent_action":
                         health = unified_xray_request("status")
                         if health["maintenance_hold"] or not health["ready"]:
@@ -20861,7 +20921,7 @@ exit 127
                     result = unified_xray_request("transport." + operation, **payload)
                 self.send_json(200, result)
                 return
-            if operation in {"publish", "activate", "disable", "rollback"}:
+            if operation in {"publish", "activate", "disable", "rollback", "tls_rotate", "tls_rollback"}:
                 # These operations can reload shared ingress, including routes to other routers.
                 with _XRAY_RELOAD_LOCK, self.app.conn() as conn:
                     conn.execute("begin immediate")
@@ -20875,7 +20935,7 @@ exit 127
         except (ValueError, TypeError, RuntimeError, OSError, sqlite3.Error):
             self.send_json(400, {"ok": False, "error": "Transport operation rejected"})
 
-    def agent_transport_probe(self, conn, router_id, profile, *, activate):
+    def agent_transport_probe(self, conn, router_id, profile, *, activate, max_latency=None):
         if activate and (core_task_pending(conn, router_id) or core_campaign_reserved(conn, router_id)):
             raise ValueError("Wait for the router core task to finish")
         row = get_active_router(conn, router_id)
@@ -20886,7 +20946,7 @@ exit 127
             raise RuntimeError("Transport operations are held")
         ports = unified_xray_request("transport.router_portals", router_id=router_id, profile=profile)["ports"]
         latency = probe_transport_channels(ports)
-        if latency is None:
+        if latency is None or (max_latency is not None and latency >= max_latency):
             return {"ok": False}
         if activate:
             status = unified_xray_request("status")
@@ -21362,7 +21422,7 @@ exit 127
         if path in {"/api/agent/core-catalog", "/api/agent/core-manifest", "/api/agent/core-artifact"}:
             self.router_core_api(path.rsplit("-", 1)[-1])
             return
-        if path in ("/api/secure-profiles/draft", "/api/secure-profiles/select", "/api/secure-profiles/validate", "/api/secure-profiles/plan", "/api/secure-profiles/stage", "/api/secure-profiles/approve", "/api/secure-profiles/publish", "/api/secure-profiles/detail", "/api/secure-profiles/confirm_delete", "/api/secure-profiles/delete", "/api/secure-profiles/activate", "/api/secure-profiles/disable", "/api/secure-profiles/rollback", "/api/secure-profiles/identity", "/api/secure-profiles/assign", "/api/secure-profiles/unassign", "/api/secure-profiles/agent_action"):
+        if path in ("/api/secure-profiles/draft", "/api/secure-profiles/select", "/api/secure-profiles/validate", "/api/secure-profiles/plan", "/api/secure-profiles/stage", "/api/secure-profiles/approve", "/api/secure-profiles/publish", "/api/secure-profiles/detail", "/api/secure-profiles/confirm_delete", "/api/secure-profiles/delete", "/api/secure-profiles/activate", "/api/secure-profiles/disable", "/api/secure-profiles/rollback", "/api/secure-profiles/identity", "/api/secure-profiles/assign", "/api/secure-profiles/unassign", "/api/secure-profiles/agent_action", "/api/secure-profiles/policy", "/api/secure-profiles/tls_inspect", "/api/secure-profiles/tls_import", "/api/secure-profiles/tls_acme", "/api/secure-profiles/tls_rotate", "/api/secure-profiles/tls_rollback"):
             if not self.require_owner(json_mode=True):
                 return
             operation = path.rsplit("/", 1)[-1]
@@ -21370,7 +21430,7 @@ exit 127
                 self.post_unified_transport_catalog(operation)
                 return
             if operation in {"detail", "stage", "confirm_delete", "delete", "activate", "disable", "rollback",
-                             "identity", "assign", "unassign", "agent_action"}:
+                             "identity", "assign", "unassign", "agent_action", "policy", "tls_inspect", "tls_import", "tls_acme", "tls_rotate", "tls_rollback"}:
                 self.send_json(409, {"ok": False, "error": "Operation requires unified adapter"})
                 return
             if not secrets.compare_digest(self.headers.get("X-Transport-Action-CSRF", "").encode("utf-8"),
@@ -21451,11 +21511,17 @@ exit 127
                 listing = path.endswith("-profiles")
                 task = path.endswith("-task")
                 identity = path.endswith("-identity")
+                activate = path.endswith("-activate")
                 valid = ({"id", "protocol"}, {"id", "task_id", "target", "succeeded"}) if task else (
                     ({"id"},) if listing or identity else ({"id", "profile"},))
+                if activate:
+                    valid += ({"id", "profile", "max_latency_ms"},)
                 if (not isinstance(payload, dict) or set(payload) not in valid
                         or not isinstance(payload["id"], str) or clean_router_id(payload["id"]) != payload["id"]):
                     raise ValueError("invalid payload")
+                max_latency = payload.get("max_latency_ms")
+                if "max_latency_ms" in payload and (type(max_latency) is not int or not 100 <= max_latency <= 10000):
+                    raise ValueError("invalid activation latency limit")
                 with _XRAY_RELOAD_LOCK, self.app.conn() as conn:
                     router_id = payload["id"]
                     https = self.request_scheme() == "https"
@@ -21489,7 +21555,7 @@ exit 127
                         result["maintenance_hold"] = unified_xray_request("status")["maintenance_hold"]
                     else:
                         result = self.agent_transport_probe(conn, router_id, payload["profile"],
-                                                            activate=path.endswith("-activate"))
+                                                            activate=activate, max_latency=max_latency)
                 self.send_json(200, result)
             except (ValueError, TypeError, RuntimeError, OSError, sqlite3.Error):
                 self.send_json(409, {"ok": False, "error": "Router profile state unavailable"})
@@ -21504,6 +21570,7 @@ exit 127
                 payload = self.read_payload()
                 trial_input = payload.pop("core_trial", None)
                 transport_task_waiting = False
+                transport_policy = None
                 authorized = False
                 with (_XRAY_RELOAD_LOCK if unified else nullcontext()), self.app.conn() as conn:
                     if unified:
@@ -21527,6 +21594,23 @@ exit 127
                         core_campaign_note_rollback(conn, router_id, payload["core_inventory"])
                     else:
                         payload.pop("core_inventory", None)
+                    history = transport_history_report(payload.pop("transport_history", None)) if authorized else []
+                    payload.pop("transport_history", None)
+                    if authorized:
+                        row = get_active_router(conn, router_id)
+                        if row:
+                            status = router_reported_status(row)
+                            events = {}
+                            for event in transport_history_report(status.get("transport_history")) + history:
+                                key = json.dumps({field: value for field, value in event.items()
+                                                  if field != "rollback"}, sort_keys=True)
+                                previous = events.get(key)
+                                if previous is None or previous["rollback"] != "restored":
+                                    events[key] = event
+                            if events:
+                                payload["transport_history"] = sorted(
+                                    events.values(), key=lambda event: event["time"])[-32:]
+                            transport_policy = json.loads(row["transport_policy"] or "null")
                     router = heartbeat(conn, payload)
                     if unified and authorized:
                         transport_task_waiting = bool(conn.execute("""select 1 from transport_router_task
@@ -21563,6 +21647,7 @@ exit 127
                         "xray_reload": xray_reload,
                         "xray_restart": xray_restart,
                         **({"core_receipt": receipt} if receipt else {}),
+                        **({"transport_policy": transport_policy} if transport_policy is not None else {}),
                         **({"transport_task_waiting": transport_task_waiting} if transport_task_waiting else {}),
                     },
                 )

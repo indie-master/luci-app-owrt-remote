@@ -955,13 +955,20 @@ transport_request() (
 		printf '{"id":"%s","task_id":"%s","target":%s,"succeeded":%s}\n' "$router" "$ref" "$3" "$4" >"$payload"
 	elif [ "$operation" = task ]; then
 		printf '{"id":"%s","protocol":2}\n' "$router" >"$payload"
+	elif [ "$operation" = activate ] && [ -n "${TRANSPORT_ACTIVATE_LATENCY_LIMIT:-}" ]; then
+		printf '{"id":"%s","profile":%s,"max_latency_ms":%s}\n' \
+			"$router" "$ref" "$TRANSPORT_ACTIVATE_LATENCY_LIMIT" >"$payload"
 	elif [ -n "$ref" ]; then
 		printf '{"id":"%s","profile":%s}\n' "$router" "$ref" >"$payload"
 	else
 		printf '{"id":"%s"}\n' "$router" >"$payload"
 	fi
 	response="$(post_json "${url%/}/api/agent/transport-$operation" "$identity" "$payload" 2>/dev/null)" || return 1
-	[ "$(printf '%s' "$response" | jsonfilter -e '@.ok')" = true ] || return 1
+	case "$(printf '%s' "$response" | jsonfilter -e '@.ok')" in
+		true) ;;
+		false) [ "$operation" = probe ] && [ "${TRANSPORT_SAMPLE_NEGATIVE:-}" = 1 ] || return 1 ;;
+		*) return 1 ;;
+	esac
 	printf '%s\n' "$response"
 )
 
@@ -1067,7 +1074,7 @@ transport_stop_pilot() {
 }
 
 transport_recover() {
-	local pending="$transport_dir/pending.json" previous current
+	local pending="$transport_dir/pending.json" previous current config
 	[ -s "$pending" ] || return 0
 	previous="$(transport_ref "$pending")" || return 1
 	current="$(transport_ref "$transport_dir/active.json")" || return 1
@@ -1075,10 +1082,15 @@ transport_recover() {
 	if [ "$current" != "$previous" ]; then
 		transport_store "$pending" "$transport_dir/active.json" || return 1
 	fi
-	if [ "$(transport_ref "$(uci_get xray_config /etc/xray/owrt-remote-client.json)")" != "$previous" ]; then
+	config="$(uci_get xray_config /etc/xray/owrt-remote-client.json)"
+	if [ "$(transport_ref "$config")" != "$previous" ]; then
 		stop_xray >/dev/null || return 1
 	fi
+	if ! xray_running; then
+		wan_recover_xray transport || return 1
+	fi
 	send_heartbeat >/dev/null && transport_wait activate "$previous" >/dev/null || return 1
+	transport_history_confirm_rollback || log 'Transport: history write failed'
 	rm -f "$pending" && sync
 }
 
@@ -1088,9 +1100,49 @@ transport_commit_promotion() {
 		rm -f "$pending" && sync
 }
 
+# Store revision references only. Assignment IDs and client configuration stay private.
+transport_history_record() (
+	local source="$1" target="$2" reason="$3" result="$4" rollback="$5" now event
+	source="$(printf '%s' "$source" | sed 's/,"assignment_id":"[0-9a-f]*"//')"
+	target="$(printf '%s' "$target" | sed 's/,"assignment_id":"[0-9a-f]*"//')"
+	now="$(date +%s)" || return 1
+	event="$transport_work/history.json"
+	{
+		transport_history_recent | tail -n 31
+		printf '{"time":%s,"source":%s,"target":%s,"reason":"%s","result":"%s","rollback":"%s"}\n' \
+			"$now" "$source" "$target" "$reason" "$result" "$rollback"
+	} >"$event" && transport_store "$event" "$transport_dir/history"
+)
+
+transport_history_recent() {
+	[ -s "$transport_dir/history" ] || return 0
+	local now
+	now="$(date +%s)" || return 1
+	awk -F '[,:]' -v cutoff="$((now - 43200))" -v future="$((now + 60))" \
+		'$2 >= cutoff && $2 <= future' "$transport_dir/history"
+}
+
+transport_history_confirm_rollback() {
+	local history="$transport_dir/history" scratch="$transport_work/history.json"
+	[ -s "$history" ] || return 0
+	case "$(tail -n 1 "$history")" in *'"rollback":"pending"}') ;; *) return 0 ;; esac
+	transport_history_recent | sed '$s/"rollback":"pending"/"rollback":"restored"/' >"$scratch" &&
+		transport_store "$scratch" "$history"
+}
+
+transport_verify_activation() {
+	local response latency
+	response="$(TRANSPORT_ACTIVATE_LATENCY_LIMIT="${TRANSPORT_LATENCY_LIMIT:-}" transport_wait activate "$1")" ||
+		return 1
+	[ -n "${TRANSPORT_LATENCY_LIMIT:-}" ] || return 0
+	latency="$(printf '%s' "$response" | jsonfilter -e '@.latency_ms')"
+	case "$latency" in ''|*[!0-9]*) return 1 ;; esac
+	[ "${#latency}" -le 8 ] && [ "$latency" -lt "$TRANSPORT_LATENCY_LIMIT" ]
+}
+
 transport_promote() {
 	local candidate="$transport_stage_file" active="$transport_dir/active.json" previous="$transport_work/previous.json"
-	local pending="$transport_dir/pending.json" current ref response latency reason="${1:-manual}"
+	local pending="$transport_dir/pending.json" current ref response latency rollback=restored reason="${1:-manual}"
 	[ -s "$candidate" ] || return 1
 	ref="$(transport_ref "$candidate")" && current="$(transport_ref "$active")" || return 1
 	[ "$ref" != "$current" ] || return 0
@@ -1101,25 +1153,39 @@ transport_promote() {
 		render_client_config --stdout >"$previous" || return 1
 	fi
 	transport_stop_pilot && pilot_start "$candidate" >/dev/null || return 1
-	response="$(transport_wait probe "$ref")" || { transport_stop_pilot; return 1; }
+	if ! response="$(transport_wait probe "$ref")"; then
+		transport_stop_pilot
+		transport_history_record "$current" "$ref" "$reason" failed none || log 'Transport: history write failed'
+		return 1
+	fi
 	latency="$(printf '%s' "$response" | jsonfilter -e '@.latency_ms')"
 	case "$latency" in ''|*[!0-9]*) transport_stop_pilot; return 1 ;; esac
-	if { [ -n "${TRANSPORT_LATENCY_LIMIT:-}" ] && [ "$latency" -ge "$TRANSPORT_LATENCY_LIMIT" ]; } ||
-	   ! transport_store /proc/sys/kernel/random/boot_id "$transport_dir/trial-boot" ||
+	if [ "${#latency}" -gt 8 ] ||
+	   { [ -n "${TRANSPORT_LATENCY_LIMIT:-}" ] && [ "$latency" -ge "$TRANSPORT_LATENCY_LIMIT" ]; }; then
+		transport_stop_pilot
+		transport_history_record "$current" "$ref" "$reason" failed none || log 'Transport: history write failed'
+		return 1
+	fi
+	if ! transport_store /proc/sys/kernel/random/boot_id "$transport_dir/trial-boot" ||
 	   ! transport_store "$previous" "$pending"; then
 		transport_stop_pilot
 		return 1
 	fi
 	if transport_store "$candidate" "$active" && transport_stop_pilot &&
-	   stop_xray >/dev/null && send_heartbeat >/dev/null && transport_wait activate "$ref" >/dev/null &&
+	   stop_xray >/dev/null && send_heartbeat >/dev/null && transport_verify_activation "$ref" &&
 	   transport_commit_promotion; then
 		if printf '%s\n' "$reason" >"$transport_work/reason.json"; then
 			transport_store "$transport_work/reason.json" "$transport_dir/last-reason" || true
 		fi
+		transport_history_record "$current" "$ref" "$reason" activated none || log 'Transport: history write failed'
 		log "Transport: verified profile activated; reason=$reason"
 		return 0
 	fi
-	transport_recover || log 'Transport: recovery remains pending'
+	if ! transport_recover; then
+		rollback=pending
+		log 'Transport: recovery remains pending'
+	fi
+	transport_history_record "$current" "$ref" "$reason" failed "$rollback" || log 'Transport: history write failed'
 	return 1
 }
 
@@ -1285,8 +1351,44 @@ transport_execute_task() {
 	esac
 }
 
+transport_policy_apply() (
+	local response="$1" scratch="$2" key value enabled
+	enabled="$(jsonfilter -i "$response" -e '@.transport_policy.enabled' 2>/dev/null)"
+	case "$enabled" in true|false) ;; '') return 0 ;; *) return 1 ;; esac
+	printf '{"enabled":%s' "$enabled" >"$scratch" || return 1
+	for key in loss_seconds critical_latency_ms failed_percent primary_stable_seconds cooldown_seconds heartbeat_seconds; do
+		value="$(jsonfilter -i "$response" -e "@.transport_policy.$key")" || return 1
+		[ "$value" = "$(transport_policy_number "$key" "$value")" ] || return 1
+		printf ',"%s":%s' "$key" "$value" >>"$scratch" || return 1
+	done
+	printf '}\n' >>"$scratch" || return 1
+	cmp -s "$scratch" "$transport_dir/policy.json" && return 0
+	[ ! -L "$transport_dir" ] || return 1
+	mkdir -p "$transport_dir" && chmod 700 "$transport_dir" &&
+		transport_store "$scratch" "$transport_dir/policy.json"
+)
+
+transport_policy_number() {
+	local key="$1" value="$2" min max
+	case "$key" in
+		loss_seconds|cooldown_seconds) min=10; max=900 ;;
+		critical_latency_ms) min=100; max=10000 ;;
+		failed_percent) min=25; max=100 ;;
+		primary_stable_seconds) min=30; max=900 ;;
+		heartbeat_seconds) min=10; max=99999 ;;
+		*) return 1 ;;
+	esac
+	case "$value" in ''|0*|*[!0-9]*) return 1 ;; esac
+	[ "${#value}" -le 5 ] && [ "$value" -ge "$min" ] && [ "$value" -le "$max" ] || return 1
+	printf '%s' "$value"
+}
+
 transport_threshold() {
 	local value
+	if [ -s "$transport_dir/policy.json" ]; then
+		value="$(jsonfilter -i "$transport_dir/policy.json" -e "@.$1" 2>/dev/null)"
+		transport_policy_number "$1" "$value" && return 0
+	fi
 	value="$(safe_num "$(uci_get "transport_$1" "$2")" "$2")"
 	value="$(printf '%s' "$value" | sed 's/^0*//')"
 	[ -n "$value" ] && [ "${#value}" -le 5 ] || value="$2"
@@ -1294,18 +1396,35 @@ transport_threshold() {
 	printf '%s' "$value"
 }
 
+transport_fallback_enabled() {
+	if [ -s "$transport_dir/policy.json" ]; then
+		[ "$(jsonfilter -i "$transport_dir/policy.json" -e '@.enabled' 2>/dev/null)" = true ]
+	else
+		truthy "$(uci_get transport_fallback_enabled 0)"
+	fi
+}
+
+transport_heartbeat_interval() {
+	local interval
+	if [ -s "$transport_dir/policy.json" ]; then
+		interval="$(jsonfilter -i "$transport_dir/policy.json" -e '@.heartbeat_seconds' 2>/dev/null)"
+		transport_policy_number heartbeat_seconds "$interval" && return 0
+	fi
+	interval="$(safe_num "$(uci_get heartbeat_interval 30)" 30 | sed 's/^0*//')"
+	[ -n "$interval" ] && [ "${#interval}" -le 5 ] || interval=30
+	[ "$interval" -ge 10 ] || interval=10
+	printf '%s' "$interval"
+}
+
 transport_health_report() {
 	local enabled=false reason interval
-	truthy "$(uci_get transport_fallback_enabled 0)" && enabled=true
+	transport_fallback_enabled && enabled=true
 	reason="$(cat "$transport_dir/last-reason" 2>/dev/null)"
 	case "$reason" in
 		manual|activate|rollback|loss|checks|latency|enrollment|primary_return) ;;
 		*) reason='' ;;
 	esac
-	# heartbeat_interval is an existing shared UCI setting.
-	interval="$(safe_num "$(uci_get heartbeat_interval 30)" 30 | sed 's/^0*//')"
-	[ -n "$interval" ] && [ "${#interval}" -le 5 ] || interval=30
-	[ "$interval" -ge 10 ] || interval=10
+	interval="$(transport_heartbeat_interval)"
 	printf '{"enabled":%s,"reason":"%s","loss_seconds":%s,"critical_latency_ms":%s,"failed_percent":%s,"primary_stable_seconds":%s,"cooldown_seconds":%s,"heartbeat_seconds":%s}' \
 		"$enabled" "$reason" "$(transport_threshold loss_seconds 60 10 900)" \
 		"$(transport_threshold critical_latency_ms 1500 100 10000)" "$(transport_threshold failed_percent 50 25 100)" \
@@ -1325,20 +1444,34 @@ transport_tick() {
 	failed="$(transport_threshold failed_percent 50 25 100)"
 	stable_for="$(transport_threshold primary_stable_seconds 180 30 900)"
 	cooldown="$(transport_threshold cooldown_seconds 120 10 900)"
-	heartbeat_seconds="$(safe_num "$(uci_get heartbeat_interval 30)" 30 | sed 's/^0*//')"
-	[ -n "$heartbeat_seconds" ] && [ "${#heartbeat_seconds}" -le 5 ] || heartbeat_seconds=30
+	heartbeat_seconds="$(transport_heartbeat_interval)"
 	active="$(transport_ref "$transport_dir/active.json")" || return 1
+	# An API failure gives no evidence about the reverse channels. Reset the
+	# sample window and only attempt recovery of the already selected process.
+	if ! transport_request profiles >"$transport_work/assignments.json"; then
+		printf '%s %s 1111 0 none 0 %s\n' "$now" "$changed" "$retried" >"$runtime"
+		if ! xray_running; then
+			wan_recover_xray transport
+		fi
+		return 1
+	fi
+	[ "$(jsonfilter -i "$transport_work/assignments.json" -e '@.maintenance_hold')" = false ] || return 0
 	bit=0; latency=0; reason=''
-	if response="$(transport_request probe "$active")"; then
+	response="$(TRANSPORT_SAMPLE_NEGATIVE=1 transport_request probe "$active")" || {
+		printf '%s %s 1111 0 none 0 %s\n' "$now" "$changed" "$retried" >"$runtime"
+		return 1
+	}
+	if [ "$(printf '%s' "$response" | jsonfilter -e '@.ok')" = true ]; then
 		latency="$(printf '%s' "$response" | jsonfilter -e '@.latency_ms')"
 		case "$latency" in ''|*[!0-9]*) return 1 ;; esac
+		[ "${#latency}" -le 8 ] || return 1
 		last_ok="$now"; bit=1
 	fi
 	samples="${samples#?}$bit"
 	failures="$(printf '%s' "$samples" | tr -cd 0)"
 	if [ $((now - last_ok)) -ge "$loss" ]; then
 		reason=loss
-	elif [ $(("${#failures}" * 25)) -ge "$failed" ]; then
+	elif [ $((${#failures} * 25)) -ge "$failed" ]; then
 		reason=checks
 	elif [ "$latency" -ge "$critical" ]; then
 		reason=latency
@@ -1348,21 +1481,18 @@ transport_tick() {
 		stable=0; stable_ref=none; stable_sample=0
 	fi
 	printf '%s %s %s %s %s %s %s\n' "$last_ok" "$changed" "$samples" "$stable" "$stable_ref" "${stable_sample:-0}" "$retried" >"$runtime"
-	if ! transport_request profiles >"$transport_work/assignments.json"; then
-		printf '%s %s %s 0 none 0 %s\n' "$last_ok" "$changed" "$samples" "$retried" >"$runtime"
-		if [ "$reason" = loss ] && ! xray_running; then
-			wan_recover_xray transport
-		fi
-		return 1
-	fi
-	[ "$(jsonfilter -i "$transport_work/assignments.json" -e '@.maintenance_hold')" = false ] || return 0
 	primary="$(transport_assignment_target "$transport_work/assignments.json" 0)" || return 1
 	if [ "$active" = null ] && [ -z "$reason" ]; then
 		reason=enrollment
 	fi
 	if [ -n "$reason" ]; then
 		[ "$bit" = 0 ] || [ $((now - changed)) -ge "$cooldown" ] || return 0
-		[ "$retried" -eq 0 ] || [ $((now - retried)) -ge "$cooldown" ] || return 0
+		if [ "$retried" -ne 0 ] && [ $((now - retried)) -lt "$cooldown" ]; then
+			if [ "$reason" = loss ] && ! xray_running; then
+				wan_recover_xray transport
+			fi
+			return 0
+		fi
 		TRANSPORT_LATENCY_LIMIT="$critical"
 		printf '%s %s %s 0 none 0 %s\n' "$last_ok" "$changed" "$samples" "$now" >"$runtime"
 		for index in 0 1 2; do
@@ -3262,7 +3392,7 @@ core_record_version() (
 )
 
 heartbeat_json() {
-	local router_id router_name role public_url hub_url xray_state service_state ssh_state event heartbeat_interval rollback_target core fields
+	local router_id router_name role public_url hub_url xray_state service_state ssh_state event heartbeat_interval rollback_target core fields history
 	event="${1:-}"
 	rollback_target=''
 	if [ -n "${2:-}" ] && [ -s "$transport_dir/last-good.json" ]; then
@@ -3274,14 +3404,17 @@ heartbeat_json() {
 	[ -z "$rollback_target" ] || fields=', "transport_rollback_target":'"$rollback_target"
 	[ -z "$core" ] || fields="$fields"', "core_inventory":'"$core"
 	[ -z "${2:-}" ] || fields="$fields"', "transport_health":'"$(transport_health_report)"
+	if [ -n "${2:-}" ]; then
+		history="$(transport_history_recent | paste -sd, -)"
+		[ -z "$history" ] || fields="$fields"', "transport_history":['"$history"']'
+	fi
 	[ -z "${3:-}" ] || fields="$fields"', "core_trial":'"$3"
 	router_id="$(safe_id "$(uci_get router_id main)")"
 	router_name="$(uci_get router_name "$router_id")"
 	role="$(uci_get role node)"
 	public_url="$(uci_get public_url '')"
 	hub_url="$(uci_get hub_url '')"
-	heartbeat_interval="$(safe_num "$(uci_get heartbeat_interval 30)" 30)"
-	[ "$heartbeat_interval" -lt 10 ] && heartbeat_interval=10
+	heartbeat_interval="$(transport_heartbeat_interval)"
 
 	if xray_running; then
 		xray_state="running"
@@ -3847,7 +3980,10 @@ send_heartbeat() {
 				printf '%s\n' "endpoint=$safe_endpoint; attempt=$attempt/$max_attempts; rc=0; reason=ok; elapsed_ms=$elapsed; $(tail -n 1 "$metrics")" >"$dir/last"
 				mv -f "$dir/last" "${TMPDIR:-/tmp}/owrt-remote-heartbeat-last"
 				if [ "${OWRT_REMOTE_HEARTBEAT_TASKS:-}" = 1 ]; then
-					if [ -n "$identity" ]; then jsonfilter -i "$response" -e '@.transport_task_waiting' 2>/dev/null; fi
+					if [ -n "$identity" ]; then
+						transport_policy_apply "$response" "$tmp" || log 'Transport: fallback policy could not be saved'
+						jsonfilter -i "$response" -e '@.transport_task_waiting' 2>/dev/null
+					fi
 				else
 					cat "$response"
 				fi
@@ -4036,8 +4172,7 @@ heartbeat_self_heal() (
 
 heartbeat_loop() {
 	local interval task_waiting
-	interval="$(safe_num "$(uci_get heartbeat_interval 30)" 30)"
-	[ "$interval" -lt 10 ] && interval=10
+	interval="$(transport_heartbeat_interval)"
 	log "Heartbeat: цикл запущен; интервал=${interval}s"
 	while :; do
 		task_waiting=''
@@ -4049,12 +4184,13 @@ heartbeat_loop() {
 		if [ -n "$(transport_active_identity)" ]; then
 			if [ "$task_waiting" = true ] || [ -e "$transport_dir/task-journal" ]; then
 				transport_manager run-task || log 'Transport: task acknowledgement unavailable'
-			elif truthy "$(uci_get transport_fallback_enabled 0)"; then
+			elif transport_fallback_enabled; then
 				transport_manager tick >/dev/null 2>&1 || true
 			elif [ -s "$transport_dir/pending.json" ]; then
 				transport_manager recover >/dev/null 2>&1 || true
 			fi
 		fi
+		interval="$(transport_heartbeat_interval)"
 		sleep "$interval"
 	done
 }

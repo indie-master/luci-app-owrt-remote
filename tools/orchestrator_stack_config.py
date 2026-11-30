@@ -21,6 +21,7 @@ STACK_KEYS = {
     "RO_XRAY_ASSET_DIR", "RO_TLS_DIR", "RO_NGINX_IMAGE", "RO_NGINX_CONF",
     "RO_NGINX_HEALTH_PORT", "RO_HTTP_PORT", "RO_TLS_PORT", "RO_WSS_PORT",
     "RO_WSS_PATH", "RO_STREAM_ROUTES", "RO_NGINX_STREAM_MODULE",
+    "RO_ACME_EMAIL", "RO_ACME_DNS_CLOUDFLARE_INI",
 }
 IMAGE_DIGEST = re.compile(r"[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}")
 STREAM_MODULE = "/usr/lib/nginx/modules/ngx_stream_module.so"

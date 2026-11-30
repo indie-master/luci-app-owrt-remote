@@ -16,6 +16,7 @@ from secure_profile_store import (
     connection, discard_draft, list_revisions, load_artifact, save_allocated_draft,
 )
 from stack_runtime import protected
+import manager as m
 from transport_profiles import REALITY_PROFILES, ProfileError, render_router_outbound
 from unified_xray_state import MAX_CONFIG, encode, read_private
 import unified_transport_runtime as lifecycle
@@ -33,6 +34,11 @@ FIELDS = {
 COMMON = {"name", "transport", "port", "server_name"}
 OPERATIONS = {
     "transport.list": set(),
+    "transport.tls_inspect": {"profile_id", "revision", "slot"},
+    "transport.tls_import": {"profile_id", "revision", "confirmed"},
+    "transport.tls_acme": {"profile_id", "revision", "confirmed"},
+    "transport.tls_rollback": {"profile_id", "revision", "confirmed"},
+    "transport.tls_rotate": {"profile_id", "revision", "slot", "certificate_sha256", "confirmed"},
     "transport.draft": {"profile", "label", "remote_host", "public_port"},
     "transport.detail": {"profile_id", "revision"},
     "transport.confirm_delete": {"profile_id", "revision"},
@@ -61,6 +67,14 @@ def validate_request(op, args):
             raise ProfileError("invalid revision")
     if op in lifecycle.OPERATIONS | {"transport.assign", "transport.unassign"} and args["confirmed"] is not True:
         raise ProfileError("explicit confirmation is required")
+    if op in {"transport.tls_import", "transport.tls_acme", "transport.tls_rotate", "transport.tls_rollback"} and args["confirmed"] is not True:
+        raise ProfileError("explicit confirmation is required")
+    if "slot" in args and (not isinstance(args["slot"], str) or
+                           not re.fullmatch(r"\.|[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}", args["slot"])):
+        raise ProfileError("invalid TLS slot")
+    if op == "transport.tls_rotate" and (not isinstance(args["certificate_sha256"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", args["certificate_sha256"])):
+        raise ProfileError("invalid certificate digest")
     if op == "transport.assign":
         profile_selection(args["profiles"])
     if op == "transport.router_portals" and args["profile"] is not None:
@@ -124,6 +138,45 @@ def tls_binding(stack, profile):
     return hashes
 
 
+def certificate_operation(stack, runtime, db, op, args):
+    ref = (args["profile_id"], args["revision"])
+    artifact, _, _ = load_artifact(db, *ref)
+    profile = artifact["profile"]
+    if profile["transport"] in REALITY_PROFILES:
+        raise ProfileError("REALITY profiles do not use mounted TLS material")
+    if op == "transport.tls_rollback":
+        row = db.execute("SELECT previous_pair FROM transport_tls_overrides WHERE profile_id=? AND revision=?",
+                         ref).fetchone()
+        if not row:
+            raise ProfileError("previous certificate is unavailable")
+        pair = json.loads(row[0])
+        digest = tls_binding(stack, {**profile, **pair})["certificate_file"]
+        return runtime.rotate_tls(db, ref, pair, digest)
+    root = Path(stack.config["RO_TLS_DIR"])
+    slot = args.get("slot")
+    if op == "transport.tls_import":
+        from secure_certificate_import import import_certificate
+        imported = import_certificate(profile["server_name"], root=root, reader_gid=m.HUB_GID)
+        slot = Path(imported["certificate_file"]).parent.name
+    elif op == "transport.tls_acme":
+        from secure_certificate_import import managed_acme
+        issued = managed_acme(stack, profile["server_name"], reader_gid=m.HUB_GID)
+        slot = Path(issued["certificate_file"]).parent.name
+    directory = CONTAINER_TLS / slot
+    pair = {"certificate_file": str(directory / "fullchain.pem"), "key_file": str(directory / "privkey.pem")}
+    digest = tls_binding(stack, {**profile, **pair})["certificate_file"]
+    if op == "transport.tls_rotate":
+        if digest != args["certificate_sha256"]:
+            raise ProfileError("reviewed certificate changed")
+        from secure_certificate_import import import_certificate
+        source = root / slot
+        imported = import_certificate(profile["server_name"], root=root, reader_gid=m.HUB_GID,
+                                      pairs=[(source / "fullchain.pem", source / "privkey.pem")], roots=[root])
+        pair = {key: imported[key] for key in pair}
+        return runtime.rotate_tls(db, ref, pair, digest)
+    return {"slot": slot, "certificate_sha256": digest, "server_name": profile["server_name"]}
+
+
 def draft_deletion(db, op, profile_id, revision, confirmation=None, record=None):
     _, _, published = load_artifact(db, profile_id, revision)
     if published:
@@ -173,8 +226,9 @@ def validate_draft_input(profile):
 
 def handle(adapter, stack, release, state, op, args, *, container=None, runtime=None):
     root = stack.transport_store
+    acme_configured = bool(stack.config.get("RO_ACME_EMAIL") and stack.config.get("RO_ACME_DNS_CLOUDFLARE_INI"))
     if op == "transport.list" and not root.exists() and not root.is_symlink():
-        return {"revisions": [], "public_port": stack.plan["public"]}
+        return {"revisions": [], "public_port": stack.plan["public"], "acme_configured": acme_configured}
     if op == "transport.router_profiles" and not root.exists() and not root.is_symlink():
         return {"profiles": []}
     if op == "transport.router_portals":
@@ -182,6 +236,8 @@ def handle(adapter, stack, release, state, op, args, *, container=None, runtime=
     if op == "transport.draft":
         root.mkdir(mode=0o700, exist_ok=True)
     with connection(protected(root)) as db:
+        if op in {"transport.tls_inspect", "transport.tls_import", "transport.tls_acme", "transport.tls_rotate", "transport.tls_rollback"}:
+            return certificate_operation(stack, runtime, db, op, args)
         if op == "transport.router_profiles":
             return runtime.router_profiles(db, args["router_id"])
         if op in {"transport.assign", "transport.unassign"}:
@@ -192,9 +248,11 @@ def handle(adapter, stack, release, state, op, args, *, container=None, runtime=
             active = {lifecycle.key(entry) for entry in record.get("profiles", [])}
             rollbacks = record.get("profile_rollbacks", {})
             rollback_profiles = {lifecycle.key(entry) for entry in rollbacks.values() if entry is not None}
+            tls_rollbacks = set(db.execute("SELECT profile_id, revision FROM transport_tls_overrides"))
             for item in revisions:
                 ref = (item["profile_id"], item["revision"])
                 item["active"] = ref in active
+                item["tls_rollback_available"] = ref in tls_rollbacks and item["active"]
                 item["rollback_available"] = lifecycle.ref_key(ref) in rollbacks
                 item["delete_allowed"] = ref not in active | rollback_profiles and not lifecycle.used(db, ref)
             has_receipts = db.execute("""SELECT 1 FROM sqlite_master
@@ -210,7 +268,7 @@ def handle(adapter, stack, release, state, op, args, *, container=None, runtime=
                         if (ref["profile_id"], ref["revision"]) == lifecycle.key(entry):
                             ref["assignment_id"] = lifecycle.assignment_id(pair)
             return {"revisions": revisions, "assignments": assignments,
-                    "public_port": stack.plan["public"]}
+                    "public_port": stack.plan["public"], "acme_configured": acme_configured}
         if op in {"transport.confirm_delete", "transport.delete"}:
             return draft_deletion(db, op, **args, record=state.load())
         if op == "transport.detail":

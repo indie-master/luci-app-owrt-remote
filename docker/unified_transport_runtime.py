@@ -257,6 +257,37 @@ class Runtime:
                           profile_committed=pending["token"])
         self.state.save(dict(record, profile_pending=None))
 
+    @staticmethod
+    def with_tls_override(db, entry):
+        row = db.execute("SELECT pair FROM transport_tls_overrides WHERE profile_id=? AND revision=?",
+                         key(entry)).fetchone()
+        return dict(entry, profile={**entry["profile"], **json.loads(row[0])}) if row else entry
+
+    def rotate_tls(self, db, ref, pair, expected_digest):
+        from unified_transport_catalog import tls_binding
+
+        record = self.state.load()
+        profiles = record.get("profiles", [])
+        current = next((entry for entry in profiles if key(entry) == ref), None)
+        m.require(current is not None, "Certificate rotation requires an active profile")
+        updated = dict(current, profile={**current["profile"], **pair})
+        previous = {field: current["profile"][field] for field in pair}
+        m.require(tls_binding(self.stack, updated["profile"])["certificate_file"] == expected_digest,
+                  "Reviewed certificate changed")
+        if updated == current:
+            return {"applied": False}
+        candidate = [updated if entry is current else entry for entry in profiles]
+        data = self.state.render(record, record["routers"], profiles=candidate)
+
+        def commit_catalog():
+            m.require(tls_binding(self.stack, updated["profile"])["certificate_file"] == expected_digest,
+                      "Reviewed certificate changed")
+            db.execute("INSERT OR REPLACE INTO transport_tls_overrides VALUES (?,?,?,?)",
+                       (*ref, json.dumps(pair), json.dumps(previous)))
+
+        self.transact(db, record, candidate, data, record.get("profile_rollbacks", {}), [updated], commit_catalog)
+        return {"applied": True}
+
     def change(self, db, op, ref, artifact, digest, published):
         record = self.state.load()
         current = record.get("profiles", [])
@@ -268,7 +299,7 @@ class Runtime:
             saved = rollbacks.pop(ref_id)
             candidate = [entry for entry in current if key(entry) != ref]
             if saved is not None:
-                candidate.append(saved)
+                candidate.append(self.with_tls_override(db, saved))
         elif op == "transport.disable":
             m.require(published and active, "Profile is not active")
             rollbacks[ref_id] = active[0]
@@ -277,7 +308,7 @@ class Runtime:
             m.require(not active and published == (op == "transport.activate"),
                       "Profile is already active or has not been published")
             rollbacks[ref_id] = None
-            candidate = current + [dict(artifact, revision=ref[1])]
+            candidate = current + [self.with_tls_override(db, dict(artifact, revision=ref[1]))]
         removed = {key(entry) for entry in current} - {key(entry) for entry in candidate}
         m.require(not any(used(db, entry) for entry in removed), "Profile revision is assigned")
         additions = [entry for entry in candidate if key(entry) not in {key(old) for old in current}]
@@ -301,7 +332,8 @@ class Runtime:
         def commit_catalog():
             for entry in additions:
                 stored, _, _ = load_artifact(db, *key(entry))
-                m.require(dict(stored, revision=entry["revision"]) == entry, "Artifact changed")
+                effective = self.with_tls_override(db, dict(stored, revision=entry["revision"]))
+                m.require(effective == entry, "Artifact changed")
             if op == "transport.publish":
                 publish_verified(db, *ref, verified_artifact_sha256=digest)
 

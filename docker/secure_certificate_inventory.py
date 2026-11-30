@@ -44,6 +44,13 @@ def inspect_pair(hostname, certificate, key, *, roots, minimum_seconds=86400):
                                 capture_output=True, timeout=5)
         if expiry.returncode != 0:
             raise ProfileError("certificate expires too soon or cannot be read")
+        validity = subprocess.run(
+            ["openssl", "verify", "-purpose", "sslserver", "-verify_hostname", name,
+             "-partial_chain", "-trusted", str(cert), str(cert)],
+            capture_output=True, timeout=5,
+        )
+        if validity.returncode != 0:
+            raise ProfileError("certificate is not currently valid for server TLS")
     except (OSError, ssl.SSLError, subprocess.SubprocessError, ValueError) as exc:
         if isinstance(exc, ProfileError):
             raise
