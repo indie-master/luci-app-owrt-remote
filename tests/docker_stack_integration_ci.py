@@ -1813,6 +1813,8 @@ def main():
                     expected["nginx"] = True
                 if "verifier" in plan:
                     expected["verifier"] = True
+                    docker("exec", project + "-hub", "sh", "-ec",
+                           "umask 077; mkdir /run/roterm; test -w /run/roterm; rmdir /run/roterm")
                 assert json.loads(cli(env, "status")) == expected
                 profile_routes = {}
                 if backend == "unified_adapter":
