@@ -60,6 +60,7 @@ jobs:
           python3 -m unittest discover -s tests -p test_transport_manager_agent.py
           python3 -m unittest discover -s tests -p test_transport_health_verifier.py
           python3 -m unittest discover -s tests -p test_offline_transport.py
+          python3 -m unittest discover -s tests -p test_resource_lifecycle.py -k UnifiedStagingBootstrapTests
           python3 -m unittest discover -s tests -p test_secure_certificate_import.py
           python3 -m unittest discover -s tests -p test_web_ui_javascript.py
           sudo env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_unified_xray_adapter.py

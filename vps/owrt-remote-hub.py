@@ -1765,7 +1765,12 @@ def load_auth():
             write_json_private(AUTH_FILE, data)
         return data
     username = os.environ.get("OWRT_REMOTE_ADMIN_USER", "admin")
-    password = os.environ.get("OWRT_REMOTE_ADMIN_PASSWORD") or "admin"
+    password = os.environ.get("OWRT_REMOTE_ADMIN_PASSWORD")
+    if unified_xray_enabled() and not password:
+        # Clean unified stacks start with empty state. Keep the public login
+        # closed until the operator explicitly sets the Owner password.
+        return save_auth(username, secrets.token_urlsafe(32))
+    password = password or "admin"
     data = save_auth(username, password)
     login_hint = STATE_DIR / "hub-login.txt"
     login_hint.write_text(
@@ -20079,13 +20084,16 @@ exit 127
         if DOCKER_RUNTIME:
             env = os.environ.copy()
             env["TERM"] = "xterm-256color"
+            terminal_dir = Path("/opt/owrt-remote")
+            if unified_xray_enabled():
+                terminal_dir = Path("/run/roterm")
             return env, [
                 "ssh", "-tt",
-                "-i", "/opt/owrt-remote/.host-terminal-key",
+                "-i", str(terminal_dir / ".host-terminal-key"),
                 "-o", "IdentitiesOnly=yes",
                 "-o", "BatchMode=yes",
                 "-o", "StrictHostKeyChecking=yes",
-                "-o", "UserKnownHostsFile=/opt/owrt-remote/.host-terminal-known",
+                "-o", "UserKnownHostsFile=" + str(terminal_dir / ".host-terminal-known"),
                 "-o", "GlobalKnownHostsFile=/dev/null",
                 "-o", "ServerAliveInterval=15",
                 "-o", "ConnectTimeout=5",
