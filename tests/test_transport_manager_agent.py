@@ -165,6 +165,44 @@ transport_active_config
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual((root / "running.json").read_text(), "candidate")
 
+    def test_offline_trial_reboot_and_unavailable_verifier_restore_local_config(self):
+        recovery = AGENT.split("\ntransport_offline_journal()", 1)[1].split("\ntransport_recover()", 1)[0]
+        active = AGENT.split("\ntransport_active_config()", 1)[1].split("\n# Report the userspace", 1)[0]
+        code = "transport_offline_journal()" + recovery + "\ntransport_active_config()" + active + r'''
+transport_dir="$1"
+transport_work="$1"
+transport_ref() { cat "$1"; }
+uci_get() { printf '%s' "$1" | sed "s|xray_config|$transport_dir/running.json|"; }
+core_pending() { return 1; }
+core_boot_id() { printf '%s' "$BOOT"; }
+core_now() { printf 15; }
+transport_render_assignment() { cat "$2"; }
+validate_xray_config() { [ -s "$1" ]; }
+transport_store() { cp "$1" "$2"; }
+xray_running() { [ -s "$transport_dir/running.json" ]; }
+transport_restart_instance() { transport_active_config >/dev/null; }
+transport_request() { return 1; }
+transport_history_record() { :; }
+case "$ACTION" in
+    boot) transport_active_config >/dev/null ;;
+    recover) ! transport_offline_recover ;;
+esac
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "active.json").write_text("primary")
+            (root / "offline-candidate.json").write_text("reserve")
+            (root / "offline-journal").write_text("id trial old-boot 60 primary reserve loss\n")
+            for boot, action, expected in (("old-boot", "boot", "reserve"),
+                                           ("new-boot", "boot", "primary"),
+                                           ("old-boot", "boot", "reserve"),
+                                           ("old-boot", "recover", "primary")):
+                with self.subTest(boot=boot, action=action):
+                    result = self.shell(code, root, BOOT=boot, ACTION=action)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual((root / "running.json").read_text(), expected)
+            self.assertIn(" rolled_back ", (root / "offline-journal").read_text())
+
     def test_agent_reports_effective_fallback_policy_and_allowlisted_reason(self):
         functions = AGENT.split("transport_threshold() {", 1)[1].split("\ntransport_tick()", 1)[0]
         code = r'''
@@ -246,7 +284,7 @@ transport_history_recent
             })
             self.assertEqual((root / "history").read_text(), result.stdout)
 
-    def test_offline_check_requires_matching_cache_and_positive_verifier_result(self):
+    def test_offline_check_requires_matching_cache_and_explicit_verifier_result(self):
         function = AGENT.split("transport_offline_check() {", 1)[1].split("\ntransport_tick()", 1)[0]
         code = r'''
 transport_work="$1"
@@ -262,7 +300,8 @@ jsonfilter() { cat; }
         for cache, ref, response, queried, success in (
             ("invalid", "primary", "true", False, False),
             ("valid", "revoked", "true", False, False),
-            ("valid", "primary", "false", True, False),
+            ("valid", "primary", "false", True, True),
+            ("valid", "primary", "unexpected", True, False),
             ("valid", "primary", "unavailable", True, False),
             ("valid", "primary", "true", True, True),
         ):

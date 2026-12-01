@@ -951,22 +951,37 @@ transport_request() (
 	[ -n "$identity" ] && command -v curl >/dev/null 2>&1 || return 1
 	payload="$(mktemp "${TMPDIR:-/tmp}/owrt-transport-request.XXXXXX")" || return 1
 	trap 'rm -f "$payload"' EXIT
-	if [ "$operation" = task ] && [ -n "$ref" ]; then
-		printf '{"id":"%s","task_id":"%s","target":%s,"succeeded":%s}\n' "$router" "$ref" "$3" "$4" >"$payload"
-	elif [ "$operation" = task ]; then
-		printf '{"id":"%s","protocol":2}\n' "$router" >"$payload"
-	elif [ "$operation" = activate ] && [ -n "${TRANSPORT_ACTIVATE_LATENCY_LIMIT:-}" ]; then
-		printf '{"id":"%s","profile":%s,"max_latency_ms":%s}\n' \
-			"$router" "$ref" "$TRANSPORT_ACTIVATE_LATENCY_LIMIT" >"$payload"
-	elif [ -n "$ref" ]; then
-		printf '{"id":"%s","profile":%s}\n' "$router" "$ref" >"$payload"
-	else
-		printf '{"id":"%s"}\n' "$router" >"$payload"
-	fi
-	endpoint="${url%/}/api/agent/transport-$operation"
-	if [ "$operation" = health-check ]; then
-		endpoint="$origin/api/transport-health/v1/check"
-	fi
+	case "$operation" in
+		offline-*)
+			printf '%s\n' "$ref" | LC_ALL=C grep -Eq '^[1-9][0-9]{9,10}-[0-9a-f]{32}$' || return 1
+			case "$operation" in
+				offline-authorize)
+					printf '{"id":"%s","operation":"authorize","trial":"%s","source":%s,"profile":%s}\n' \
+						"$router" "$ref" "$3" "$4" >"$payload" ;;
+				offline-commit|offline-rollback|offline-finish)
+					printf '{"id":"%s","operation":"%s","trial":"%s"}\n' \
+						"$router" "${operation#offline-}" "$ref" >"$payload" ;;
+				*) return 1 ;;
+			esac ;;
+		*)
+			if [ "$operation" = task ] && [ -n "$ref" ]; then
+				printf '{"id":"%s","task_id":"%s","target":%s,"succeeded":%s}\n' "$router" "$ref" "$3" "$4" >"$payload"
+			elif [ "$operation" = task ]; then
+				printf '{"id":"%s","protocol":2}\n' "$router" >"$payload"
+			elif [ "$operation" = activate ] && [ -n "${TRANSPORT_ACTIVATE_LATENCY_LIMIT:-}" ]; then
+				printf '{"id":"%s","profile":%s,"max_latency_ms":%s}\n' \
+					"$router" "$ref" "$TRANSPORT_ACTIVATE_LATENCY_LIMIT" >"$payload"
+			elif [ -n "$ref" ]; then
+				printf '{"id":"%s","profile":%s}\n' "$router" "$ref" >"$payload"
+			else
+				printf '{"id":"%s"}\n' "$router" >"$payload"
+			fi
+			;;
+	esac
+	case "$operation" in
+		health-check|offline-*) endpoint="$origin/api/transport-health/v1/check" ;;
+		*) endpoint="${url%/}/api/agent/transport-$operation" ;;
+	esac
 	response="$(post_json "$endpoint" "$identity" "$payload" 2>/dev/null)" || return 1
 	case "$(printf '%s' "$response" | jsonfilter -e '@.ok')" in
 		true) ;;
@@ -1116,6 +1131,105 @@ transport_stop_pilot() {
 	done
 }
 
+transport_offline_journal() {
+	local file="$transport_work/offline-state.json"
+	printf '%s %s %s %s %s %s %s\n' "$trial" "$1" "$boot" "$deadline" "$source" "$target" "$reason" >"$file" &&
+		transport_store "$file" "$transport_dir/offline-journal"
+}
+
+transport_offline_receipt() {
+	local operation="$1" expected="$2" response
+	shift 2
+	response="$(transport_request "offline-$operation" "$trial" "$@")" &&
+		[ "$(printf '%s' "$response" | jsonfilter -e '@.trial')" = "$trial" ] &&
+		[ "$(printf '%s' "$response" | jsonfilter -e '@.state')" = "$expected" ]
+}
+
+transport_restart_instance() {
+	truthy "$(uci_get enabled 0)" || return 1
+	local services
+	services="$(ubus call service list '{"name":"owrt-remote"}' 2>/dev/null)" || return 1
+	[ "$(printf '%s' "$services" | jsonfilter -e '@["owrt-remote"].instances.heartbeat.running')" = true ] || return 1
+	if [ -n "$(printf '%s' "$services" | jsonfilter -e '@["owrt-remote"].instances.xray')" ]; then
+		core_procd stop || return 1
+	fi
+	core_procd start
+}
+
+transport_offline_recover() {
+	local journal="$transport_dir/offline-journal" trial phase boot deadline source target reason config
+	[ -e "$journal" ] || return 0
+	read -r trial phase boot deadline source target reason <"$journal" || return 1
+	case "$phase" in
+		committed)
+			transport_store "$transport_dir/offline-candidate.json" "$transport_dir/active.json" &&
+				transport_store "$transport_dir/offline-previous.json" "$transport_dir/last-good.json" &&
+				transport_offline_journal selected || return 1
+			printf '%s\n' "$reason" >"$transport_work/reason.json" &&
+				transport_store "$transport_work/reason.json" "$transport_dir/last-reason" || true
+			transport_history_record "$source" "$target" "$reason" activated none || log 'Transport: history write failed'
+			phase=selected
+			;;
+		admission|trial)
+			transport_offline_journal rolled_back || return 1
+			transport_history_record "$source" "$target" "$reason" failed pending || log 'Transport: history write failed'
+			phase=rolled_back
+			;;
+	esac
+	case "$phase" in
+		selected)
+			xray_running || wan_recover_xray transport
+			transport_offline_receipt finish finished || return 1
+			;;
+		rolled_back)
+			config="$(uci_get xray_config /etc/xray/owrt-remote-client.json)"
+			if [ "$(transport_ref "$config")" != "$source" ] || ! xray_running; then
+				transport_restart_instance || return 1
+			fi
+			transport_offline_receipt rollback rolled_back || return 1
+			transport_history_confirm_rollback || log 'Transport: history write failed'
+			;;
+		*) return 1 ;;
+	esac
+	rm -f "$journal" && sync && rm -f "$transport_dir/offline-candidate.json" "$transport_dir/offline-previous.json"
+}
+
+transport_offline_promote() {
+	local source="$1" target="$2" reason="$3" trial boot deadline attempt=0
+	local config="$transport_dir/active.json" candidate="$transport_dir/offline-candidate.json"
+	[ ! -e "$pilot_dir/pending" ] && ! core_other_transaction || return 1
+	if [ ! -s "$config" ]; then
+		config="$transport_work/offline-enrollment.json"
+		render_client_config --stdout >"$config" || return 1
+	fi
+	transport_store "$config" "$transport_dir/offline-previous.json" &&
+		transport_store "$transport_stage_file" "$candidate" || return 1
+	trial="$(date +%s)" || return 1
+	if [ "$trial" -le "${transport_trial_stamp:-0}" ]; then trial=$((transport_trial_stamp + 1)); fi
+	transport_trial_stamp="$trial"
+	trial="$trial-$(tr -d '-' </proc/sys/kernel/random/uuid)"
+	boot="$(core_boot_id)" && [ -n "$boot" ] || return 1
+	deadline=$(( $(core_now) + 60 ))
+	transport_offline_journal admission || return 1
+	if { transport_offline_receipt authorize authorized "$source" "$target" ||
+	     transport_offline_receipt authorize authorized "$source" "$target"; } &&
+	   transport_offline_journal trial && transport_restart_instance; then
+		while [ "$attempt" -lt 15 ] && [ "$(core_now)" -lt "$deadline" ]; do
+			config="$(uci_get xray_config /etc/xray/owrt-remote-client.json)"
+			if xray_running && [ "$(transport_ref "$config")" = "$target" ] &&
+			   transport_offline_receipt commit committed; then
+				transport_offline_journal committed || return 1
+				transport_offline_recover || log 'Transport: offline commit acknowledgement pending'
+				return 0
+			fi
+			attempt=$((attempt + 1))
+			sleep 2
+		done
+	fi
+	transport_offline_recover || log 'Transport: offline recovery acknowledgement pending'
+	return 1
+}
+
 transport_recover() {
 	local pending="$transport_dir/pending.json" previous current config
 	[ -s "$pending" ] || return 0
@@ -1234,7 +1348,7 @@ transport_promote() {
 
 transport_manager() (
 	umask 077
-	local operation="$1" index="${2:-0}" ref active transport_stage_file transport_work TRANSPORT_LATENCY_LIMIT=''
+	local operation="$1" index="${2:-0}" ref active transport_stage_file transport_work transport_trial_stamp=0 TRANSPORT_LATENCY_LIMIT=''
 	command -v jsonfilter >/dev/null 2>&1 || return 1
 	[ ! -L "$transport_dir" ] || return 1
 	mkdir -p "$transport_dir" && chmod 700 "$transport_dir" || return 1
@@ -1245,6 +1359,9 @@ transport_manager() (
 	core_pending && return 1
 	transport_work="$(mktemp -d "$(xray_runtime_dir)/transport.XXXXXX")" || return 1
 	transport_stage_file="$transport_dir/staged.json"
+	if [ -e "$transport_dir/offline-journal" ]; then
+		transport_offline_recover || return 1
+	fi
 	if [ "$operation" = run-task ]; then
 		transport_run_task
 		return
@@ -1485,12 +1602,15 @@ transport_offline_check() {
 		[ "$ref" = "$active" ] || return 1
 	fi
 	response="$(transport_request health-check "$active")" || return 1
-	[ "$(printf '%s' "$response" | jsonfilter -e '@.reachable')" = true ]
+	case "$(printf '%s' "$response" | jsonfilter -e '@.reachable')" in
+		true|false) printf '%s\n' "$response" ;;
+		*) return 1 ;;
+	esac
 }
 
 transport_tick() {
 	local runtime now active primary ref response latency samples bit failures last_ok changed stable stable_ref
-	local loss critical failed stable_for cooldown index reason stable_sample=0 heartbeat_seconds primary_latency retried=0
+	local loss critical failed stable_for cooldown index reason stable_sample=0 heartbeat_seconds primary_latency retried=0 offline=0 field=ok
 	runtime="$(xray_runtime_dir)/transport-health"
 	now="$(awk '{print int($1)}' /proc/uptime)"
 	case "$now" in ''|*[!0-9]*) return 1 ;; esac
@@ -1503,24 +1623,27 @@ transport_tick() {
 	cooldown="$(transport_threshold cooldown_seconds 120 10 900)"
 	heartbeat_seconds="$(transport_heartbeat_interval)"
 	active="$(transport_ref "$transport_dir/active.json")" || return 1
-	# An offline check can confirm the active channels. Recovery still uses
-	# the already selected configuration when the result is unavailable.
 	if ! transport_request profiles >"$transport_work/assignments.json"; then
-		printf '%s %s 1111 0 none 0 %s\n' "$now" "$changed" "$retried" >"$runtime"
-		transport_offline_check "$active" && return 0
-		if ! xray_running; then
-			wan_recover_xray transport
+		offline=1; field=reachable
+		# Run outside command substitution so the validated profile snapshot
+		# remains in transport_work along with the health response.
+		if transport_offline_check "$active" >"$transport_work/offline-sample.json"; then
+			response="$(cat "$transport_work/offline-sample.json")"
+		else
+			printf '%s %s 1111 0 none 0 %s\n' "$now" "$changed" "$retried" >"$runtime"
+			xray_running || wan_recover_xray transport
+			return 1
 		fi
-		return 1
+	else
+		transport_cache_assignments || log 'Transport: assignment snapshot could not be saved'
+		[ "$(jsonfilter -i "$transport_work/assignments.json" -e '@.maintenance_hold')" = false ] || return 0
+		response="$(TRANSPORT_SAMPLE_NEGATIVE=1 transport_request probe "$active")" || {
+			printf '%s %s 1111 0 none 0 %s\n' "$now" "$changed" "$retried" >"$runtime"
+			return 1
+		}
 	fi
-	transport_cache_assignments || log 'Transport: assignment snapshot could not be saved'
-	[ "$(jsonfilter -i "$transport_work/assignments.json" -e '@.maintenance_hold')" = false ] || return 0
 	bit=0; latency=0; reason=''
-	response="$(TRANSPORT_SAMPLE_NEGATIVE=1 transport_request probe "$active")" || {
-		printf '%s %s 1111 0 none 0 %s\n' "$now" "$changed" "$retried" >"$runtime"
-		return 1
-	}
-	if [ "$(printf '%s' "$response" | jsonfilter -e '@.ok')" = true ]; then
+	if [ "$(printf '%s' "$response" | jsonfilter -e "@.$field")" = true ]; then
 		latency="$(printf '%s' "$response" | jsonfilter -e '@.latency_ms')"
 		case "$latency" in ''|*[!0-9]*) return 1 ;; esac
 		[ "${#latency}" -le 8 ] || return 1
@@ -1540,8 +1663,11 @@ transport_tick() {
 		stable=0; stable_ref=none; stable_sample=0
 	fi
 	printf '%s %s %s %s %s %s %s\n' "$last_ok" "$changed" "$samples" "$stable" "$stable_ref" "${stable_sample:-0}" "$retried" >"$runtime"
-	primary="$(transport_assignment_target "$transport_work/assignments.json" 0)" || return 1
-	if [ "$active" = null ] && [ -z "$reason" ]; then
+	primary="$(transport_assignment_target "$transport_work/assignments.json" 0)" || {
+		xray_running || wan_recover_xray transport
+		return 1
+	}
+	if [ "$offline" = 0 ] && [ "$active" = null ] && [ -z "$reason" ]; then
 		reason=enrollment
 	fi
 	if [ -n "$reason" ]; then
@@ -1558,18 +1684,19 @@ transport_tick() {
 			transport_stage "$index" || continue
 			ref="$(transport_ref "$transport_stage_file")" || continue
 			[ "$ref" != "$active" ] || continue
-			if transport_promote "$reason"; then
+			if { [ "$offline" = 1 ] && transport_offline_promote "$active" "$ref" "$reason"; } ||
+			   { [ "$offline" = 0 ] && transport_promote "$reason"; }; then
 				printf '%s %s 1111 0 none\n' "$now" "$now" >"$runtime"
 				return 0
 			fi
-			[ ! -e "$transport_dir/pending.json" ] || return 1
+			[ ! -e "$transport_dir/pending.json" ] && [ ! -e "$transport_dir/offline-journal" ] || return 1
 		done
 		if [ "$reason" = loss ] && ! xray_running; then
 			wan_recover_xray transport
 		fi
 		return 0
 	fi
-	[ "$active" != "$primary" ] || return 0
+	[ "$offline" = 0 ] && [ "$active" != "$primary" ] || return 0
 	[ $((now - changed)) -ge "$cooldown" ] || return 0
 	if ! transport_stage 0 || ! transport_stop_pilot || ! pilot_start "$transport_stage_file" >/dev/null; then
 		printf '%s %s %s 0 none 0 %s\n' "$last_ok" "$changed" "$samples" "$retried" >"$runtime"
@@ -1599,7 +1726,18 @@ transport_tick() {
 
 transport_active_config() (
 	umask 077
-	local active="$transport_dir/active.json" ref config scratch trial_boot current_boot
+	local active="$transport_dir/active.json" ref config scratch trial_boot current_boot trial phase deadline
+	if [ -e "$transport_dir/offline-journal" ]; then
+		read -r trial phase trial_boot deadline _ <"$transport_dir/offline-journal" || return 1
+		case "$phase" in
+			committed) active="$transport_dir/offline-candidate.json" ;;
+			trial)
+				current_boot="$(core_boot_id)"
+				if [ -n "$current_boot" ] && [ "$trial_boot" = "$current_boot" ] && [ "$(core_now)" -lt "$deadline" ]; then
+					active="$transport_dir/offline-candidate.json"
+				fi ;;
+		esac
+	fi
 	if [ -s "$transport_dir/pending.json" ]; then
 		# Restart during a promotion may launch the candidate only on the boot
 		# that started the trial. The persisted rollback works without HTTPS.
@@ -2045,7 +2183,7 @@ core_stage() (
 	trap 'XRAY_LOCK="$runtime/transport-lock"; xray_bootstrap_unlock' EXIT
 	trap 'exit 2' INT TERM
 	core_pending && die 'Core transaction pending'
-	for path in "$transport_dir/pending.json" "$transport_dir/task-journal" "$pilot_dir/pending"; do
+	for path in "$transport_dir/pending.json" "$transport_dir/task-journal" "$transport_dir/offline-journal" "$pilot_dir/pending"; do
 		[ ! -e "$path" ] && [ ! -L "$path" ] || die 'Transport transaction pending'
 	done
 	xray_bootstrap_lock bootstrap 1 || die 'Bootstrap busy'
@@ -2326,7 +2464,7 @@ core_update_locks() {
 core_other_transaction() {
 	local path
 	for path in "$core_update_dir/client.armed" "$core_update_dir/client.pending" \
-		"$transport_dir/pending.json" "$transport_dir/task-journal" "$pilot_dir/pending" "$transport_dir/identity-pending"; do
+		"$transport_dir/pending.json" "$transport_dir/task-journal" "$transport_dir/offline-journal" "$pilot_dir/pending" "$transport_dir/identity-pending"; do
 		[ ! -e "$path" ] && [ ! -L "$path" ] || return 0
 	done
 	path="$core_update_dir/boot-trial.phase"
@@ -3855,6 +3993,7 @@ heartbeat_apply_hub_update() (
 	fi
 	if [ -r /etc/openwrt_release ]; then core_mutation_lock || return 0; fi
 	core_pending && return 0
+	[ ! -e "$transport_dir/offline-journal" ] || return 0
 	if heartbeat_set_url_if_changed hub_url "$next_hub_url"; then
 		changed=1
 	fi
@@ -3943,6 +4082,7 @@ transport_confirm_identity() (
 
 transport_retry_identity() (
 	[ -e "$transport_dir/identity-pending" ] || return 0
+	[ ! -e "$transport_dir/offline-journal" ] || return 1
 	xray_bootstrap_lock identity || return 1
 	trap 'xray_bootstrap_unlock' EXIT
 	if [ -r /etc/openwrt_release ]; then core_mutation_lock || return 1; fi
@@ -3964,6 +4104,7 @@ transport_bind_identity() (
 	trap '[ -z "$scratch" ] || rm -f "$scratch"; xray_bootstrap_unlock' EXIT
 	if [ -r /etc/openwrt_release ]; then core_mutation_lock || return 1; fi
 	core_pending && return 1
+	[ ! -e "$transport_dir/offline-journal" ] || return 1
 	trap 'exit 1' INT TERM
 	if [ -e "$transport_dir/identity-pending" ]; then
 		transport_confirm_identity || rc=$?
@@ -4091,6 +4232,11 @@ wan_recover_xray() {
 	(
 	umask 077
 	if [ -r /etc/openwrt_release ]; then core_mutation_lock || return 0; fi
+	if [ "${1:-}" != transport ] && [ -s "$transport_dir/offline-journal" ]; then
+		local recovery_phase
+		read -r _ recovery_phase _ <"$transport_dir/offline-journal" || return 0
+		case "$recovery_phase" in admission|trial|rolled_back) return 0 ;; esac
+	fi
 	core_pending && return 0
 	lock="${TMPDIR:-/tmp}/owrt-remote-xray-recovery"
 	# A stopped procd instance cannot be revived by sending it a signal.
@@ -4237,7 +4383,8 @@ heartbeat_loop() {
 		task_waiting=''
 		if task_waiting="$(OWRT_REMOTE_HEARTBEAT_TASKS=1 send_heartbeat 2>/dev/null)"; then
 			heartbeat_mark_ok
-		elif [ ! -s "$transport_dir/active.json" ] && [ ! -s "$transport_dir/pending.json" ]; then
+		elif [ ! -s "$transport_dir/active.json" ] && [ ! -s "$transport_dir/pending.json" ] &&
+		     [ ! -e "$transport_dir/offline-journal" ]; then
 			heartbeat_self_heal
 		fi
 		if [ -n "$(transport_active_identity)" ]; then
@@ -4245,7 +4392,7 @@ heartbeat_loop() {
 				transport_manager run-task || log 'Transport: task acknowledgement unavailable'
 			elif transport_fallback_enabled; then
 				transport_manager tick >/dev/null 2>&1 || true
-			elif [ -s "$transport_dir/pending.json" ]; then
+			elif [ -s "$transport_dir/pending.json" ] || [ -e "$transport_dir/offline-journal" ]; then
 				transport_manager recover >/dev/null 2>&1 || true
 			fi
 		fi

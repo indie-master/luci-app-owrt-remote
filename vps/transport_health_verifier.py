@@ -32,6 +32,19 @@ class Verifier:
     def __init__(self):
         self.next_check = {}
 
+    def transaction(self, payload, authorization):
+        router_id = payload.get("id")
+        if not isinstance(router_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", router_id):
+            raise ValueError
+        try:
+            read_router(router_id, authorization)
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorname", "") != "SQLITE_READONLY_ROLLBACK":
+                raise
+            # The scoped writer can recover a hot SQLite journal after a crash.
+        result = hub.unified_xray_request("transport.offline", payload=dict(payload, authorization=authorization))
+        return 200, result
+
     def check(self, payload, authorization):
         if not isinstance(payload, dict) or set(payload) != {"id", "profile"}:
             raise ValueError
@@ -110,7 +123,13 @@ class Handler(BaseHTTPRequestHandler):
             raw = self.rfile.read(int(length[0]))
             if len(raw) != int(length[0]):
                 raise ValueError
-            status, result = self.server.verifier.check(json.loads(raw, object_pairs_hook=unique_fields), auth[0])
+            payload = json.loads(raw, object_pairs_hook=unique_fields)
+            if isinstance(payload, dict) and "operation" in payload:
+                if "authorization" in payload:
+                    raise ValueError
+                status, result = self.server.verifier.transaction(payload, auth[0])
+            else:
+                status, result = self.server.verifier.check(payload, auth[0])
         except PermissionError:
             status, result = 403, {"ok": False}
         except (ValueError, TypeError, KeyError, RecursionError, RuntimeError, OSError, sqlite3.Error):

@@ -3549,6 +3549,11 @@ def init_db(conn):
         conn.execute("""create table if not exists transport_router_receipt (
             router_id text not null, task_id text not null, target text not null, state text not null,
             primary key(router_id, task_id))""")
+        conn.execute("""create table if not exists transport_offline_trial (
+            router_id text primary key, trial text not null, stamp integer not null,
+            identity text not null, boot text not null, deadline real not null,
+            state text not null, source text not null, target text not null,
+            source_ports text not null, target_ports text not null)""")
         conn.execute("""create table if not exists router_core_task (
             request_id text primary key, router_id text not null, action text not null,
             version text, channel text, digest text, state text not null,
@@ -4500,7 +4505,7 @@ def check_core_task_router(conn, router_id, *, status=None):
                             (router_id,)).fetchone()
     if not identity or not identity["active_hash"]:
         raise ValueError("Individual router identity required")
-    if conn.execute("""select 1 from transport_router_task where router_id=?
+    if offline_transport_busy(conn, router_id) or conn.execute("""select 1 from transport_router_task where router_id=?
                       and state in ('queued','running')""", (router_id,)).fetchone():
         raise ValueError("Router transport task pending")
     if status is None:
@@ -5029,6 +5034,8 @@ def transport_target(target):
 
 
 def queue_transport_task(conn, router_id, action, slot, target):
+    if offline_transport_busy(conn, router_id):
+        raise ValueError("Autonomous router transport trial pending")
     if core_task_pending(conn, router_id) or core_campaign_reserved(conn, router_id):
         raise ValueError("Wait for the router core task to finish")
     if action not in {"stage", "probe", "activate", "rollback"} or slot not in {"0", "1", "2", "enrollment"}:
@@ -5059,6 +5066,10 @@ def queue_transport_task(conn, router_id, action, slot, target):
 
 
 def claim_transport_task(conn, router_id):
+    if not conn.in_transaction:
+        conn.execute("begin immediate")
+    if offline_transport_busy(conn, router_id):
+        return None
     conn.execute("""update transport_router_task set state='running', updated_at=?
         where router_id=? and state='queued' and target is not null""", (now_ts(), router_id))
     row = conn.execute("""select task_id,action,slot,target from transport_router_task
@@ -5095,21 +5106,182 @@ def acknowledge_transport_task(conn, router_id, task_id, target, succeeded):
                  (router_id, task_id, target_json, state))
 
 
-def probe_transport_channels(ports):
-    started = time.monotonic()
+def transport_luci_reachable(port, timeout=2):
     try:
-        with closing(http.client.HTTPConnection("127.0.0.1", ports[0], timeout=2)) as luci:
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)) as luci:
             luci.request("GET", "/cgi-bin/luci/")
             with luci.getresponse() as response:
-                if response.status not in {200, 301, 302, 303, 307, 308, 401, 403}:
-                    return None
-        with socket.create_connection(("127.0.0.1", ports[1]), timeout=2) as ssh:
-            with ssh.makefile("rb") as stream:
-                if not stream.readline(255).startswith(b"SSH-"):
-                    return None
+                return response.status in {200, 301, 302, 303, 307, 308, 401, 403}
     except (OSError, http.client.HTTPException):
-        return None
-    return round(1000 * (time.monotonic() - started))
+        return False
+
+
+def transport_ssh_reachable(port, timeout=2):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as ssh:
+            with ssh.makefile("rb") as stream:
+                return stream.readline(255).startswith(b"SSH-")
+    except OSError:
+        return False
+
+
+def probe_transport_channels(ports, timeout=2):
+    started = time.monotonic()
+    if transport_luci_reachable(ports[0], timeout) and transport_ssh_reachable(ports[1], timeout):
+        return round(1000 * (time.monotonic() - started))
+    return None
+
+
+OFFLINE_TRIAL_TTL = 75
+
+
+def offline_transport_boot():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def offline_transport_busy(conn, router_id=None):
+    if not conn.execute("select 1 from sqlite_master where type='table' and name='transport_offline_trial'").fetchone():
+        return False
+    return conn.execute("""select 1 from transport_offline_trial
+        where (? is null or router_id=?) and (state='committed' or
+            (state='authorized' and boot=? and deadline>?)) limit 1""",
+        (router_id, router_id, offline_transport_boot(), time.monotonic())).fetchone() is not None
+
+
+@contextmanager
+def offline_transport_db(path):
+    # The adapter's helper runs as the owner of the HUB DB. It does not
+    # initialize state or require a running HUB process.
+    uri = path.absolute().as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("pragma trusted_schema=OFF")
+        conn.execute("pragma synchronous=FULL")
+        with conn:
+            conn.execute("begin immediate")
+            yield conn
+
+
+def offline_port_idle(port, *, luci=False):
+    # Silence or a partial response can be a previously serving peer. Only
+    # accept an empty, closed channel before admitting a new trial.
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1) as channel:
+            if luci:
+                channel.sendall(b"GET /cgi-bin/luci/ HTTP/1.0\r\n\r\n")
+            return channel.recv(1) == b""
+    except (ConnectionRefusedError, ConnectionResetError, BrokenPipeError):
+        return True
+    except OSError:
+        return False
+
+
+def offline_transport_transaction(conn, payload, portals):
+    operation = payload.get("operation")
+    fields = {"id", "authorization", "operation", "trial"}
+    if operation == "authorize":
+        fields |= {"source", "profile"}
+    if operation not in ("authorize", "commit", "rollback", "finish") or set(payload) != fields:
+        raise ValueError("Invalid offline operation")
+    router_id, trial = payload["id"], payload["trial"]
+    if (not isinstance(router_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", router_id)
+            or not isinstance(trial, str) or not re.fullmatch(r"[1-9][0-9]{9,10}-[0-9a-f]{32}", trial)):
+        raise ValueError("Invalid offline trial")
+    if not transport_identity(conn, router_id, payload["authorization"])[0]:
+        raise PermissionError
+    identity = conn.execute("select active_hash from transport_router_identity where router_id=?",
+                            (router_id,)).fetchone()[0]
+    router = get_active_router(conn, router_id)
+    previous = conn.execute("select * from transport_offline_trial where router_id=?", (router_id,)).fetchone()
+    stamp = int(trial.split("-")[0])
+    boot = offline_transport_boot()
+    live = previous and previous["boot"] == boot and time.monotonic() < previous["deadline"]
+    active = transport_target(json.loads(router["transport_active_ref"] or "null"))
+    active_ports = json.dumps([router["transport_luci_port"], router["transport_ssh_port"]])
+
+    if operation == "rollback" and (not previous or previous["trial"] != trial):
+        # Cancel a delayed authorize without overwriting a current receipt.
+        if (abs(now_ts() - stamp) <= OFFLINE_TRIAL_TTL and (not previous or stamp > previous["stamp"])
+                and not offline_transport_busy(conn, router_id)):
+            conn.execute("""insert or replace into transport_offline_trial values
+                (?,?,?,?,?,?,?,?,?,?,?)""", (router_id, trial, stamp, identity, boot, 0,
+                "rolled_back", active, active, active_ports, active_ports))
+        return {"trial": trial, "state": "rolled_back"}
+    if operation != "authorize" and (not previous or previous["trial"] != trial or previous["identity"] != identity):
+        raise ValueError("Unknown offline trial")
+
+    def set_active(target, ports):
+        conn.execute("""update routers set transport_luci_port=?, transport_ssh_port=?,
+                     transport_active_ref=? where id=?""", (*ports, "" if target == "null" else target, router_id))
+
+    def set_state(state):
+        conn.execute("update transport_offline_trial set state=? where router_id=?", (state, router_id))
+        return {"trial": trial, "state": state}
+
+    if operation == "rollback":
+        if previous["state"] == "finished":
+            raise ValueError("Offline trial already finalized")
+        if previous["state"] == "committed":
+            if active != previous["target"] or active_ports != previous["target_ports"]:
+                raise ValueError("Offline target changed")
+            set_active(previous["source"], json.loads(previous["source_ports"]))
+        return set_state("rolled_back")
+    if operation == "finish":
+        if previous["state"] == "finished":
+            return {"trial": trial, "state": "finished"}
+        if previous["state"] != "committed" or active != previous["target"] or active_ports != previous["target_ports"]:
+            raise ValueError("Offline trial is not committed")
+        return set_state("finished")
+    if operation == "commit" and previous["state"] in ("committed", "finished"):
+        if active != previous["target"] or active_ports != previous["target_ports"]:
+            raise ValueError("Offline target changed")
+        return {"trial": trial, "state": previous["state"]}
+
+    policy = validate_transport_policy(json.loads(router["transport_policy"] or "null"))
+    if (not policy or not policy["enabled"] or router["vps_transport"] != "ws" or router["vps_allow_legacy"]
+            or core_task_pending(conn, router_id) or core_campaign_reserved(conn, router_id)
+            or conn.execute("select 1 from transport_router_task where router_id=? and state in ('queued','running')",
+                            (router_id,)).fetchone()):
+        raise ValueError("Autonomous switching is unavailable")
+    if operation == "authorize":
+        target = transport_target(payload["profile"])
+        source = transport_target(payload["source"])
+        if target in ("null", source) or source != active or abs(now_ts() - stamp) > OFFLINE_TRIAL_TTL:
+            raise ValueError("Invalid offline source or target")
+        if previous and previous["trial"] == trial:
+            if (not live or previous["state"] != "authorized" or previous["identity"] != identity
+                    or (source, target) != (previous["source"], previous["target"])
+                    or portals(payload["profile"]) != json.loads(previous["target_ports"])):
+                raise ValueError("Invalid offline authorization retry")
+            return {"trial": trial, "state": "authorized"}
+        if previous and (stamp <= previous["stamp"] or offline_transport_busy(conn, router_id)):
+            raise ValueError("Another offline trial is pending or newer")
+        source_portals = portals(payload["source"])
+        target_portals = portals(payload["profile"])
+        source_latency = probe_transport_channels(source_portals, timeout=1)
+        if (set(source_portals) & set(target_portals)
+                or (source_latency is not None and source_latency < policy["critical_latency_ms"])
+                or not offline_port_idle(target_portals[0], luci=True)
+                or not offline_port_idle(target_portals[1])
+                or portals(payload["profile"]) != target_portals):
+            raise ValueError("Offline source is healthy or target channels are already in use")
+        conn.execute("""insert or replace into transport_offline_trial values
+            (?,?,?,?,?,?,?,?,?,?,?)""", (router_id, trial, stamp, identity, boot,
+            time.monotonic() + OFFLINE_TRIAL_TTL, "authorized", source, target, active_ports, json.dumps(target_portals)))
+        return {"trial": trial, "state": "authorized"}
+
+    if (not live or previous["state"] != "authorized" or active != previous["source"]
+            or active_ports != previous["source_ports"]):
+        raise ValueError("Offline authorization expired or source changed")
+    target = json.loads(previous["target"])
+    ports = portals(target)
+    latency = probe_transport_channels(ports, timeout=1)
+    if (latency is None or latency >= policy["critical_latency_ms"]
+            or ports != json.loads(previous["target_ports"]) or portals(target) != ports
+            or time.monotonic() >= previous["deadline"]):
+        raise ValueError("Offline trial channels did not pass")
+    set_active(previous["target"], ports)
+    return set_state("committed")
 
 
 def reported_rollback_target(row):
@@ -5651,7 +5823,7 @@ def unified_xray_request(op, **payload):
         raise ValueError("Invalid Xray request size")
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
-            channel.settimeout(8 if op == "transport.health_portals" else 180 if op in {
+            channel.settimeout(8 if op in {"transport.health_portals", "transport.offline"} else 180 if op in {
                 "transport.publish", "transport.activate", "transport.disable", "transport.rollback",
                 "transport.assign", "transport.unassign", "transport.tls_rotate", "transport.tls_rollback", "transport.tls_acme",
             } else 80)
@@ -5755,6 +5927,7 @@ def unified_router_edit(conn, router_id, payload, *, create=False):
         conn.execute("delete from transport_router_identity where router_id=?", (router_id,))
         conn.execute("delete from transport_router_task where router_id=?", (router_id,))
         conn.execute("delete from transport_router_receipt where router_id=?", (router_id,))
+        conn.execute("delete from transport_offline_trial where router_id=?", (router_id,))
         values.update(vless_uuid=str(uuid.uuid4()), ssh_vless_uuid=str(uuid.uuid4()),
                       vless_encryption="none", vless_decryption="none")
     row = upsert_router(conn, values, commit=False)
@@ -20878,6 +21051,8 @@ exit 127
                             or (operation in {"assign", "unassign"} and core_campaign_in_flight(conn))):
                         self.send_json(409, {"ok": False, "error": "Fleet core campaign is using router transports"})
                         return
+                    if offline_transport_busy(conn, router_id):
+                        raise ValueError("Autonomous router transport trial pending")
                     if core_task_pending(conn, router_id):
                         raise ValueError("Wait for the router core task to finish")
                     if operation == "identity":
@@ -20936,6 +21111,10 @@ exit 127
             self.send_json(400, {"ok": False, "error": "Transport operation rejected"})
 
     def agent_transport_probe(self, conn, router_id, profile, *, activate, max_latency=None):
+        if activate and not conn.in_transaction:
+            conn.execute("begin immediate")
+        if offline_transport_busy(conn, router_id):
+            raise ValueError("Autonomous router transport trial pending")
         if activate and (core_task_pending(conn, router_id) or core_campaign_reserved(conn, router_id)):
             raise ValueError("Wait for the router core task to finish")
         row = get_active_router(conn, router_id)
@@ -21528,7 +21707,7 @@ exit 127
                     if identity and https:
                         conn.execute("begin immediate")
                         authorized, _ = transport_identity(conn, router_id, self.headers.get("Authorization", ""),
-                                                           promote=True)
+                                                           promote=not offline_transport_busy(conn, router_id))
                         conn.commit()
                         self.send_json(200, {"ok": True, "identity_accepted": authorized})
                         return
@@ -21579,7 +21758,8 @@ exit 127
                         bound = False
                         if router_id == payload.get("id"):
                             auth = self.headers.get("Authorization", "") if self.request_scheme() == "https" else ""
-                            authorized, bound = transport_identity(conn, router_id, auth, promote=True)
+                            authorized, bound = transport_identity(
+                                conn, router_id, auth, promote=not offline_transport_busy(conn, router_id))
                         if router_id != payload.get("id") or (not authorized and (bound or not shared)):
                             self.send_json(401, {"ok": False, "error": "bad router credential"})
                             return

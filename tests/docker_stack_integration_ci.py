@@ -1,12 +1,14 @@
 """Real unified-stack checks restricted to disposable GitHub-hosted runners."""
 import argparse
 import contextlib
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 import io
 import json
 import os
 import re
+import secrets
 from pathlib import Path
 import signal
 import socket
@@ -154,6 +156,10 @@ def fixture(root, mode, project, hub_image, nginx, xray, backend="external_reado
     module = STREAM_MODULE if "--with-stream=dynamic" in result.stderr else ""
     if mode == "standalone":
         config["RO_NGINX_STREAM_MODULE"] = module
+        if backend == "unified_adapter":
+            root.chmod(0o711)  # The adapter's unprivileged writer must reach the private DB.
+            verifier, = choose_ports(1)
+            config["RO_VERIFIER_PORT"] = str(verifier)
     plan = stack_plan(config)
     internal = render_internal(plan)
     if internal:
@@ -1340,6 +1346,76 @@ def profile_switch_client(stack, project, label, profile, credentials, reverse_t
             docker("rm", "-f", name)
 
 
+def offline_stack_switch(stack, project, target, reserve):
+    """Use the real TLS ingress, Verifier peer and host adapter with HUB stopped."""
+    token = secrets.token_urlsafe(32)
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    hub_check(project, f"identity = {digest!r}\n" + """
+with check('offline-transport', 'install-fixture-policy'):
+    policy = dict(enabled=True, loss_seconds=60, critical_latency_ms=1500, failed_percent=50,
+                  primary_stable_seconds=180, cooldown_seconds=120, heartbeat_seconds=30)
+    with hub['connect']() as db:
+        db.execute('update routers set transport_policy=? where id=?', (json.dumps(policy), 'ci-router'))
+        db.execute('update transport_router_identity set active_hash=?, pending_hash=null where router_id=?',
+                   (identity, 'ci-router'))
+""")
+    release = json.loads(stack.journal.read_text())["current"]
+    owned = stack.inspect(release)["hub"]["Id"]
+    public = stack.plan["public"]
+    ca = stack.path.parent / "tls" / "fullchain.pem"
+    trial = f"{int(time.time())}-{uuid.uuid4().hex}"
+
+    def request(operation=None, **fields):
+        data = dict(id="ci-router", **fields)
+        if operation is not None:
+            data.update(operation=operation, trial=trial)
+        result = m.call("curl", "--silent", "--show-error", "--noproxy", "*", "--max-time", "10",
+                        "--cacert", str(ca), "--resolve", f"{HUB}:{public}:127.0.0.1",
+                        "--header", "Authorization: Bearer " + token,
+                        "--header", "Content-Type: application/json", "--data-binary", json.dumps(data),
+                        "--write-out", "\n%{http_code}",
+                        f"https://{HUB}:{public}/api/transport-health/v1/check", check=False)
+        if result.returncode:
+            return 0, {}
+        body, status = result.stdout.rsplit("\n", 1)
+        return int(status), json.loads(body)
+
+    docker("stop", owned)
+    try:
+        assert stack.inspect(release)["hub"]["State"]["Status"] == "exited"
+        status, result = request(profile=None)
+        assert status == 200 and result["reachable"] is False
+        assert request("authorize", source=None, profile=target) == (200, {
+            "ok": True, "trial": trial, "state": "authorized"})
+        assert request("commit")[0] == 409
+        with reserve():
+            deadline = time.monotonic() + 40
+            while time.monotonic() < deadline:
+                status, result = request("commit")
+                if status == 200 and result["state"] == "committed":
+                    break
+                time.sleep(1)
+            else:
+                raise TimeoutError("Verifier did not commit the working reverse channels")
+            assert request("commit")[1]["state"] == "committed"
+            assert request("finish")[1]["state"] == "finished"
+            docker("start", owned)
+            assert m.health(stack.plan["hub"])
+            hub_check(project, f"target = {target!r}\n" + """
+with check('offline-transport', 'hub-recovered-with-reserve'):
+    with hub['connect']() as db:
+        row = hub['get_active_router'](db, 'ci-router')
+        ports = [hub['router_channel_port'](row), hub['router_channel_port'](row, ssh=True)]
+        assert json.loads(row['transport_active_ref']) == target
+        assert hub['probe_transport_channels'](ports) is not None
+        assert not hub['offline_transport_busy'](db, 'ci-router')
+""")
+    finally:
+        if stack.inspect(release)["hub"]["State"]["Status"] != "running":
+            docker("start", owned)
+
+
+
 def test_profile_switch(stack, project, profile_id):
     from unified_xray_state import assignment_tag
 
@@ -1397,12 +1473,25 @@ with check('profile-switch', 'activate-after-channel-proof'):
             targets.append(server.server_address[1])
         resources.enter_context(adapter_process(stack))
         tags = [assignment_tag(assignment, index) for index in range(2)]
-        with profile_switch_client(stack, project, "candidate", entry["profile"], assignment["clients"],
-                                   tags, assignment["ports"], targets):
-            select({"profile_id": profile_id, "revision": 1, "assignment_id": assignment_id(assignment)})
-        with profile_switch_client(stack, project, "enrollment", enrollment, current["clients"],
-                                   ["reverse-ci-router", "reverse-ci-router-ssh"], current["ports"], targets):
+        target = {"profile_id": profile_id, "revision": 1, "assignment_id": assignment_id(assignment)}
+
+        def reserve_profile():
+            return profile_switch_client(stack, project, "candidate", entry["profile"], assignment["clients"],
+                                         tags, assignment["ports"], targets)
+
+        def enrollment_profile():
+            return profile_switch_client(stack, project, "enrollment", enrollment, current["clients"],
+                                         ["reverse-ci-router", "reverse-ci-router-ssh"], current["ports"], targets)
+
+        with reserve_profile():
+            select(target)
+        with enrollment_profile():
             select(None)
+        if "verifier" in stack.plan and profile_id == "lifecycle-wss":
+            with adapter_check("offline-transport", "verify-and-reconcile"):
+                offline_stack_switch(stack, project, target, reserve_profile)
+            with enrollment_profile():
+                select(None)
 
 
 def test_profile_lifecycle(env, config, project, backend_port, transport="wss", target_port=None):
@@ -1723,6 +1812,8 @@ def main():
                 expected = {"hub": True, "xray": True}
                 if mode != "external-only":
                     expected["nginx"] = True
+                if "verifier" in plan:
+                    expected["verifier"] = True
                 assert json.loads(cli(env, "status")) == expected
                 profile_routes = {}
                 if backend == "unified_adapter":

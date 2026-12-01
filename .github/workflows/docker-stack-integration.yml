@@ -19,6 +19,7 @@ on:
       - 'tests/test_unified_core_manager.py'
       - 'tests/test_openwrt_transport_pilot.py'
       - 'tests/test_transport_manager_agent.py'
+      - 'tests/test_offline_transport.py'
       - 'tests/test_secure_certificate_import.py'
       - 'tests/test_web_ui_javascript.py'
       - 'tests/openwrt_transport_lifecycle_fixture.sh'
@@ -58,6 +59,7 @@ jobs:
           sh -n tests/openwrt_transport_lifecycle_fixture.sh
           python3 -m unittest discover -s tests -p test_transport_manager_agent.py
           python3 -m unittest discover -s tests -p test_transport_health_verifier.py
+          python3 -m unittest discover -s tests -p test_offline_transport.py
           python3 -m unittest discover -s tests -p test_secure_certificate_import.py
           python3 -m unittest discover -s tests -p test_web_ui_javascript.py
           sudo env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_unified_xray_adapter.py
@@ -132,6 +134,15 @@ jobs:
             test "$version" = "$RO_CI_CORE_CANDIDATE_VERSION"
             echo "RO_CI_CORE_CANDIDATE_IMAGE=$candidate" >> "$GITHUB_ENV"
           fi
+      - name: Exercise autonomous fallback with HUB stopped
+        if: matrix.mode == 'standalone' && matrix.backend == 'unified_adapter'
+        run: |
+          set -euo pipefail
+          fixture=$(mktemp -d "$RUNNER_TEMP/ro-offline-transport.XXXXXXXX")
+          container=$(docker create --network=none "ghcr.io/xtls/xray-core@$RO_CI_XRAY_DIGEST")
+          trap 'docker rm "$container" >/dev/null; rm -rf "$fixture"' EXIT
+          docker cp "$container:/usr/local/bin/xray" "$fixture/xray"
+          RO_TEST_XRAY="$fixture/xray" python3 -m unittest discover -s tests -p test_offline_transport.py -v
       - name: Run the real stack and isolated ingress fixture
         env:
           RO_CI_MODE: ${{ matrix.mode }}

@@ -1,5 +1,6 @@
 """Opt-in Xray control service for one root-configured unified Compose stack."""
 
+from contextlib import closing
 import http.client
 import json
 import os
@@ -39,6 +40,7 @@ OPERATIONS = {
     "restart": {frozenset()},
     "rollback": {frozenset({"transaction"})},
     "transport.recover": {frozenset()},
+    "transport.offline": {frozenset({"payload"})},
     "transport.health_portals": {frozenset({"router_id", "profile"})},
     **{op: {frozenset(fields)} for op, fields in transport_catalog.OPERATIONS.items()},
 }
@@ -125,9 +127,11 @@ class Adapter:
         allowed = (release, pending["target"]) if pending else (release,)
         m.require(any(item["config"] == stack.config for item in allowed), "Active stack env changed")
         records = stack.inspect(*allowed)
-        hub = records["hub"]
-        m.require(hub["HostConfig"].get("PidMode", "") in {"", "private"},
-                  "HUB requires a private PID namespace")
+        hub = records.get("hub")
+        m.require(hub is not None or "verifier" in records, "Stack API peers unavailable")
+        if hub is not None:
+            m.require(hub["HostConfig"].get("PidMode", "") in {"", "private"},
+                      "HUB requires a private PID namespace")
         return stack, release, records
 
     @staticmethod
@@ -294,6 +298,55 @@ class Adapter:
                      for arg in ("--tmpfs", path + ":" + options)),
                    *mounts, image or release["images"]["xray"], "run", "-test", "-config", "/etc/xray/owrt-remote.json")
 
+    def require_offline_idle(self, stack):
+        if "verifier" not in stack.plan:
+            return
+        db = stack.state / "hub.db"
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
+            if not conn.execute("select 1 from sqlite_master where name='transport_offline_trial'").fetchone():
+                return  # Pre-existing database before the HUB creates the table.
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            m.require(not conn.execute("""select 1 from transport_offline_trial where state='committed'
+                      or (state='authorized' and boot=? and deadline>?) limit 1""",
+                      (boot, time.monotonic())).fetchone(), "Autonomous router transport trial pending")
+
+    def offline(self, stack, release, records, payload):
+        from offline_transport import run
+
+        m.require("verifier" in stack.plan and isinstance(payload, dict), "Offline transport is disabled")
+        router_id = payload.get("id")
+        m.require(isinstance(router_id, str) and ROUTER_ID.fullmatch(router_id), "Invalid router ID")
+
+        runtime = None
+
+        def portals(profile):
+            nonlocal runtime
+            m.require(not stack.xray_hold(), "Transport operations are held")
+            transport_catalog.validate_request("transport.router_portals", {"router_id": router_id, "profile": profile})
+            if runtime is None:
+                container = self.owned_xray(stack, release, records["xray"])
+                state = XrayState(stack)
+                record = state.load()
+                stack.verify_release(release)
+                from unified_core_manager import load_record
+                core = load_record(stack)
+                m.require(not record["pending"] and not record.get("profile_pending") and
+                          not core["pending"] and core.get("core_stopped") is None and
+                          records["xray"]["State"]["Status"] == "running",
+                          "Reverse-channel inspection is unavailable")
+                runtime = Runtime(self, stack, release, state, container, docker)
+            if profile is not None:
+                assignments = transport_catalog.handle(self, stack, release, runtime.state, "transport.router_profiles",
+                                                       {"router_id": router_id}, runtime=runtime)["profiles"]
+                m.require(any(all(item.get(key) == value for key, value in profile.items())
+                              for item in assignments), "Profile assignment changed")
+            ports = runtime.router_portals(router_id, profile)["ports"]
+            m.require(not stack.xray_hold(), "Transport operations are held")
+            return ports
+
+        stack.state_permissions()
+        return run(stack.state, payload, portals, m.HUB_UID, m.HUB_GID, lock=m.inherited_lock())
+
     def handle(self, stack, release, records, request):
         op, args = parameters(request)
         container = self.owned_xray(stack, release, records["xray"])
@@ -432,14 +485,15 @@ class Adapter:
                 return
             stack, release, records = self.open_project(allow_core_pending=True)
             service = "hub"
-            if not peer_is_hub(pid, uid, gid, records["hub"]):
+            if "hub" not in records or not peer_is_hub(pid, uid, gid, records["hub"]):
                 if "verifier" not in records or not peer_is_hub(pid, uid, gid, records["verifier"]):
                     return
                 service = "verifier"
             authenticated = True
             request = read_request(channel)
             op, args = parameters(request)
-            if service == "verifier" and op != "transport.health_portals":
+            if (service == "verifier" and op not in {"transport.health_portals", "transport.offline"}
+                    or service == "hub" and op == "transport.offline"):
                 raise m.Blocked("Verifier operation denied")
             if op == "core.job":
                 from core_job_runner import missing_unified_job, settle_unified_job, unified_job_status
@@ -467,10 +521,16 @@ class Adapter:
                 result = self.core_info(stack, release, records)
             else:
                 with m.deployment_lock():
-                    stack, release, records = self.open_project(allow_core_pending=op == "core.start")
+                    stack, release, records = self.open_project(allow_core_pending=op in {"core.start", "transport.offline"})
                     if service not in records or not peer_is_hub(pid, uid, gid, records[service]):
                         return
-                    if op == "core.start":
+                    if op in {"core.start", "apply_config", "restart", "transport.publish", "transport.activate",
+                              "transport.disable", "transport.rollback", "transport.assign", "transport.unassign",
+                              "transport.tls_rotate", "transport.tls_rollback"}:
+                        self.require_offline_idle(stack)
+                    if op == "transport.offline":
+                        result = self.offline(stack, release, records, args["payload"])
+                    elif op == "core.start":
                         from core_job_runner import queue_unified
                         result = queue_unified(self, stack, args)
                     else:
