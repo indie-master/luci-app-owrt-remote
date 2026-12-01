@@ -5139,13 +5139,13 @@ def offline_transport_boot():
     return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
 
-def offline_transport_busy(conn, router_id=None):
+def offline_transport_busy(conn, router_id=None, *, boot=None):
     if not conn.execute("select 1 from sqlite_master where type='table' and name='transport_offline_trial'").fetchone():
         return False
     return conn.execute("""select 1 from transport_offline_trial
         where (? is null or router_id=?) and (state='committed' or
             (state='authorized' and boot=? and deadline>?)) limit 1""",
-        (router_id, router_id, offline_transport_boot(), time.monotonic())).fetchone() is not None
+        (router_id, router_id, boot or offline_transport_boot(), time.monotonic())).fetchone() is not None
 
 
 @contextmanager
@@ -5176,7 +5176,7 @@ def offline_port_idle(port, *, luci=False):
         return False
 
 
-def offline_transport_transaction(conn, payload, portals):
+def offline_transport_transaction(conn, payload, portals, *, boot=None):
     operation = payload.get("operation")
     fields = {"id", "authorization", "operation", "trial"}
     if operation == "authorize":
@@ -5194,7 +5194,7 @@ def offline_transport_transaction(conn, payload, portals):
     router = get_active_router(conn, router_id)
     previous = conn.execute("select * from transport_offline_trial where router_id=?", (router_id,)).fetchone()
     stamp = int(trial.split("-")[0])
-    boot = offline_transport_boot()
+    boot = boot or offline_transport_boot()
     live = previous and previous["boot"] == boot and time.monotonic() < previous["deadline"]
     active = transport_target(json.loads(router["transport_active_ref"] or "null"))
     active_ports = json.dumps([router["transport_luci_port"], router["transport_ssh_port"]])
@@ -5202,7 +5202,7 @@ def offline_transport_transaction(conn, payload, portals):
     if operation == "rollback" and (not previous or previous["trial"] != trial):
         # Cancel a delayed authorize without overwriting a current receipt.
         if (abs(now_ts() - stamp) <= OFFLINE_TRIAL_TTL and (not previous or stamp > previous["stamp"])
-                and not offline_transport_busy(conn, router_id)):
+                and not offline_transport_busy(conn, router_id, boot=boot)):
             conn.execute("""insert or replace into transport_offline_trial values
                 (?,?,?,?,?,?,?,?,?,?,?)""", (router_id, trial, stamp, identity, boot, 0,
                 "rolled_back", active, active, active_ports, active_ports))
@@ -5254,7 +5254,7 @@ def offline_transport_transaction(conn, payload, portals):
                     or portals(payload["profile"]) != json.loads(previous["target_ports"])):
                 raise ValueError("Invalid offline authorization retry")
             return {"trial": trial, "state": "authorized"}
-        if previous and (stamp <= previous["stamp"] or offline_transport_busy(conn, router_id)):
+        if previous and (stamp <= previous["stamp"] or offline_transport_busy(conn, router_id, boot=boot)):
             raise ValueError("Another offline trial is pending or newer")
         source_portals = portals(payload["source"])
         target_portals = portals(payload["profile"])

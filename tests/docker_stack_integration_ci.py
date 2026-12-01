@@ -157,7 +157,6 @@ def fixture(root, mode, project, hub_image, nginx, xray, backend="external_reado
     if mode == "standalone":
         config["RO_NGINX_STREAM_MODULE"] = module
         if backend == "unified_adapter":
-            root.chmod(0o711)  # The adapter's unprivileged writer must reach the private DB.
             verifier, = choose_ports(1)
             config["RO_VERIFIER_PORT"] = str(verifier)
     plan = stack_plan(config)

@@ -1,5 +1,6 @@
 """Run the scoped SQLite transaction as the HUB user, under the adapter lock."""
 
+import encodings.idna  # socket.getaddrinfo imports this codec even for numeric hosts.
 from importlib import import_module
 import json
 import os
@@ -31,9 +32,8 @@ def run(state, payload, portals, uid, gid, *, lock=()):
     with parent, child:
         parent.settimeout(8)
         with subprocess.Popen(
-                [sys.executable, "-I", str(Path(__file__).resolve()), str(child.fileno())],
-                pass_fds=(child.fileno(), *lock), user=uid, group=gid,
-                extra_groups=[] if os.geteuid() == 0 else None,
+                [sys.executable, "-I", str(Path(__file__).resolve()), str(child.fileno()), str(uid), str(gid)],
+                pass_fds=(child.fileno(), *lock),
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 cwd=state, umask=0o077) as process:
             child.close()
@@ -52,14 +52,33 @@ def run(state, payload, portals, uid, gid, *, lock=()):
                     raise RuntimeError("Offline transport transaction rejected")
                 return response
             finally:
-                if process.poll() is None:
-                    process.kill()
+                # A child which is waiting for a gate observes EOF and rolls
+                # back. The root adapter needs no signal permission after the
+                # worker drops to the HUB UID.
+                try:
+                    parent.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
 
 def main():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "vps"))
     hub = import_module("owrt-remote-hub")
-    with socket.socket(fileno=int(sys.argv[1])) as channel:
+    boot = hub.offline_transport_boot()
+    fd, uid, gid = map(int, sys.argv[1:])
+    if os.geteuid() == 0:
+        # Stack env directories are private to root. Enter the selected state
+        # directory before dropping all privileges so SQLite can traverse it.
+        if uid == 0 or gid == 0:
+            raise PermissionError("Transport data must use the unprivileged HUB credentials")
+        os.chroot(".")
+        os.chdir("/")
+        os.setgroups([])
+        os.setgid(gid)
+        os.setuid(uid)
+    if (os.geteuid(), os.getegid()) != (uid, gid):
+        raise PermissionError("Transport data credentials differ")
+    with socket.socket(fileno=fd) as channel:
         channel.settimeout(8)
         with channel.makefile("rb") as stream:
             payload = receive(stream)
@@ -69,7 +88,7 @@ def main():
                 return receive(stream)["ports"]
 
             with hub.offline_transport_db(Path("hub.db")) as conn:
-                result = hub.offline_transport_transaction(conn, payload, portals)
+                result = hub.offline_transport_transaction(conn, payload, portals, boot=boot)
             send(channel, result)
 
 

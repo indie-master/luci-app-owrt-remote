@@ -1,6 +1,5 @@
 """Opt-in Xray control service for one root-configured unified Compose stack."""
 
-from contextlib import closing
 import http.client
 import json
 import os
@@ -302,7 +301,7 @@ class Adapter:
         if "verifier" not in stack.plan:
             return
         db = stack.state / "hub.db"
-        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
+        with m.sqlite_read(db) as conn:
             if not conn.execute("select 1 from sqlite_master where name='transport_offline_trial'").fetchone():
                 return  # Pre-existing database before the HUB creates the table.
             boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()

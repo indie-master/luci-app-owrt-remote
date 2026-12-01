@@ -63,7 +63,7 @@ def prepare(stack):
             template = template.replace(" --peer-uid 23088 --allow-xray-restart --allow-xray-apply", "")
             if "verifier" in stack.plan:
                 template = template.replace("CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER",
-                                            "CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID")
+                                            "CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_SYS_CHROOT")
             template = re.sub(r"(?m)^ReadWritePaths=.*$",
                               f"ReadWritePaths={base} /run/router-orchestrator\nReadOnlyPaths={src}", template)
         elif name == WATCHDOG:
