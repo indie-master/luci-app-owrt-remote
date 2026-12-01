@@ -3521,14 +3521,19 @@ def encode_router_notes_entries(entries):
 
 
 @contextmanager
-def connect(db_path=DB_PATH):
+def connect(db_path=DB_PATH, *, existing=False):
     """Own the connection: commit/rollback the transaction, then always close.
 
     SQLite's native context manager handles transactions only; it does not close
     the connection. Keep every DB operation inside this managed context.
     """
-    ensure_state()
-    conn = sqlite3.connect(str(db_path))
+    options = {}
+    if existing:
+        db_path = Path(db_path).absolute().as_uri() + "?mode=rw"
+        options = {"uri": True, "timeout": 0.25}
+    else:
+        ensure_state()
+    conn = sqlite3.connect(str(db_path), **options)
     try:
         conn.row_factory = sqlite3.Row
         with conn:
@@ -5152,14 +5157,11 @@ def offline_transport_busy(conn, router_id=None, *, boot=None):
 def offline_transport_db(path):
     # The adapter's helper runs as the owner of the HUB DB. It does not
     # initialize state or require a running HUB process.
-    uri = path.absolute().as_uri() + "?mode=rw"
-    with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as conn:
-        conn.row_factory = sqlite3.Row
+    with connect(path, existing=True) as conn:
         conn.execute("pragma trusted_schema=OFF")
         conn.execute("pragma synchronous=FULL")
-        with conn:
-            conn.execute("begin immediate")
-            yield conn
+        conn.execute("begin immediate")
+        yield conn
 
 
 def offline_port_idle(port, *, luci=False):

@@ -59,8 +59,13 @@ class TransactionTest(unittest.TestCase):
         self.addCleanup(patch.stopall)
         patch.multiple(hub, DOCKER_RUNTIME=True, STATE_DIR=self.root).start()
         patch.dict(os.environ, OWRT_REMOTE_XRAY_CONTROL_BACKEND="unified_adapter").start()
-        self.primary = [30101, 30102]
-        self.reserve = [30103, 30104]
+        ports = []
+        for _ in range(4):
+            channel = socket.socket()
+            self.addCleanup(channel.close)
+            channel.bind(("127.0.0.1", 0))
+            ports.append(channel.getsockname()[1])
+        self.primary, self.reserve = ports[:2], ports[2:]
         self.trial = f"{int(time.time())}-{'1' * 32}"
         init_state(self.database, PRIMARY, self.primary)
 
