@@ -203,6 +203,29 @@ esac
                     self.assertEqual((root / "running.json").read_text(), expected)
             self.assertIn(" rolled_back ", (root / "offline-journal").read_text())
 
+    def test_manual_pilot_respects_transport_lock_and_offline_journal(self):
+        function = AGENT.split("\ncore_guarded_pilot()", 1)[1].split("\ncore_mutation_lock()", 1)[0]
+        code = "core_guarded_pilot()" + function + r'''
+transport_dir="$1"
+xray_bootstrap_lock() { [ "$1" = transport ] && [ "$AVAILABLE" = yes ]; }
+xray_bootstrap_unlock() { touch "$transport_dir/unlocked"; }
+core_mutation_lock() { :; }
+core_pending() { return 1; }
+pilot_start() { touch "$transport_dir/pilot-started"; }
+core_guarded_pilot
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertNotEqual(self.shell(code, root, AVAILABLE="no").returncode, 0)
+            self.assertFalse((root / "pilot-started").exists())
+            (root / "offline-journal").touch()
+            self.assertNotEqual(self.shell(code, root, AVAILABLE="yes").returncode, 0)
+            self.assertTrue((root / "unlocked").exists())
+            self.assertFalse((root / "pilot-started").exists())
+            (root / "offline-journal").unlink()
+            self.assertEqual(self.shell(code, root, AVAILABLE="yes").returncode, 0)
+            self.assertTrue((root / "pilot-started").exists())
+
     def test_agent_reports_effective_fallback_policy_and_allowlisted_reason(self):
         functions = AGENT.split("transport_threshold() {", 1)[1].split("\ntransport_tick()", 1)[0]
         code = r'''

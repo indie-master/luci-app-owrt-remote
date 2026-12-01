@@ -3521,8 +3521,11 @@ core_worker() (
 )
 
 core_guarded_pilot() (
+	xray_bootstrap_lock transport || return 1
+	trap 'xray_bootstrap_unlock' EXIT
 	if [ -r /etc/openwrt_release ]; then core_mutation_lock || return 1; fi
 	core_pending && return 1
+	[ ! -e "$transport_dir/offline-journal" ] || return 1
 	pilot_start
 )
 
@@ -5084,6 +5087,8 @@ case "$cmd" in
 		prepare_xray
 		;;
 	stop-xray)
+		xray_bootstrap_lock transport || exit $?
+		trap 'xray_bootstrap_unlock' EXIT
 		stop_xray
 		;;
 	transport-preflight)
