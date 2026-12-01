@@ -20084,16 +20084,18 @@ exit 127
         if DOCKER_RUNTIME:
             env = os.environ.copy()
             env["TERM"] = "xterm-256color"
-            terminal_dir = Path("/opt/owrt-remote")
+            identity = "/opt/owrt-remote/.host-terminal-key"
+            known_hosts = "UserKnownHostsFile=/opt/owrt-remote/.host-terminal-known"
             if unified_xray_enabled():
-                terminal_dir = Path("/run/roterm")
+                identity = "/run/roterm/.host-terminal-key"
+                known_hosts = "UserKnownHostsFile=/run/roterm/.host-terminal-known"
             return env, [
                 "ssh", "-tt",
-                "-i", str(terminal_dir / ".host-terminal-key"),
+                "-i", identity,
                 "-o", "IdentitiesOnly=yes",
                 "-o", "BatchMode=yes",
                 "-o", "StrictHostKeyChecking=yes",
-                "-o", "UserKnownHostsFile=" + str(terminal_dir / ".host-terminal-known"),
+                "-o", known_hosts,
                 "-o", "GlobalKnownHostsFile=/dev/null",
                 "-o", "ServerAliveInterval=15",
                 "-o", "ConnectTimeout=5",
