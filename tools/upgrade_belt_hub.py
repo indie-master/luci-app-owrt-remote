@@ -196,9 +196,10 @@ def db_snapshot(state):
                             for value in (identity, ssh_identity))
                     and type(ssh_port) is int and 0 <= ssh_port <= 65535, "Invalid Belt router identity")
             auth = grants.get((name, identity), [0, 0])
-            if epoch is not None and auth[0] == 0:
-                require(bool(auth[1]) == bool(last_seen) and (auth[1] or requires_identity == 1),
-                        f"Belt credential state disagrees with registration for {name}")
+            if epoch is not None:
+                compatible = (requires_identity == 0 if auth[0] else
+                              bool(auth[1]) == bool(last_seen) and (auth[1] or requires_identity == 1))
+                require(compatible, f"Belt credential state disagrees with registration for {name}")
             roster[name] = {"uuid": identity, "ssh_uuid": ssh_identity, "ssh_entry_port": ssh_port,
                             "legacy_allowed": auth[0], "confirmed_at": auth[1]}
         return {"epoch": epoch, "routers": roster}

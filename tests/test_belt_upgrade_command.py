@@ -221,6 +221,14 @@ class BeltUpgradeTests(unittest.TestCase):
             belt.upgrade(self.args)
         self.assertEqual(self.actions, [])
 
+    def test_scoped_only_router_with_shared_grant_blocks_preflight(self):
+        self.use_v126_with_pending_router()
+        with sqlite3.connect(self.state / "hub.db") as db:
+            db.execute("insert into belt_agent_token_migration select id, vless_uuid, 1, 0 from routers where id='test'")
+        with self.assertRaisesRegex(belt.Stop, "credential state disagrees with registration for test"):
+            belt.upgrade(self.args)
+        self.assertEqual(self.actions, [])
+
 
 class BeltPreflightTests(unittest.TestCase):
     def setUp(self):

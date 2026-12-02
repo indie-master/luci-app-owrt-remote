@@ -140,7 +140,8 @@ def authorize(conn, router_id, authorization, legacy, master, https):
     if not hmac.compare_digest(token.encode(), legacy.encode()):
         return None, False
     entry = conn.execute(
-        f"select legacy_allowed from {ROSTER} where id=? and vless_uuid=? and confirmed_at=0",
+        f"select m.legacy_allowed from {ROSTER} m join routers r on r.id=m.id and r.vless_uuid=m.vless_uuid "
+        "where m.id=? and m.vless_uuid=? and m.confirmed_at=0 and r.heartbeat_requires_identity=0",
         (router_id, row["vless_uuid"]),
     ).fetchone()
     return (row if entry and type(entry[0]) is int and entry[0] == 1 else None), False
