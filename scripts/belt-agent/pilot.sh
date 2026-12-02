@@ -156,14 +156,17 @@ pilot_restore() {
         tmp="$(mktemp -d /etc/config/.belt-restore.XXXXXX)" || return 1
         (
             trap 'rm -rf "$tmp"' EXIT
-            cp -p "$backup/owrtremote" "$tmp/owrtremote" || exit 1
-            saved="$(uci -c "$tmp" -P "$tmp" -q get owrtremote.main.hub_token)" || exit 1
+            # Use a distinct package name so libuci cannot load ordinary
+            # owrtremote deltas into the private recovery copy.
+            mkdir "$tmp/changes" && cp -p "$backup/owrtremote" "$tmp/belt_recovery" || exit 1
+            saved="$(uci -c "$tmp" -t "$tmp/changes" -q get belt_recovery.main.hub_token)" || exit 1
             if [ "$saved" != "$token" ]; then
-                printf "set owrtremote.main.hub_token='%s'\ncommit owrtremote\n" "$token" |
-                    uci -c "$tmp" -P "$tmp" -q batch || exit 1
+                printf "set belt_recovery.main.hub_token='%s'\n" "$token" |
+                    uci -c "$tmp" -t "$tmp/changes" -q batch || exit 1
+                uci -c "$tmp" -t "$tmp/changes" -q commit belt_recovery || exit 1
             fi
-            [ "$(uci -c "$tmp" -P "$tmp" -q get owrtremote.main.hub_token)" = "$token" ] || exit 1
-            mv -f "$tmp/owrtremote" "$config"
+            [ "$(uci -c "$tmp" -q get belt_recovery.main.hub_token)" = "$token" ] || exit 1
+            mv -f "$tmp/belt_recovery" "$config"
         ) || return 1
     fi
     cp -p "$backup/client.json" "$path.belt-old" && mv -f "$path.belt-old" "$path" || return 1

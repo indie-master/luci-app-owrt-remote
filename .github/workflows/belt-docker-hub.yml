@@ -134,6 +134,8 @@ jobs:
             touch uci_config.h
             gcc -Os -DUCI_PREFIX='"/usr"' -o uci cli.c libuci.c file.c util.c delta.c parse.c -ldl
           )
+          BELT_AGENT_TEST_UCI="$RUNNER_TEMP/uci/uci" PYTHONPATH=tests:vps:docker/hub python3 -m unittest -v \
+            tests.test_belt_release_pipeline.BeltReleaseTests.test_runtime_rollback_commits_scoped_token_into_restored_uci
           busybox=$(docker create --platform linux/amd64 "$BUSYBOX_IMAGE")
           trap 'docker rm "$busybox" >/dev/null' EXIT
           docker cp "$busybox:/bin/busybox" "$RUNNER_TEMP/busybox"

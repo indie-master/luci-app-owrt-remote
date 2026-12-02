@@ -212,6 +212,43 @@ class BeltReleaseTests(unittest.TestCase):
         installed = fixture.action("install")
         self.assertEqual(installed.returncode, 0, installed.stderr)
 
+    @unittest.skipUnless(os.environ.get("BELT_AGENT_TEST_UCI"), "requires the OpenWrt UCI CLI")
+    def test_runtime_rollback_commits_scoped_token_into_restored_uci(self):
+        config, xray, backup = self.root / "etc/config", self.root / "etc/xray", self.root / "backup"
+        for folder in (config, xray, backup):
+            folder.mkdir(parents=True)
+        old = "config remote 'main'\n option hub_token 'old-token'\n option vps_host 'working.example'\n"
+        (backup / "owrtremote").write_text(old)
+        (config / "owrtremote").write_text(old.replace("old-token", "scoped-token").replace("working", "wrong"))
+        (backup / "client.json").write_text('{"label":"preserved JSON"}\n')
+        (backup / "client.path").write_text(str(xray / "client.json") + "\n")
+        (xray / "client.json").write_text("{}\n")
+        (backup / "runtime.sha256").write_text("".join(
+            f"{file_info(backup / name)['sha256']}  {name}\n"
+            for name in ("owrtremote", "client.json", "client.path")))
+        uci = Path(os.environ["BELT_AGENT_TEST_UCI"]).resolve()
+        env = {**os.environ, "PATH": str(uci.parent) + os.pathsep + os.environ["PATH"],
+               "FIXTURE_UCI": str(config), "FIXTURE_BACKUP": str(backup)}
+        pilot = (ROOT / "scripts/belt-agent/pilot.sh").read_text().replace("/etc/", str(self.root / "etc") + "/")
+        check = """set -eu
+backup="$FIXTURE_BACKUP"
+safe() { [ ! -L "$1" ]; }
+digest() { sha256sum "$1" | awk '{print $1}'; }
+""" + pilot + """
+pilot_uci() { uci -c "$FIXTURE_UCI" -q get "owrtremote.main.$1"; }
+pilot_restore || exit 99
+"""
+        result = subprocess.run(["sh"], input=check, env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for option, expected in (("hub_token", "scoped-token"), ("vps_host", "working.example")):
+            self.assertEqual(subprocess.check_output(
+                [uci, "-c", config, "-q", "get", "owrtremote.main." + option], text=True).strip(), expected)
+        self.assertEqual((xray / "client.json").read_bytes(), (backup / "client.json").read_bytes())
+        (backup / "client.json").write_text("corrupted")
+        result = subprocess.run(["sh"], input=check, env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 99)
+        self.assertEqual((xray / "client.json").read_text(), '{"label":"preserved JSON"}\n')
+
 class SyncAndHostTests(unittest.TestCase):
     def test_same_release_downgrade_and_changed_ref(self):
         known = json.loads((ROOT / "deploy/belt/upstream-lock.json").read_text())
