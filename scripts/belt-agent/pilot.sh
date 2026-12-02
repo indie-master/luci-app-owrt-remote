@@ -113,16 +113,15 @@ pilot_confirm() {
     rm -f "$lock/approve"
     : >"$lock/belt-awaiting"
     printf '%s\n' 'Проверьте LuCI и SSH через HUB, затем подтвердите по локальному SSH.'
-    while [ "$count" -lt 36 ]; do
-        if [ -f "$lock/approve" ] && pilot_check_heartbeat /usr/sbin/owrt-remote &&
-            [ "$(jsonfilter -i "$lock/heartbeat.json" -e '@.router.status.belt_applied_profile.network')" = ws ] &&
-            [ "$(jsonfilter -i "$lock/heartbeat.json" -e '@.router.status.belt_applied_profile.security')" = tls ] &&
-            [ "$(digest /etc/config/owrtremote)" = "$uci_sha" ] &&
-            [ "$(digest "$xray_bin")" = "$xray_sha" ]; then
-            return 0
-        fi
+    while [ "$count" -lt 36 ] && [ ! -f "$lock/approve" ]; do
         sleep 5
         count=$((count + 1))
     done
-    die 'no reverse acceptance or no valid heartbeat; restoring old agent'
+    [ -f "$lock/approve" ] &&
+        pilot_check_heartbeat /usr/sbin/owrt-remote &&
+        [ "$(jsonfilter -i "$lock/heartbeat.json" -e '@.router.status.belt_applied_profile.network')" = ws ] &&
+        [ "$(jsonfilter -i "$lock/heartbeat.json" -e '@.router.status.belt_applied_profile.security')" = tls ] &&
+        [ "$(digest /etc/config/owrtremote)" = "$uci_sha" ] &&
+        [ "$(digest "$xray_bin")" = "$xray_sha" ] ||
+        die 'no reverse acceptance or no valid heartbeat; restoring old agent'
 }

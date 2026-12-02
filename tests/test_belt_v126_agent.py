@@ -32,6 +32,9 @@ class SignedAgentTests(unittest.TestCase):
 
     def test_signed_bundle_updates_and_rolls_back_without_touching_state(self):
         self.bundle()
+        old_agent = subprocess.check_output(
+            ["git", "show", f"{builder.BELT_BASE}:files/usr/sbin/owrt-remote"], cwd=ROOT)
+        (self.device / "usr/sbin/owrt-remote").write_bytes(old_agent)
         journal = self.device / "etc/owrt-remote/logs"
         journal.mkdir()
         (journal / "existing").write_bytes(b"old GLOBAL LOGS")
@@ -46,7 +49,7 @@ class SignedAgentTests(unittest.TestCase):
         self.assertIn(b"sync_global_logs()", updated.read_bytes())
         result = self.action("rollback")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(updated.read_bytes(), self.previous["usr/sbin/owrt-remote"])
+        self.assertEqual(updated.read_bytes(), old_agent)
         self.assertEqual(upstream.read_bytes(), pin)
         self.assertEqual(logs.read_bytes(), b"old GLOBAL LOGS")
         self.preserved()
@@ -68,6 +71,11 @@ pilot_confirm
                                 env={**os.environ, "lock": str(self.device)}, timeout=10)
         self.assertEqual(result.returncode, 23)
         self.assertIn("restoring old agent", result.stderr)
+        # Confirmation without the new live profile must also expire.
+        result = subprocess.run(["sh", "-s"], input=script.replace(
+            "sleep() { :; }", 'sleep() { touch "$lock/approve"; }'), text=True,
+            capture_output=True, env={**os.environ, "lock": str(self.device)}, timeout=10)
+        self.assertEqual(result.returncode, 23)
 
     def test_signature_from_different_key_and_tampered_agent_are_rejected(self):
         trust = self.bundle()
