@@ -52,16 +52,35 @@ def fingerprint(key):
 
 def verify(raw, signature, key, *, minimum=0, previous_digest=None, expected_key=KEY_FINGERPRINT):
     data = parse(raw)
-    if len(signature) != 64 or fingerprint(key) != expected_key:
+    key_bytes = key.read_bytes()
+    if len(signature) != 64:
         raise ValueError("Unexpected Belt signing key or signature")
-    with tempfile.TemporaryDirectory() as temp:
-        message, signed = Path(temp) / "message", Path(temp) / "signature"
-        message.write_bytes(raw)
-        signed.write_bytes(signature)
-        args = ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", str(key),
-                "-rawin", "-in", str(message), "-sigfile", str(signed)]
-        if subprocess.run(args, capture_output=True, timeout=10).returncode:
-            raise ValueError("Invalid Belt catalogue signature")
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_public_key
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except ImportError:
+        with tempfile.TemporaryDirectory() as temp:
+            message, signed, public_file = (Path(temp) / name for name in ("message", "signature", "public.pem"))
+            public_file.write_bytes(key_bytes)
+            if fingerprint(public_file) != expected_key:
+                raise ValueError("Unexpected Belt signing key or signature")
+            message.write_bytes(raw)
+            signed.write_bytes(signature)
+            args = ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", str(public_file),
+                    "-rawin", "-in", str(message), "-sigfile", str(signed)]
+            if subprocess.run(args, capture_output=True, timeout=10).returncode:
+                raise ValueError("Invalid Belt catalogue signature")
+    else:
+        public = load_pem_public_key(key_bytes)
+        if not isinstance(public, Ed25519PublicKey):
+            raise ValueError("Unexpected Belt public key type")
+        if hashlib.sha256(public.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)).hexdigest() != expected_key:
+            raise ValueError("Unexpected Belt signing key or signature")
+        try:
+            public.verify(signature, raw)
+        except InvalidSignature:
+            raise ValueError("Invalid Belt catalogue signature") from None
     digest = hashlib.sha256(raw).hexdigest()
     if data["sequence"] < minimum or (data["sequence"] == minimum and previous_digest not in (None, digest)):
         raise ValueError("Belt release sequence was rolled back or reused")

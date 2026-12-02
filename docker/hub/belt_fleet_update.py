@@ -9,10 +9,11 @@ import shlex
 import socket
 import tarfile
 
-from belt_release import verify, verify_asset
+from belt_release import KEY_FINGERPRINT, verify, verify_asset
 
 COMMAND = "belt-signed"
 STAGE_LIMIT = 2 * 1024**2
+ROUTER_TOOLS = "uci ubus jsonfilter openssl curl sha256sum readlink tar base64 setsid df awk"
 
 
 @lru_cache(maxsize=8)
@@ -28,8 +29,15 @@ def small(path, limit):
     return data
 
 
-def offer(state, *, with_agent=False):
-    stage = state / "belt-release"
+def offer(state, *, with_agent=False, with_proof=False):
+    pointer = state / "belt-release-current"
+    if pointer.exists():
+        slot = small(pointer, 20).decode().strip()
+        if not slot.isascii() or not slot.isdecimal() or not 1 <= int(slot) <= 999999999:
+            raise ValueError("Invalid Belt release slot")
+        stage = state / "belt-release-cache" / ("belt-" + str(int(slot)))
+    else:
+        stage = state / "belt-release"
     raw = small(stage / "belt-release.json", 16384)
     signature = small(stage / "belt-release.json.sig", 64)
     marker = state / "belt-hub-release.json"
@@ -44,6 +52,8 @@ def offer(state, *, with_agent=False):
                             previous.get("sequence", 0), previous.get("sha256"))
 
     if not with_agent:
+        if with_proof:
+            return {"catalog": base64.b64encode(raw).decode(), "signature": base64.b64encode(signature).decode()}
         return data
     path = stage / "belt-agent.tar.gz"
     if data["assets"][path.name]["size"] > STAGE_LIMIT:
@@ -94,7 +104,7 @@ def prepare_script(row, task_id, data, package):
     encoded = "\n".join(encoded[i:i + 76] for i in range(0, len(encoded), 76))
     return stage, f"""set -eu
 umask 077
-for tool in uci openssl base64 sha256sum tar setsid df awk; do
+for tool in {ROUTER_TOOLS}; do
     command -v "$tool" >/dev/null || {{ echo "Required tool missing: $tool"; exit 1; }}
 done
 key=/etc/owrt-remote/belt-agent-public-key.pem
@@ -121,6 +131,46 @@ openssl pkeyutl -verify -pubin -inkey "$key" -rawin -in local.manifest -sigfile 
 grep -Fqx "$(sha256sum install.sh | awk '{{print $1}}')  install.sh" local.manifest
 sh ./install.sh check "$stage"
 trap - EXIT
+"""
+
+
+def audit_script(row):
+    identity = hashlib.sha256("\0".join(str(row[key]) for key in ("id", "vless_uuid", "ssh_vless_uuid")).encode()).hexdigest()
+    return rf"""
+printf 'tools='
+for tool in {ROUTER_TOOLS}; do
+    command -v "$tool" >/dev/null || printf '%s ' "$tool"
+done
+printf '\n'
+printf 'release='; sed -n "s/^DISTRIB_RELEASE='\([^']*\)'$/\1/p" /etc/openwrt_release
+printf 'abi='; sed -n "s/^DISTRIB_ARCH='\([^']*\)'$/\1/p" /etc/openwrt_release
+printf 'machine='; uname -m
+printf 'flash='; df -Pk /root | awk 'END {{print $4}}'
+printf 'ram='; awk '/^MemAvailable:/ {{print $2}}' /proc/meminfo
+printf 'agent='; cat /usr/share/owrt-remote/belt-agent-build 2>/dev/null ||
+    cat /usr/share/owrt-remote/panel-version 2>/dev/null || echo unknown
+if command -v uci >/dev/null && command -v sha256sum >/dev/null; then
+    actual=$(printf '%s\000%s\000%s' "$(uci -q get owrtremote.main.router_id)" \
+        "$(uci -q get owrtremote.main.vless_uuid)" "$(uci -q get owrtremote.main.ssh_vless_uuid)" | sha256sum)
+    if [ "${{actual%% *}}" = {identity} ]; then
+        echo identity=matched
+        printf 'transport='; uci -q get owrtremote.main.vps_transport || echo tcp
+        bin="$(uci -q get owrtremote.main.xray_bin || echo /usr/bin/xray)"
+        printf 'xray='; "$bin" version 2>/dev/null | sed -n '1p'
+    fi
+fi
+key=/etc/owrt-remote/belt-agent-public-key.pem
+if [ -f "$key" ] && [ ! -L "$key" ]; then
+    if [ "$(openssl pkey -pubin -in "$key" -outform DER 2>/dev/null | sha256sum | awk '{{print $1}}')" = {KEY_FINGERPRINT} ]; then
+        echo key=trusted
+    else
+        echo key=unexpected
+    fi
+else
+    echo key=missing
+fi
+if [ -e /etc/owrt-remote/belt-pending-stage ] || [ -d /tmp/owrt-remote-panel-update/lock ] ||
+    [ -d /tmp/owrt-remote-control/worker-lock ]; then echo busy=yes; fi
 """
 
 

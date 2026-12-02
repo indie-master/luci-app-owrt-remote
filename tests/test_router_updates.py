@@ -56,6 +56,63 @@ class UpdatesTests(unittest.TestCase):
         self.assertFalse(self.manager.thread.is_alive())
         return self.manager.snapshot()
 
+    def test_belt_trial_requires_post_install_heartbeat_and_holds_xray_controls(self):
+        import belt_fleet_update
+        from belt_token_bridge import ROSTER
+
+        revision, profile = 'a' * 40, 'b' * 64
+        meta = {'revision': revision, 'sequence': 1}
+        self.app.belt_legacy_token = 'fixture'
+        poll = 0
+
+        def ssh(row, script, password, *, belt):
+            nonlocal poll
+            self.assertTrue(belt)
+            self.assertEqual('never-persist-this', password)
+            if script == 'PREPARE':
+                return f'BELT_PROFILE={profile} ws tls\n'
+            if 'OWRT_UPDATE_RUNNER' in script:
+                with self.app.conn() as conn:
+                    with self.assertRaisesRegex(ValueError, 'Fleet Updater'):
+                        hub.xray_control_enqueue(conn, 'main', 'restart', 'a' * 32)
+                    conn.execute('update routers set last_seen=?, status_json=? where id=?',
+                                 (hub.now_ts() + 1, json.dumps({
+                                     'belt_agent_build': '1 ' + revision, 'xray_control': 1,
+                                     'belt_applied_profile': {'network': 'ws', 'security': 'tls', 'sha256': profile}
+                                 }), 'main'))
+                raise RuntimeError('SSH disconnected after launch')
+            if 'BELT_APPROVED' in script:
+                self.assertIn(" = /root/.belt-test ]", script)
+                return 'BELT_APPROVED\n'
+            poll += 1
+            if poll == 1:
+                with self.app.conn() as conn:
+                    conn.execute('update routers set last_seen=? where id=?', (hub.now_ts(), 'main'))
+            if poll == 3:
+                self.assertEqual(self.manager.snapshot()['items'][0]['state'], 'running')
+                with self.app.conn() as conn:
+                    conn.execute('update routers set last_seen=? where id=?', (hub.now_ts() + 2, 'main'))
+            return 'OWRT_UPDATE_STATE=done\nOWRT_UPDATE_RC=0\n'
+
+        with mock.patch.object(hub, 'DOCKER_RUNTIME', True):
+            with self.app.conn() as conn:
+                conn.execute(f'create table {ROSTER}(id text,vless_uuid text,legacy_allowed int,confirmed_at int)')
+                conn.execute(f"insert into {ROSTER} select id,vless_uuid,0,1 from routers where id='main'")
+                conn.execute("update routers set last_seen=?, vps_transport='ws' where id='main'", (hub.now_ts(),))
+            with mock.patch.object(self.manager, '_ssh', side_effect=ssh), mock.patch.object(
+                    belt_fleet_update, 'offer', return_value=(meta, b'fixture')), mock.patch.object(
+                    belt_fleet_update, 'prepare_script', return_value=('/root/.belt-test', 'PREPARE')), mock.patch.object(
+                    belt_fleet_update, 'reverse_ready', return_value=True):
+                self.manager.start('belt-signed', 'never-persist-this', 'test-resumed-belt-queue', release_revision=revision)
+                result = self.finish()
+            self.assertGreaterEqual(poll, 4)
+            self.assertEqual([item['state'] for item in result['items']], ['success', 'skipped'])
+            self.assertNotIn('never-persist-this', self.manager.journal.read_text())
+            resumed = hub.RouterUpdateManager(self.app)
+            self.assertEqual(resumed.snapshot()['id'], result['id'])
+            with self.app.conn() as conn:
+                self.assertIsNone(conn.execute('select 1 from belt_agent_trials').fetchone())
+
     def test_reboot_requires_new_boot_and_runs_sequentially_without_installer(self):
         calls, polls = [], {}
         old_boot, new_boot = 'a' * 8 + '-1111-1111-1111-' + 'a' * 12, 'b' * 8 + '-2222-2222-2222-' + 'b' * 12

@@ -2,6 +2,7 @@
 """Stage a tested bundle and sign its immutable release catalogue offline."""
 import argparse
 import gzip
+import hashlib
 import importlib.util
 import json
 import os
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "docker/hub"))
@@ -46,15 +48,41 @@ def inventory(root):
             for path in sorted(root.rglob("*")) if not path.is_dir() or path.is_symlink()}
 
 
-def image_identity(image, revision):
-    data, = json.loads(subprocess.check_output(["docker", "image", "inspect", image]))
-    labels = data["Config"]["Labels"]
+def check_image_metadata(platform, config, revision):
+    labels = config.get("Labels") or {}
     source_hash = file_info(ROOT / "vps/owrt-remote-hub.py")["sha256"]
     if (labels.get("org.opencontainers.image.revision") != revision
             or labels.get("org.router-orchestrator.hub-source-sha256") != source_hash
-            or (data["Os"], data["Architecture"]) != ("linux", "amd64")):
+            or config.get("User") != "23088:23088"
+            or platform != ("linux", "amd64")):
         raise ValueError("Docker image does not identify this checkout")
+
+
+def image_identity(image, revision):
+    data, = json.loads(subprocess.check_output(["docker", "image", "inspect", image]))
+    check_image_metadata((data["Os"], data["Architecture"]), data["Config"], revision)
     return data["Id"]
+
+
+def verify_image_archive(path, revision, expected_id):
+    with tarfile.open(path, "r:gz") as saved:
+        def metadata(name):
+            member, = [item for item in saved.getmembers() if item.name == name]
+            if not member.isfile() or not 1 <= member.size <= 1024**2:
+                raise ValueError(f"Invalid Docker archive metadata: {name}")
+            with saved.extractfile(member) as stream:
+                return stream.read()
+
+        item, = json.loads(metadata("manifest.json"))
+        name = item["Config"]
+        if not re.fullmatch(r"(?:blobs/sha256/[a-f0-9]{64}|[a-f0-9]{64}\.json)", name):
+            raise ValueError("Unexpected Docker configuration filename")
+        raw = metadata(name)
+        digest = hashlib.sha256(raw).hexdigest()
+        if expected_id != "sha256:" + digest or digest not in name:
+            raise ValueError("Docker archive config digest differs from the declared image ID")
+        data = json.loads(raw)
+        check_image_metadata((data["os"], data["architecture"]), data["config"], revision)
 
 
 def stage(destination, image):
@@ -62,8 +90,9 @@ def stage(destination, image):
     if subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT):
         raise ValueError("Build from a clean Git checkout")
     data = json.loads((ROOT / "deploy/belt/release-input.json").read_text())
-    if (data["upstream_version"], data["upstream_release"]) != (126, 10):
-        raise ValueError("This agent adaptation is reviewed only for upstream v126-r10")
+    upstream = json.loads((ROOT / "deploy/belt/upstream-lock.json").read_text())
+    if (data["upstream_tag"], data["upstream_commit"]) != (upstream["tag"], upstream["commit"]):
+        raise ValueError("Candidate upstream identity differs from the verified source lock")
     identity = image_identity(image, revision)
     destination.mkdir(mode=0o700)
     builder.prepare_bundle(destination / "agent", data["sequence"], revision)
@@ -78,11 +107,13 @@ def stage(destination, image):
     (destination / "candidate.json").write_text(json.dumps(data, sort_keys=True) + "\n")
 
 
+def github(endpoint):
+    return json.loads(subprocess.check_output(["gh", "api", f"repos/{FORK}/actions/{endpoint}"], timeout=30))
+
+
 def reviewed_run(run, revision):
     if not re.fullmatch(r"[0-9]{1,20}", run) or not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("Require exact workflow run ID and Git SHA")
-    def github(endpoint):
-        return json.loads(subprocess.check_output(["gh", "api", f"repos/{FORK}/actions/{endpoint}"]))
     info = github(f"runs/{run}")
     jobs = github(f"runs/{run}/jobs?filter=latest&per_page=100")
     if (info["head_sha"] != revision or info["head_repository"]["full_name"] != FORK
@@ -93,28 +124,77 @@ def reviewed_run(run, revision):
         raise ValueError("CI did not verify this revision and every required job")
 
 
-def sign_candidate(run, revision, key, destination):
+def download_candidate(run, revision, root, allowed):
+    listing = github(f"runs/{run}/artifacts?per_page=100")
+    entry, = [item for item in listing["artifacts"] if item["name"] == f"belt-candidate-{revision}"]
+    limit = ASSETS["belt-hub.tar.gz"] + 16 * 1024**2
+    expected_size = entry["size_in_bytes"]
+    if (entry["expired"] or type(entry["id"]) is not int or entry["id"] < 1
+            or type(expected_size) is not int or not 1 <= expected_size <= limit
+            or not re.fullmatch(r"sha256:[a-f0-9]{64}", entry.get("digest") or "")):
+        raise ValueError("GitHub Actions artifact does not have a usable size and digest")
+    zipped = root / "candidate.zip"
+    with zipped.open("wb") as stream:
+        result = subprocess.run(["gh", "api", f"repos/{FORK}/actions/artifacts/{entry['id']}/zip"],
+                                stdout=stream, stderr=subprocess.PIPE, timeout=300)
+    if result.returncode:
+        raise ValueError("GitHub Actions artifact storage did not return the archive")
+    if file_info(zipped) != {"size": expected_size, "sha256": entry["digest"][7:]}:
+        raise ValueError("GitHub Actions artifact size or digest differs")
+    artifact = root / "candidate"
+    artifact.mkdir()
+    extract_candidate(zipped, artifact, allowed)
+    return artifact
+
+
+def extract_candidate(zipped, artifact, allowed):
+    with zipfile.ZipFile(zipped) as archive:
+        names = set()
+        for item in archive.infolist():
+            path = item.filename
+            if item.is_dir() and path in {parent.as_posix() + "/" for file in allowed for parent in Path(file).parents}:
+                continue
+            if path not in allowed or path in names or not 1 <= item.file_size <= allowed[path]:
+                raise ValueError(f"Unexpected candidate archive member: {path!r}")
+            names.add(path)
+            target = artifact / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(item) as source, target.open("xb") as destination:
+                shutil.copyfileobj(source, destination)
+        if names != allowed.keys():
+            raise ValueError("GitHub Actions artifact inventory is incomplete")
+
+
+def verify_candidate(run, revision, root):
     reviewed_run(run, revision)
     if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip() != revision or (
             subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT)):
-        raise ValueError("Signing requires the exact clean reviewed checkout")
+        raise ValueError("Verification requires the exact clean reviewed checkout")
+    declared = json.loads((ROOT / "deploy/belt/release-input.json").read_text())
+    expected = root / "expected"
+    builder.prepare_bundle(expected, declared["sequence"], revision)
+    expected_files = inventory(expected)
+    allowed = {"agent/" + name: info["size"] for name, info in expected_files.items()}
+    allowed.update({"candidate.json": 16384, "belt-hub.tar.gz": ASSETS["belt-hub.tar.gz"]})
+    artifact = download_candidate(run, revision, root, allowed)
+    data = json.loads((artifact / "candidate.json").read_text())
+    if data.get("revision") != revision or any(data.get(k) != v for k, v in declared.items()):
+        raise ValueError("Candidate release identity differs from checkout")
+    agent_info = inventory(artifact / "agent")
+    if agent_info != data.pop("agent_inventory") or agent_info != expected_files:
+        raise ValueError("Candidate agent files differ from independently rebuilt inventory")
+    hub = artifact / "belt-hub.tar.gz"
+    if data.pop("hub") != file_info(hub):
+        raise ValueError("Candidate HUB archive differs from CI inventory")
+    verify_image_archive(hub, revision, data["docker_image_id"])
+    return artifact, data
+
+
+def sign_candidate(run, revision, key, destination):
     with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
         root = Path(temp)
-        artifact = root / "candidate"
-        subprocess.run(["gh", "run", "download", run, "--repo", FORK,
-                        "--name", f"belt-candidate-{revision}", "--dir", str(artifact)], check=True)
-        data = json.loads((artifact / "candidate.json").read_text())
-        declared = json.loads((ROOT / "deploy/belt/release-input.json").read_text())
-        if data.get("revision") != revision or any(data.get(k) != v for k, v in declared.items()):
-            raise ValueError("Candidate release identity differs from checkout")
-        expected = root / "expected"
-        builder.prepare_bundle(expected, declared["sequence"], revision)
-        agent_info = inventory(artifact / "agent")
-        if agent_info != data.pop("agent_inventory") or agent_info != inventory(expected):
-            raise ValueError("Candidate agent files differ from independently rebuilt inventory")
+        artifact, data = verify_candidate(run, revision, root)
         hub = artifact / "belt-hub.tar.gz"
-        if data.pop("hub") != file_info(hub):
-            raise ValueError("Candidate HUB archive differs from CI inventory")
         public = root / "public.pem"
         subprocess.run(["openssl", "pkey", "-in", str(key), "-pubout", "-out", str(public)], check=True)
         if fingerprint(public) != KEY_FINGERPRINT:
@@ -148,13 +228,21 @@ if __name__ == "__main__":
     pack = commands.add_parser("stage")
     pack.add_argument("--image", required=True)
     sign = commands.add_parser("sign")
-    sign.add_argument("--run", required=True)
-    sign.add_argument("--revision", required=True)
     sign.add_argument("--key", type=Path, required=True)
-    for command in (pack, sign):
+    check = commands.add_parser("verify-candidate")
+    for command in (sign, check):
+        command.add_argument("--run", required=True)
+        command.add_argument("--revision", required=True)
+    for command in (pack, sign, check):
         command.add_argument("--output", type=Path, required=True)
     args = cli.parse_args()
     if args.action == "stage":
         stage(args.output.absolute(), args.image)
-    else:
+    elif args.action == "sign":
         sign_candidate(args.run, args.revision, args.key.absolute(), args.output.absolute())
+    else:
+        with tempfile.TemporaryDirectory(dir=args.output.absolute().parent) as temp:
+            artifact, _ = verify_candidate(args.run, args.revision, Path(temp))
+            if args.output.exists():
+                raise FileExistsError(args.output)
+            artifact.rename(args.output)

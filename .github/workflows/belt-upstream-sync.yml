@@ -10,6 +10,9 @@ on:
         default: false
 permissions:
   contents: read
+concurrency:
+  group: belt-upstream-sync
+  cancel-in-progress: false
 jobs:
   inspect:
     runs-on: ubuntu-24.04
@@ -77,6 +80,8 @@ jobs:
           if gh pr list --head "$branch" --state all --json number --jq '.[0].number' | grep -q '[0-9]'; then exit 0; fi
           git fetch "$path/candidate.bundle" refs/heads/quarantined-upstream
           test "$EXPECTED" = "$(git rev-parse FETCH_HEAD)"
+          test "$base" = "$(git rev-parse "$EXPECTED^1")"
+          test "$upstream" = "$(git rev-parse "$EXPECTED^2")"
           git diff --exit-code HEAD "$EXPECTED" -- .github
           gh auth setup-git
           git -c core.hooksPath=/dev/null push origin "$EXPECTED:refs/heads/$branch"

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Download and verify one exact published Belt release from the fork."""
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -42,12 +44,70 @@ def fetch(sequence, key, output, previous=None):
         print(json.dumps({"revision": data["revision"], "sequence": sequence, "directory": str(output)}))
 
 
+def discover(state, key):
+    """Run on the HUB host with read-only GitHub credentials and state ownership."""
+    cache = state / "belt-release-cache"
+    cache.mkdir(mode=0o700, exist_ok=True)
+    if cache.is_symlink() or cache.stat().st_uid != os.getuid() or cache.stat().st_mode & 0o022:
+        raise ValueError("Release cache must belong to the catalogue refresh user")
+    pointer = state / "belt-release-current"
+    with (cache / ".refresh.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        releases = json.loads(subprocess.check_output(
+            ["gh", "release", "list", "--repo", FORK, "--limit", "100", "--json", "tagName,isDraft,isPrerelease"], timeout=45))
+        sequences = [int(item["tagName"][5:]) for item in releases
+                     if not item["isDraft"] and not item["isPrerelease"]
+                     and re.fullmatch(r"belt-[1-9][0-9]{0,8}", item["tagName"])]
+        if not sequences:
+            print("No published stable Belt catalogue")
+            return
+        sequence = max(sequences)
+        previous = state / "belt-release"
+        if pointer.exists():
+            active = pointer.read_text().strip()
+            if not re.fullmatch(r"[1-9][0-9]{0,8}", active):
+                raise ValueError("Invalid active catalogue pointer")
+            previous = cache / f"belt-{active}"
+        old_raw = previous / "belt-release.json"
+        minimum, old_digest = 0, None
+        if old_raw.is_file():
+            raw = old_raw.read_bytes()
+            minimum = verify(raw, (previous / "belt-release.json.sig").read_bytes(), key)["sequence"]
+            old_digest = hashlib.sha256(raw).hexdigest()
+        if sequence < minimum:
+            raise ValueError("GitHub catalogue predates the current verified release")
+        target = cache / f"belt-{sequence}"
+        if not target.exists():
+            fetch(sequence, key, target, previous if minimum else None)
+        data = verify((target / "belt-release.json").read_bytes(), (target / "belt-release.json.sig").read_bytes(),
+                      key, minimum=minimum, previous_digest=old_digest)
+        if data["sequence"] != sequence:
+            raise ValueError("GitHub tag and cached catalogue differ")
+        for name in ASSETS:
+            verify_asset(data, target / name)
+        if not pointer.exists() or pointer.read_text().strip() != str(sequence):
+            with tempfile.NamedTemporaryFile(mode="w", dir=state, prefix=".belt-release-", delete=False) as staged:
+                staged.write(str(sequence) + "\n")
+                staged.flush()
+                os.fsync(staged.fileno())
+            os.replace(staged.name, pointer)
+
+
 if __name__ == "__main__":
     os.umask(0o077)
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--sequence", required=True, type=int)
+    mode = cli.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--sequence", type=int)
+    mode.add_argument("--discover", type=Path, metavar="HUB_STATE")
     cli.add_argument("--public-key", required=True, type=Path)
-    cli.add_argument("--output", required=True, type=Path)
+    cli.add_argument("--output", type=Path)
     cli.add_argument("--previous", type=Path)
     args = cli.parse_args()
-    fetch(args.sequence, args.public_key, args.output, args.previous)
+    if args.discover:
+        if args.output or args.previous:
+            cli.error("--discover manages its own output and previous catalogue")
+        discover(args.discover, args.public_key)
+    elif not args.output:
+        cli.error("--sequence requires --output")
+    else:
+        fetch(args.sequence, args.public_key, args.output, args.previous)

@@ -54,7 +54,7 @@ jobs:
           python3 scripts/embed-hub-language.py --check
           python3 -m unittest tests.test_v126_tls_default tests.test_security_revision tests.test_reverse_firewall tests.test_xray_port_ownership tests.test_hub_update tests.test_hub_update_components tests.test_file_manager tests.test_mobile_api.MobileApiTests
           git fetch --no-tags --depth=1 origin "$BELT_SOURCE"
-          python3 -m unittest tests.test_belt_upgrade_command tests.test_belt_release_pipeline
+          PYTHONPATH=tests:vps:docker/hub python3 -m unittest tests.test_belt_upgrade_command tests.test_belt_release_pipeline tests.test_router_updates
       - name: Exercise dependency preparation on BusyBox without stat or timeout
         run: |
           set -euo pipefail
@@ -204,3 +204,17 @@ jobs:
             sleep 1
           done
           exit 1
+      - name: Package the verified unsigned arm64 image
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/belt-candidate-arm64"
+          mkdir "$output"
+          docker image inspect belt-arm64-ci > "$output/docker-inspect.json"
+          docker image save belt-arm64-ci | gzip -n > "$output/belt-hub-arm64.tar.gz"
+          cd "$output"
+          sha256sum belt-hub-arm64.tar.gz docker-inspect.json > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: belt-candidate-arm64-${{ github.sha }}
+          path: ${{ runner.temp }}/belt-candidate-arm64
+          if-no-files-found: error

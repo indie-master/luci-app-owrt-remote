@@ -3,10 +3,10 @@
 # persistent overlay before starting rc.d services. No network is needed here.
 START=96
 
-start() {
-    local state stage key digest
-    state=/etc/owrt-remote/belt-pending-stage
-    [ -s "$state" ] && [ ! -L "$state" ] || return 0
+restore_pending() {
+    local state stage key digest name
+    state="$1"
+    [ -s "$state" ] && [ ! -L "$state" ] || return 1
     IFS= read -r stage <"$state" || return 1
     case "$stage" in /root/*) ;; *) return 1 ;; esac
     [ "$(readlink -f "$stage")" = "$stage" ] || return 1
@@ -20,8 +20,14 @@ start() {
     digest="$(sha256sum "$stage/install.sh" | awk '{print $1}')"
     grep -Fqx "$digest  install.sh" "$stage/local.manifest" || return 1
     unset OWRT_V126_TEST_ROOT
-    if /bin/sh "$stage/install.sh" recover "$stage"; then
-        rm -f "$state"
+    /bin/sh "$stage/install.sh" recover "$stage" && [ ! -e "$state" ]
+}
+
+start() {
+    local state
+    state=/etc/owrt-remote/belt-pending-stage
+    [ -e "$state" ] || [ -L "$state" ] || return 0
+    if restore_pending "$state"; then
         logger -t owrt-remote 'Belt: проверка незавершённого обновления при загрузке завершена'
     else
         logger -t owrt-remote 'Belt: требуется локальное восстановление из резервной копии'

@@ -115,6 +115,9 @@ def run(output):
         subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-rawin", "-inkey",
                         ROOT / "files/etc/owrt-remote/panel-update-public-key.pem",
                         "-in", temp / "manifest", "-sigfile", temp / "signature"], check=True)
+        version, revision = release_order(current["tag"])
+        if router_raw.decode().splitlines()[:3] != ["OWRT_ROUTER_UPDATE 1", f"version {version}", f"release {revision}"]:
+            raise ValueError("The signed router inventory does not identify this upstream release")
         seen = set()
         for line in router_raw.decode().splitlines()[3:]:
             digest, mode, path = line.split()

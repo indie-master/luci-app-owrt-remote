@@ -3724,6 +3724,9 @@ def init_db(conn):
     ensure_column(conn, 'routers', 'transport_security', "text not null default ''")
     if DOCKER_RUNTIME:
         ensure_column(conn, 'routers', 'vps_transport', "text not null default 'tcp'")
+        conn.execute("""create table if not exists belt_agent_trials (
+            router_id text primary key, task text not null
+        )""")
     ensure_column(conn, "routers", "custom_name", "text not null default ''")
     ensure_column(conn, "routers", "group_id", "text not null default ''")
     ensure_column(conn, "routers", "deleted_at", "integer not null default 0")
@@ -4617,6 +4620,8 @@ def xray_control_enqueue(conn, router_id, action, request_id, parameters=None):
         if previous['router_id'] != router_id or previous['action'] != action or json.loads(previous['parameters']) != parameters:
             raise ValueError('Этот идентификатор уже использован другой командой.')
         return
+    if DOCKER_RUNTIME and conn.execute('select 1 from belt_agent_trials where router_id=?', (router_id,)).fetchone():
+        raise ValueError('Сначала завершите или проверьте восстановление Fleet Updater.')
     if router_reported_status(row).get('xray_control') != 1:
         raise ValueError('Сначала обнови агент на этом роутере: управление через Heartbeat ещё не поддерживается.')
     if action == 'set-host' and router_reported_status(row).get('vps_host_control') != 1:
@@ -4670,7 +4675,8 @@ def xray_control_exchange(conn, router_id, payload, allowed_actions=None):
                              (state, message, now_ts(), 0 if state == 'running' else now_ts(), command['id']))
                 sync_vps_host_command(conn, command['id'])
     xray_control_expire(conn, router_id)
-    if payload.get('xray_control') != 1:
+    if payload.get('xray_control') != 1 or (DOCKER_RUNTIME and conn.execute(
+            'select 1 from belt_agent_trials where router_id=?', (router_id,)).fetchone()):
         return None
     row = conn.execute("select * from router_xray_commands where router_id=? and status in ('queued','delivered') order by created_at limit 1", (router_id,)).fetchone()
     if not row:
@@ -16378,7 +16384,7 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
 <div class="picker-tools"><button type="button" id="selectAll" disabled>Выбрать все</button><button type="button" id="selectOnline" disabled>Только в сети</button><button type="button" id="selectNone" disabled>Снять выбор</button><select id="selectGroup" aria-label="Выбрать группу" disabled><option value="">Выбрать группу</option></select></div>
 <p id="fleetRelease" role="status" hidden></p>
 <p class="hint">Пустой общий пароль означает вход по SSH-ключу. Режим «Свой пароль» требует пароль именно этого роутера. Режим «SSH-ключ» не использует общий пароль.</p><div id="routerSelection"></div></section>
-<div class="actions"><button class="primary" id="start" type="submit" disabled>Обновить выбранные</button><button class="reboot" id="rebootAll" type="button" disabled>Перезапустить выбранные</button><button id="cancel" type="button" disabled>Остановить всё</button></div></form>
+<div class="actions"><button id="audit" type="button" disabled hidden>Проверить готовность</button><button class="primary" id="start" type="submit" disabled>Обновить выбранные</button><button class="reboot" id="rebootAll" type="button" disabled>Перезапустить выбранные</button><button id="cancel" type="button" disabled>Остановить всё</button></div></form>
 <div class="hint form-hint action-hint">«Остановить всё» сразу прекращает очередь и отправляет остановку текущей задачи. Уже внесённые установщиком изменения не откатываются. Если SSH недоступен, панель покажет, что остановка на роутере не подтверждена. При перезапуске очередь останавливается сразу, но уже отправленный reboot отменить нельзя.</div><div class="hint form-hint">Перезапуск идёт по очереди. «Успешно» означает, что роутер загрузился заново и SSH восстановился. Ожидание — до 3 минут на роутер; при ошибке или отсутствии подтверждения очередь продолжится.</div>
 <section class="queue-dashboard" aria-label="Статистика очереди"><div class="queue-heading"><h2 id="queueTitle">Список роутеров</h2><span class="queue-badge" id="queueBadge">Загрузка</span></div>
 <div class="progress-label"><span id="progressText">Получаю данные…</span><span id="progressPercent">0%</span></div><div class="progress-track" id="queueProgress" role="progressbar" aria-label="Ход очереди" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="progress-fill" id="progressFill"></div></div>
@@ -16400,7 +16406,7 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
   function requestToken(action){if(requestId&&requestAction!==action)forgetRequest();if(!requestId){requestAction=action;const bytes=crypto.getRandomValues(new Uint8Array(16));requestId=Array.from(bytes,n=>n.toString(16).padStart(2,'0')).join('');try{sessionStorage.setItem(requestKey,requestId);sessionStorage.setItem(requestKey+'-action',action);}catch(error){}}return requestId;}
   function forgetRequest(){requestId='';try{sessionStorage.removeItem(requestKey);sessionStorage.removeItem(requestKey+'-action');}catch(error){}}
   function rebooting(){return job&&job.operation==='reboot';}
-  const groupSelect=document.getElementById('selectGroup'), releaseNotice=document.getElementById('fleetRelease');
+  const groupSelect=document.getElementById('selectGroup'), releaseNotice=document.getElementById('fleetRelease'), audit=document.getElementById('audit');
   let groupSignature='', verifiedOffer=null, dockerFleet=false;
   groupSelect.addEventListener('change',()=>{
     if(!groupSelect.value)return;
@@ -16408,7 +16414,7 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
     renderSelection();controls();
   });
   function selectedRouters(){return routers.filter(router=>selectionState.get(router.id)?.selected);}
-  function controls(){const active=job&&job.state==='running',locked=pending||active,chosen=selectedRouters();start.disabled=locked||!chosen.length||(dockerFleet&&!verifiedOffer);groupSelect.disabled=locked||groupSelect.options.length<2;rebootAll.disabled=locked||!chosen.length;command.disabled=locked;password.disabled=locked;cancel.disabled=pending||!active||job.cancel_requested;refreshRouters.disabled=pending;refreshRouters.textContent=refreshing?'Обновляю информацию…':'Обновить информацию о роутерах';selectionCount.textContent='Выбрано '+chosen.length+' из '+routers.length;['selectAll','selectOnline','selectNone'].forEach(id=>document.getElementById(id).disabled=locked||!routers.length);selection.querySelectorAll('input,select').forEach(node=>node.disabled=locked);}
+  function controls(){const active=job&&job.state==='running',locked=pending||active,chosen=selectedRouters();start.disabled=locked||!chosen.length||(dockerFleet&&!verifiedOffer);groupSelect.disabled=locked||groupSelect.options.length<2;rebootAll.disabled=locked||!chosen.length;audit.disabled=locked||!chosen.length;command.disabled=locked;password.disabled=locked;cancel.disabled=pending||!active||job.cancel_requested;refreshRouters.disabled=pending;refreshRouters.textContent=refreshing?'Обновляю информацию…':'Обновить информацию о роутерах';selectionCount.textContent='Выбрано '+chosen.length+' из '+routers.length;['selectAll','selectOnline','selectNone'].forEach(id=>document.getElementById(id).disabled=locked||!routers.length);selection.querySelectorAll('input,select').forEach(node=>node.disabled=locked);}
   function renderSelection(){
     const ids=new Set(routers.map(router=>router.id));
     for(const id of selectionState.keys())if(!ids.has(id))selectionState.delete(id);
@@ -16466,7 +16472,9 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
   }
   function render(data){
     dockerFleet=Object.hasOwn(data,'belt_offer');verifiedOffer=data.belt_offer;
-    releaseNotice.hidden=!dockerFleet;
+    releaseNotice.hidden=!dockerFleet;audit.hidden=!dockerFleet;
+    command.parentElement.querySelector('label[for=command]').hidden=dockerFleet;
+    command.hidden=dockerFleet;command.nextElementSibling.hidden=dockerFleet;
     releaseNotice.textContent=verifiedOffer?'Проверен каталог Belt '+verifiedOffer.sequence+' · upstream '+verifiedOffer.upstream_tag:'Подписанный каталог Belt недоступен.';
     const groups=data.groups||[], signatureGroups=JSON.stringify(groups);
     if(signatureGroups!==groupSignature){
@@ -16478,7 +16486,12 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
     items.forEach(item=>{const row=document.createElement('article'), title=document.createElement('strong'), detail=document.createElement('p'), id=document.createElement('small');
       row.className='router';row.dataset.router=item.id;title.textContent=(item.state==='success'?'Успешно — ':item.state==='error'?'Ошибка — ':item.state==='unknown'?'Не подтверждено — ':item.state==='cancelled'?'Остановлено — ':'')+(item.name||'Имя роутера не получено');title.className=item.state==='success'?'ok':item.state==='error'?'error':['unknown','cancelled'].includes(item.state)?'warn':'';detail.textContent=item.message||'Готов к постановке в очередь';id.textContent='ID: '+item.id;row.append(title,id,detail);
       const current=routers.find(router=>router.id===item.id),live=document.createElement('div'),badge=document.createElement('span'),last=document.createElement('span');live.className='router-live';badge.className='live-badge'+(current?(current.online?' online':' offline'):'');badge.textContent=current?(current.online?'● Онлайн':'● Офлайн'):'Статус не получен';last.textContent=current&&current.last_seen?'Heartbeat: '+new Date(current.last_seen*1000).toLocaleString(window.HubLanguage?.locale || 'ru-RU'):'Heartbeat ещё не получен';live.append(badge,last);if(current&&current.xray){const xray=document.createElement('span');xray.textContent=(current.online?'Xray: ':'Последний статус Xray: ')+(current.xray==='running'?'запущен':current.xray==='stopped'?'остановлен':'нет данных');live.append(xray);}row.insertBefore(live,detail);
-      if(item.output){const details=document.createElement('details'), summary=document.createElement('summary'), output=document.createElement('pre');summary.textContent='Вывод команды';output.textContent=item.output;details.open=!!open.get(item.id)?.open;details.append(summary,output);row.append(details);}fragment.append(row);
+      if(item.output){const details=document.createElement('details'), summary=document.createElement('summary'), output=document.createElement('pre');summary.textContent='Вывод команды';output.textContent=item.output;details.open=!!open.get(item.id)?.open||job.operation==='belt-audit';details.append(summary,output);row.append(details);}
+      if(job.operation==='belt-audit'&&item.message.includes('Отсутствуют команды')){
+        const link=document.createElement('a');link.className='btn';link.href='/file-manager/'+encodeURIComponent(item.id)+'/';
+        link.textContent='Открыть File Manager для подготовки пакетов';row.append(link);
+      }
+      fragment.append(row);
     });results.replaceChildren(fragment);results.querySelectorAll('article').forEach(row=>{const output=row.querySelector('pre');if(output)output.scrollTop=open.get(row.dataset.router)?.top||0;});
   }
   function summary(){return !job?'Список роутеров обновлён':job.state==='running'?(job.cancel_requested?'Останавливаю очередь':rebooting()?'Перезапуск выполняется':'Обновление выполняется'):rebooting()?'Очередь перезапуска завершена':'Очередь завершена';}
@@ -16490,10 +16503,11 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
     const missing=selected.find(router=>{const state=selectionState.get(router.id);return state.mode==='individual'&&!state.password;});
     if(missing){status.className='error';status.textContent='Укажи SSH-пароль для '+(missing.name||missing.id)+'.';const row=Array.from(selection.children).find(row=>row.dataset.router===missing.id);row?.querySelector('.router-password').focus();return;}
     generation++;pending=true;controls();if(timer!==null)clearTimeout(timer);
-    try{const body={ssh_password:password.value,router_ids:selected.map(router=>router.id),ssh_passwords:{},request_id:requestToken(action)};selected.forEach(router=>{const state=selectionState.get(router.id);if(state.mode!=='common')Object.defineProperty(body.ssh_passwords,router.id,{value:state.mode==='key'?'':state.password,enumerable:true});});if(action==='update'){body.command=command.value;if(dockerFleet)body.release_revision=verifiedOffer?.revision;}const data=await api(action==='reboot'?'/reboot':'/start',body);clearPasswords();render(data);status.className='';status.textContent=summary();}catch(error){clearPasswords();status.className='error';status.textContent='Запуск не подтверждён: '+error.message+'. Проверяю состояние очереди.';}finally{pending=false;controls();if(!stopped)timer=setTimeout(refresh,1000);}
+    try{const body={ssh_password:password.value,router_ids:selected.map(router=>router.id),ssh_passwords:{},request_id:requestToken(action)};selected.forEach(router=>{const state=selectionState.get(router.id);if(state.mode!=='common')Object.defineProperty(body.ssh_passwords,router.id,{value:state.mode==='key'?'':state.password,enumerable:true});});if(action==='update'){body.command=command.value;if(dockerFleet)body.release_revision=verifiedOffer?.revision;}const data=await api(action==='reboot'?'/reboot':action==='audit'?'/audit':'/start',body);clearPasswords();render(data);status.className='';status.textContent=summary();}catch(error){clearPasswords();status.className='error';status.textContent='Запуск не подтверждён: '+error.message+'. Проверяю состояние очереди.';}finally{pending=false;controls();if(!stopped)timer=setTimeout(refresh,1000);}
   }
   form.addEventListener('submit',event=>{event.preventDefault();startQueue('update');});
   rebootAll.addEventListener('click',()=>startQueue('reboot'));
+  audit.addEventListener('click',()=>startQueue('audit'));
   cancel.addEventListener('click',async()=>{if(!job||pending)return;generation++;if(timer!==null)clearTimeout(timer);pending=true;controls();status.textContent='Останавливаю текущую задачу и очередь…';try{const data=await api('/cancel',{id:job.id});render(data);status.textContent=summary();}catch(error){status.textContent='Остановка не подтверждена: '+error.message;}finally{pending=false;controls();if(!stopped)timer=setTimeout(refresh,1000);}});
   document.querySelectorAll('.outcome-toggle').forEach(button=>button.addEventListener('click',()=>{outcomeFilter=button.dataset.state;outcomeList.scrollTop=0;renderOutcomes();}));
   showAllOutcomes.addEventListener('click',()=>{outcomeFilter='all';outcomeList.scrollTop=0;renderOutcomes();});
@@ -19068,6 +19082,42 @@ class RouterUpdateManager:
         self.cancel_event = threading.Event()
         self.transport_lock = threading.Lock()
         self.transport = None
+        self.journal = self.app.db_path.parent / "belt-fleet-queue.json"
+        if DOCKER_RUNTIME and self.journal.exists():
+            self.job = json.loads(self.journal.read_text())
+            if self.job['state'] == 'running':
+                for item in self.job['items']:
+                    if item['state'] in {'running', 'cancelling'}:
+                        item.update(state='unknown', message='HUB перезапустился. Проверьте локальный результат или повторите проверку по SSH.')
+                    elif item['state'] in {'queued', 'connecting'}:
+                        item.update(state='skipped', message='HUB перезапустился до запуска установки')
+                self.job.update(state='finished', finished_at=time.time())
+                self._save_locked()
+
+    def _save_locked(self):
+        if not DOCKER_RUNTIME:
+            return
+        if self.job is None:
+            self.journal.unlink(missing_ok=True)
+            return
+        # Detached commands and SSH output can contain credentials. Persist
+        # only structured state; never serialize output or the worker inputs.
+        data = dict(self.job)
+        data['items'] = [{**item, 'output': '', 'message': item['state']} for item in data['items']]
+        fd, name = tempfile.mkstemp(prefix='.belt-fleet-', dir=self.journal.parent)
+        try:
+            with os.fdopen(fd, 'w') as stream:
+                json.dump(data, stream, ensure_ascii=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(name, self.journal)
+            directory = os.open(self.journal.parent, os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            Path(name).unlink(missing_ok=True)
 
     def _ssh(self, row, script, password, *, belt=False):
         # Keep this transport interruptible without changing other SSH features.
@@ -19122,6 +19172,7 @@ class RouterUpdateManager:
         with self.lock:
             if self.job and self.job['state'] != 'running' and time.time() - self.job['finished_at'] > self.RESULT_TTL:
                 self.job = None
+                self._save_locked()
             return json.loads(json.dumps(self.job)) if self.job else None
 
     def clear_finished(self, job_id):
@@ -19131,6 +19182,7 @@ class RouterUpdateManager:
             # A stale browser must not erase a newer job or an active worker.
             if self.job and self.job['id'] == job_id and self.job['state'] != 'running':
                 self.job = None
+                self._save_locked()
 
     def start_reboot(self, password, request_id, router_ids=None, ssh_passwords=None):
         return self.start('', password, request_id, operation='reboot', router_ids=router_ids, ssh_passwords=ssh_passwords)
@@ -19144,7 +19196,7 @@ class RouterUpdateManager:
             if release_revision != command[0]["revision"]:
                 raise RuntimeError("Каталог изменился. Обновите список перед запуском.")
             operation = 'belt-update'
-        if operation not in {'update', 'reboot', 'belt-update'}:
+        if operation not in {'update', 'reboot', 'belt-update', 'belt-audit'}:
             raise ValueError('Неизвестное действие очереди.')
         if operation == 'update' and (not isinstance(command, str) or not command.strip() or len(command.encode('utf-8')) > 8192 or '\x00' in command):
             raise ValueError('Укажи команду обновления размером до 8 КиБ без нулевых символов.')
@@ -19199,6 +19251,7 @@ class RouterUpdateManager:
             self.thread = threading.Thread(target=self._run, args=(rows, command, credentials, job_id, operation), daemon=True,
                                            name='owrt-router-updates')
             try:
+                self._save_locked()
                 self.thread.start()
             except BaseException:
                 credentials.clear()
@@ -19221,15 +19274,18 @@ class RouterUpdateManager:
                                        if self.job['operation'] == 'reboot' else 'Останавливаю текущую задачу…')
             self.cancel_event.set()
             self.wake.set()
+            self._save_locked()
         self._interrupt_transport()
 
     def _set(self, index, **values):
         with self.lock:
             self.job['items'][index].update(values)
+            if self.job['operation'] == 'belt-update' and 'state' in values:
+                self._save_locked()
 
     def _cancelled(self):
         with self.lock:
-            return self.stopping.is_set() or self.job['cancel_requested']
+            return self.stopping.is_set() or self.cancel_event.is_set() or self.job['cancel_requested']
 
     @staticmethod
     def _safe(text, password):
@@ -19283,6 +19339,8 @@ class RouterUpdateManager:
                         self._reboot_one(index, current, password, job_id)
                     elif operation == 'belt-update':
                         self._belt_update_one(index, current, command, password, job_id)
+                    elif operation == 'belt-audit':
+                        self._belt_audit_one(index, current, password)
                     else:
                         self._update_one(index, current, command, password, job_id)
                 except Exception as exc:
@@ -19301,6 +19359,63 @@ class RouterUpdateManager:
             with self.lock:
                 self.job['state'] = 'finished'
                 self.job['finished_at'] = time.time()
+                self._save_locked()
+
+    def _belt_audit_one(self, index, row, password):
+        from belt_fleet_update import audit_script, bundle_flash_kib, offer, reverse_ready
+        from belt_token_bridge import ROSTER
+
+        if not router_update_status(row)["online"]:
+            self._set(index, state="skipped", message="Офлайн. SSH и параметры устройства не проверены.")
+            return
+        self._set(index, state="connecting", message="Проверяю устройство по закреплённому SSH host key")
+        try:
+            output = self._ssh(row, audit_script(row), password, belt=True)
+        except (ValueError, RuntimeError) as exc:
+            self._set(index, state="error", message="SSH host key или подключение не подтверждены. " + self._ssh_error(exc, password))
+            return
+        values = dict(re.findall(r"(?m)^(\w+)=([ A-Za-z0-9._()/+-]{0,160})$", output))
+        with self.app.conn() as conn:
+            token = self.app.belt_legacy_token and conn.execute(f"""
+                select 1 from {ROSTER}
+                where id=? and vless_uuid=? and legacy_allowed=0 and confirmed_at>0
+                """, (row["id"], row["vless_uuid"])).fetchone()
+        try:
+            _, package = offer(STATE_DIR, with_agent=True)
+            flash = bundle_flash_kib(package)
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+            flash = None
+        release = values.get("release", "")
+        missing = values.get("tools", "").strip()
+        blockers = []
+        if values.get("identity") != "matched":
+            blockers.append("Не совпадают ID или UUID")
+        if not re.fullmatch(r"(23\.05|24\.10)\.\d+", release) or not values.get("abi"):
+            blockers.append("Версия OpenWrt или ABI вне проверенного диапазона")
+        if missing:
+            blockers.append("Отсутствуют команды " + missing)
+        if values.get("key") != "trusted":
+            blockers.append("Доверенный ключ Belt отсутствует или не совпадает")
+        if not token:
+            blockers.append("Индивидуальный heartbeat не подтверждён")
+        if flash is None:
+            blockers.append("Подписанный каталог или комплект недоступен")
+        elif not values.get("flash", "").isdigit() or int(values["flash"]) < flash:
+            blockers.append(f"Нужно не менее {flash} КиБ свободной Flash")
+        if not values.get("ram", "").isdigit() or int(values["ram"]) < 16384:
+            blockers.append("Нужно не менее 16384 КиБ доступной RAM")
+        if values.get("busy") == "yes":
+            blockers.append("Активное обновление, команда Xray или требуется восстановление")
+        if not reverse_ready(row):
+            blockers.append("Не подтверждены оба reverse-канала")
+        fields = {"OpenWrt": "release", "Архитектура": "machine", "ABI": "abi", "Агент": "agent", "Xray": "xray",
+                  "Транспорт": "transport", "Flash (КиБ)": "flash", "RAM (КиБ)": "ram"}
+        diagnostics = [f"{label} · {values.get(key) or 'нет данных'}" for label, key in fields.items()]
+        diagnostics.extend(["SSH host key · проверен", "Ключ Belt · " + values.get("key", "нет данных"),
+                            "Индивидуальный токен · " + ("подтверждён" if token else "не подтверждён")])
+        self._set(index, state="error" if blockers else "success",
+                  message=". ".join(blockers) if blockers else "Предварительная проверка пройдена",
+                  output=self._safe("\n".join(diagnostics), password))
 
     def _belt_update_one(self, index, row, release, password, job_id):
         from belt_fleet_update import prepare_script, reverse_ready
@@ -19313,73 +19428,136 @@ class RouterUpdateManager:
             raise RuntimeError("Требуется активная индивидуальная авторизация Belt")
         data, package = release
         expected = f"{data['sequence']} {data['revision']}"
-        if row_to_router(row)["status"].get("belt_agent_build") == expected:
-            self._set(index, state="skipped", message="Эта сборка Belt уже работает")
-            return
+        task = f"{job_id}-{index}"
         with self.app.conn() as conn:
+            conn.execute("begin immediate")
             confirmed = conn.execute(f"""
                 select 1 from {ROSTER}
                 where id=? and vless_uuid=? and legacy_allowed=0 and confirmed_at>0
                 """, (row["id"], row["vless_uuid"])).fetchone()
-        if not confirmed:
-            self._set(index, state="skipped", message="Сначала подтвердите индивидуальный HTTPS heartbeat")
-            return
-        if not reverse_ready(row):
-            raise RuntimeError("До обновления не отвечают оба reverse-канала")
-        task = f"{job_id}-{index}"
-        stage, prepare = prepare_script(row, task, data, package)
-        self._set(index, state="connecting", message="Проверяю устройство и подпись комплекта")
-        preflight = self._ssh(row, prepare, password, belt=True)
-        match = re.search(r"(?m)^BELT_PROFILE=([a-f0-9]{64}) (tcp|ws) (none|tls)$", preflight)
-        if not match:
-            raise RuntimeError("Устройство не подтвердило совместимость и хеш профиля")
-        old_config, network, security = match.groups()
-        if self._cancelled():
-            return
-        install = f"sh {shlex.quote(stage + '/install.sh')} install {shlex.quote(stage)}"
-        self._set(index, state="running", output=self._safe(preflight, password),
-                  message=f"Пробный запуск сборки Belt {data['sequence']}")
-        started = now_ts()
-        try:
-            self._ssh(row, router_update_launch_script(task, install, 300), password, belt=True)
-        except RuntimeError:
-            pass  # The detached installer may already be running. Do not send it again.
-        accepted = False
-        deadline = time.monotonic() + 315
-        while not self._cancelled() and time.monotonic() < deadline:
+            if not confirmed:
+                self._set(index, state="skipped", message="Сначала подтвердите индивидуальный HTTPS heartbeat")
+                return
+            xray_control_expire(conn, row["id"])
+            if conn.execute("""select 1 from router_xray_commands where router_id=?
+                               and status in ('queued','delivered','running')""", (row["id"],)).fetchone():
+                raise RuntimeError("Сначала завершите команду Xray или VPS host")
+            previous = conn.execute("select task from belt_agent_trials where router_id=?", (row["id"],)).fetchone()
+            if not previous:
+                conn.execute("insert into belt_agent_trials values (?,?)", (row["id"], task))
+
+        def transfer_reservation(prior, replacement):
             with self.app.conn() as conn:
-                active = get_active_router(conn, row["id"])
-            if not active or any(active[name] != row[name] for name in (
-                    "vless_uuid", "ssh_vless_uuid", "entry_port", "ssh_entry_port")):
-                raise RuntimeError("Назначение роутера изменилось. Пробная установка откатится локально.")
-            status = row_to_router(active)
-            applied = status["status"].get("belt_applied_profile")
-            if status["online"] and active["last_seen"] > started and (
-                    status["status"].get("belt_agent_build") == expected and isinstance(applied, dict)
-                    and (applied.get("network"), applied.get("security"), applied.get("sha256")) ==
-                        (network, security, old_config) and network == row["vps_transport"]):
+                if replacement:
+                    conn.execute("update belt_agent_trials set task=? where router_id=? and task=?",
+                                 (replacement, row["id"], prior))
+                else:
+                    conn.execute("delete from belt_agent_trials where router_id=? and task=?", (row["id"], prior))
+
+        launched = False
+        reserved = not previous
+        try:
+            if not reverse_ready(row):
+                raise RuntimeError("До обновления не отвечают оба reverse-канала")
+            stage, prepare = prepare_script(row, task, data, package)
+            self._set(index, state="connecting", message="Проверяю устройство и подпись комплекта")
+            preflight = self._ssh(row, prepare, password, belt=True)
+            match = re.search(r"(?m)^BELT_PROFILE=([a-f0-9]{64}) (tcp|ws) (none|tls)$", preflight)
+            if not match:
+                raise RuntimeError("Устройство не подтвердило совместимость и хеш профиля")
+            old_config, network, security = match.groups()
+            # A prior Hub worker may have died after issuing SSH. The signed
+            # preflight refuses an active or persistent recovery transaction.
+            if previous:
+                transfer_reservation(previous["task"], task)
+                reserved = True
+            if row_to_router(row)["status"].get("belt_agent_build") == expected:
+                self._set(index, state="skipped", message="Эта сборка Belt уже работает")
+                return
+            if self._cancelled():
+                self._set(index, state="cancelled", message="Отменено до запуска установки")
+                return
+            install = f"exec sh {shlex.quote(stage + '/install.sh')} install {shlex.quote(stage)}"
+            self._set(index, state="running", output=self._safe(preflight, password),
+                      message=f"Пробный запуск сборки Belt {data['sequence']}")
+            started = now_ts()
+            launched = True
+            try:
+                fields = router_update_fields(self._ssh(
+                    row, router_update_launch_script(task, install, 300), password, belt=True))
+                if fields.get("STATE") == "not_started":
+                    launched = False
+                    raise ValueError(fields.get("ERROR") or "Установка не запущена")
+            except RuntimeError:
+                pass  # The detached installer may already be running. Never resend.
+            accepted = False
+            install_finished = None
+            deadline = time.monotonic() + 315
+            cancel_sent = False
+            control = ('lock=/tmp/owrt-remote-panel-update/lock\n'
+                       f'[ "$(cat "$lock/belt-trial" 2>/dev/null)" = {shlex.quote(stage)} ] || exit 1\n')
+            while not self.stopping.is_set() and time.monotonic() < deadline:
+                with self.app.conn() as conn:
+                    active = get_active_router(conn, row["id"])
+                if not active or any(active[name] != row[name] for name in (
+                        "vless_uuid", "ssh_vless_uuid", "entry_port", "ssh_entry_port")):
+                    raise RuntimeError("Назначение роутера изменилось. Нужна проверка локального отката.")
+                status = row_to_router(active)
+                applied = status["status"].get("belt_applied_profile")
+                verified = (status["online"] and active["last_seen"] > (install_finished or started)
+                            and status["status"].get("belt_agent_build") == expected and isinstance(applied, dict)
+                            and (applied.get("network"), applied.get("security"), applied.get("sha256")) ==
+                                (network, security, old_config))
+                cancelled = self._cancelled()
                 try:
-                    if not accepted and reverse_ready(row):
-                        response = self._ssh(row, "lock=/tmp/owrt-remote-panel-update/lock\n"
-                                             '[ -f "$lock/belt-awaiting" ] || exit 1\n'
+                    if cancelled and not cancel_sent and install_finished is None:
+                        self._ssh(row, control + ': >"$lock/belt-cancel"', password, belt=True)
+                        cancel_sent = True
+                    elif not cancelled and not accepted and verified and reverse_ready(row):
+                        response = self._ssh(row, control + '[ -f "$lock/belt-awaiting" ] || exit 1\n'
                                              'touch "$lock/approve" && echo BELT_APPROVED',
                                              password, belt=True)
                         accepted = "BELT_APPROVED" in response.splitlines()
                 except RuntimeError:
                     pass
-            try:
-                fields = router_update_fields(self._ssh(row, router_update_poll_script(task), password, belt=True))
-            except RuntimeError:
-                fields = {}
-            if fields.get("STATE") == "done":
-                if accepted and fields.get("RC") == "0":
-                    self._set(index, state="success", message="Belt обновлён. LuCI и SSH подтверждены.")
-                    add_notification("belt-agent-update", "Агент Belt обновлён",
-                                     data={"router_id": row["id"], "sequence": data["sequence"]})
-                    return
-                raise RuntimeError("Агент не завершил обновление. Проверьте локальный откат и журнал.")
-            self.wake.wait(self.POLL_SECONDS)
-        raise RuntimeError("Приёмка не завершена. Установщик на роутере завершит проверку или откат.")
+                try:
+                    fields = router_update_fields(self._ssh(row, router_update_poll_script(task), password, belt=True))
+                except RuntimeError:
+                    fields = {}
+                if fields.get("STATE") == "done":
+                    output = fields.get("OUTPUT", "")
+                    if fields.get("RC") != "0":
+                        if "BELT_AGENT_RESTORED" in output.splitlines():
+                            launched = False
+                            self._set(index, state="cancelled" if cancelled else "error",
+                                      message="Установка не завершена. Установщик подтвердил локальный откат.",
+                                      output=self._safe(output, password))
+                            if not cancelled:
+                                self.cancel_event.set()
+                            return
+                        raise RuntimeError("Установщик завершился ошибкой. Локальный откат не подтверждён.")
+                    if not accepted:
+                        raise RuntimeError("Нет подтверждения операции HUB. Проверьте состояние устройства.")
+                    if install_finished is None:
+                        install_finished = now_ts()
+                        deadline = max(deadline, time.monotonic() + 75)
+                    elif verified and reverse_ready(row):
+                        launched = False
+                        self._set(index, state="success", message="Belt обновлён. После установки подтверждены heartbeat, LuCI и SSH.")
+                        add_notification("belt-agent-update", "Агент Belt обновлён",
+                                         data={"router_id": row["id"], "sequence": data["sequence"]})
+                        return
+                self.wake.wait(self.POLL_SECONDS)
+                self.wake.clear()
+            raise RuntimeError("Итог не подтверждён. Повторите проверку по SSH после восстановления связи.")
+        except Exception as exc:
+            if not launched:
+                raise
+            self.cancel_event.set()
+            self._set(index, state="unknown", message=self._ssh_error(exc, password))
+        finally:
+            if reserved and not launched:
+                transfer_reservation(task, None)
 
     def _reboot_one(self, index, row, password, job_id):
         if not int(row.get('ssh_entry_port') or 0):
@@ -22469,7 +22647,7 @@ byId('refresh').addEventListener('click',refresh);render();refresh();setInterval
                 payload = self.read_payload()
                 if not isinstance(payload, dict):
                     raise ValueError('Ожидается объект JSON.')
-                if action in {'start', 'reboot'}:
+                if action in {'start', 'reboot', 'audit'}:
                     if 'router_ids' in payload and not isinstance(payload['router_ids'], list):
                         raise ValueError('Ожидается список выбранных роутеров.')
                     if 'ssh_passwords' in payload and not isinstance(payload['ssh_passwords'], dict):
@@ -22481,6 +22659,9 @@ byId('refresh').addEventListener('click',refresh);render();refresh();setInterval
                 elif action == 'reboot':
                     manager.start_reboot(payload.get('ssh_password', ''), payload.get('request_id'),
                                          router_ids=payload.get('router_ids'), ssh_passwords=payload.get('ssh_passwords'))
+                elif action == 'audit' and DOCKER_RUNTIME:
+                    manager.start('', payload.get('ssh_password', ''), payload.get('request_id'), operation='belt-audit',
+                                  router_ids=payload.get('router_ids'), ssh_passwords=payload.get('ssh_passwords'))
                 elif action == 'cancel':
                     manager.cancel(payload.get('id'))
                 elif action == 'refresh':
@@ -23902,6 +24083,15 @@ exit 127
     def do_GET(self):
         path = self.parsed().path
         if DOCKER_RUNTIME:
+            if path == "/api/belt-release/catalog":
+                from belt_fleet_update import offer
+                try:
+                    proof = offer(STATE_DIR, with_proof=True)
+                except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+                    self.send_json(404, {"ok": False})
+                else:
+                    self.send_json(200, proof)
+                return
             transport = re.fullmatch(r"(/api)?/router/([^/]+)/belt-xray", path)
             if path == "/api/xray/status" or transport:
                 self.belt_xray_status(urllib.parse.unquote(transport[2]) if transport else None,
@@ -24252,7 +24442,8 @@ exit 127
         if path in {'/api/hub-update/check', '/api/hub-update/start'}:
             self.hub_update_api(path.rsplit('/', 1)[-1])
             return
-        if path in {'/api/router-updates/start', '/api/router-updates/reboot', '/api/router-updates/cancel', '/api/router-updates/refresh'}:
+        if path in {'/api/router-updates/start', '/api/router-updates/reboot', '/api/router-updates/cancel', '/api/router-updates/refresh',
+                    '/api/router-updates/audit'}:
             self.router_updates_api(path.rsplit('/', 1)[-1])
             return
         if path == "/login":

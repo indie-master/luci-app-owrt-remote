@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import importlib.util
+import json
 import os
 import re
 from pathlib import Path
@@ -56,7 +57,7 @@ def agent_source(source):
     source = replace(source, '\tensure_xray_available_with_retry || die "cannot prepare Xray for tunnel"',
                      '\t[ -x "$(xray_bin_path)" ] || die "installed Xray is missing"')
     source = replace(source, '\txray_control_dispatch "$response" || log',
-                     '\t[ -f /tmp/owrt-remote-panel-update/lock/belt-awaiting ] || xray_control_dispatch "$response" || log')
+                     '\t[ -d /tmp/owrt-remote-panel-update/lock ] || xray_control_dispatch "$response" || log')
     source = replace(source, '\txray_config="$(render_client_config)" || die "cannot create Xray configuration"',
                      """\tif [ -f /tmp/owrt-remote-panel-update/lock/belt-trial ]; then
         xray_config="$(uci_get xray_config /etc/xray/owrt-remote-client.json)"
@@ -124,8 +125,15 @@ def prepare_bundle(stage, sequence=None, revision=None):
     if sequence is not None and (type(sequence) is not int or not 1 <= sequence <= 999999999
                                  or not revision or not re.fullmatch(r"[a-f0-9]{40}", revision)):
         raise ValueError("Invalid fork release identity")
+    reviewed = json.loads((ROOT / "deploy/belt/release-input.json").read_text())
+    version, release = reviewed["upstream_version"], reviewed["upstream_release"]
+    expected = f"{version} {release}"
+    if (not re.fullmatch(r"[1-9][0-9]{0,8} [1-9][0-9]{0,8}", expected)
+            or reviewed["upstream_tag"] != f"v{version}-r{release}"
+            or (ROOT / "files/usr/share/owrt-remote/panel-version").read_text().strip() != expected):
+        raise ValueError("Upstream router version does not match the reviewed release input")
     stage.mkdir(mode=0o700)
-    manifest = ["OWRT_ROUTER_UPDATE 1", "version 126", "release 10"]
+    manifest = ["OWRT_ROUTER_UPDATE 1", f"version {version}", f"release {release}"]
     files = dict(inventory())
     if sequence is not None:
         files["usr/share/owrt-remote/belt-agent-build"] = "0644"
@@ -146,6 +154,13 @@ def prepare_bundle(stage, sequence=None, revision=None):
                               and b't.me/+LZDsQJhUfcNhYWEy' not in line
                               and b'<div class="routerNavCaption">' not in line
                               and b'<div class="routerNavSep">' not in line)
+            asset = hashlib.sha256(update_ui((ROOT / "files/www/luci-static/resources/owrt_remote_update.js").read_text()).encode()).hexdigest()[:16]
+            data, count = re.subn(rb'(?m)^OWRT_REMOTE_UPDATE_ASSET_VERSION="[^"]*"$',
+                                  f'OWRT_REMOTE_UPDATE_ASSET_VERSION="{asset}"'.encode(), data)
+            if count != 1:
+                raise ValueError("Unexpected upstream update UI cache key")
+        if name == "www/luci-static/resources/owrt_remote_update.js":
+            data = update_ui(data.decode()).encode()
         path = stage / "files" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
@@ -153,7 +168,7 @@ def prepare_bundle(stage, sequence=None, revision=None):
     inventory_file = stage / "router-update.manifest"
     inventory_file.write_text("\n".join(manifest) + "\n")
     install = stage / "install.sh"
-    install.write_text(install_source(sequence))
+    install.write_text(install_source(sequence, version))
     for path in (install, stage / "files/usr/sbin/owrt-remote"):
         subprocess.run(["sh", "-n", str(path)], check=True)
     assets = [install, inventory_file]
@@ -168,20 +183,36 @@ def prepare_bundle(stage, sequence=None, revision=None):
         for path in assets))
 
 
-def install_source(sequence=None):
+def update_ui(source):
+    return replace(source, "install.hidden = data.status !== 'available';",
+                   "install.hidden = data.status !== 'available' || data.remote_install === true;")
+
+
+def install_source(sequence=None, version=126):
     source = (ROOT / "scripts/router-v126-local.sh").read_text()
     source = replace(source, "/panel-update-public-key.pem", "/belt-agent-public-key.pem")
     source = replace(source, "local-v126-r", "belt-v126-r")
-    source = replace(source, 'rm -f "$lock/pid";rmdir', 'rm -f "$lock/pid" "$lock/approve" "$lock/heartbeat.json" "$lock/belt-awaiting" "$lock/belt-trial";rmdir')
+    source = replace(source, 'rm -f "$lock/pid";rmdir', 'rm -f "$lock/pid" "$lock/approve" "$lock/heartbeat.json" "$lock/belt-awaiting" "$lock/belt-trial" "$lock/belt-cancel";rmdir')
+    source = replace(source, '        restore || { echo "Recovery incomplete; backup=$backup" >&2; }',
+                     '''        if restore; then echo BELT_AGENT_RESTORED
+        else echo "Recovery incomplete; backup=$backup" >&2; fi''')
     hooks = (ASSETS / "pilot.sh").read_text()
     source = replace(source, "if [ -f \"$backup/pending\" ];then", hooks + '\nif [ -f "$backup/pending" ];then')
     source = replace(source, '            [ "$(uci -q get owrtremote.main.transport_security || echo tls)" = tls ] || die \'apply the TLS config from Hub first\'',
                      '            pilot_preflight')
     source = replace(source, '    sync\n    [ "$was_running" = 0 ] || "$service" restart',
-                     '    [ -n "$ROOT" ] || pilot_restore\n    sync\n    [ "$was_running" = 0 ] || "$service" restart')
+                     '''    previous_matches || return 1
+    [ -n "$ROOT" ] || pilot_restore || return 1
+    sync || return 1
+    if [ "$was_running" = 1 ]; then
+        "$service" restart && "$service" running || return 1
+    fi''')
+    source = replace(source, 'then rm -f "$ROOT/$path"\n',
+                     'then rm -f "$ROOT/$path" || return 1\n')
+    source = replace(source, '    rm -f "$backup/pending"\n', '    rm -f "$backup/pending" || return 1\n')
     source = replace(source, '        printf \'%s\\n\' "$was_running" >"$backup/running"',
                      '        [ -n "$ROOT" ] || pilot_backup\n        printf \'%s\\n\' "$was_running" >"$backup/running"')
-    source = replace(source, "        changed=1\n", '        changed=1\n        : >"$lock/belt-trial"\n')
+    source = replace(source, "        changed=1\n", '        changed=1\n        printf \'%s\\n\' "$stage" >"$lock/belt-trial"\n')
     source = replace(source, '    status)\n', '    check)\n        [ -n "$ROOT" ] || pilot_preflight\n        ;;\n    status)\n')
     if sequence is not None:
         source = replace(source, 'belt-v126-r${candidate_release}-backup', f'belt-fork-{sequence}-backup')
@@ -194,19 +225,61 @@ if [ -f "$backup/pending" ];then""")
 if [ "$action" = recover ] && [ -z "$ROOT" ]; then
     [ "$(cat /etc/owrt-remote/belt-pending-stage)" = "$stage" ] || exit 1
 fi""")
-        source = replace(source, 'case "$action" in\n', 'case "$action" in\n    recover) exit 0 ;;\n')
+        source = replace(source, 'case "$action" in\n', '''case "$action" in
+    recover)
+        if [ -z "$ROOT" ]; then
+            if [ -L /etc/rc.d/.belt-S99owrt-remote ] && ! "$service" running; then
+                "$service" start || die 'boot recovery could not start the agent'
+            fi
+            pilot_finish_recovery || die 'could not restore the agent boot entry'
+        fi
+        exit 0
+        ;;
+''')
         source = replace(source, '\"$service\" running >/dev/null 2>&1 && was_running=1 || true',
                          '[ "$action" = recover ] || { "$service" running >/dev/null 2>&1 && was_running=1 || true; }')
         source = replace(source, '        : >"$backup/pending";sync', """        safe "$stage/recovery.sh"
         grep -Fqx "$(digest "$stage/recovery.sh")  recovery.sh" "$stage/local.manifest" || die 'recovery script checksum differs'
         [ -n "$ROOT" ] || pilot_arm_recovery
         : >"$backup/pending";sync""")
-        source = replace(source, '    rm -f "$backup/pending"\n', """    rm -f "$backup/pending"
-    [ -n "$ROOT" ] || rm -f /etc/owrt-remote/belt-pending-stage
+        source = replace(source, '    rm -f "$backup/pending" || return 1\n', """    if [ "$action" != recover ]; then
+        [ -n "$ROOT" ] || [ -e /etc/owrt-remote/belt-pending-stage ] || return 1
+    fi
+    rm -f "$backup/pending" || return 1
+    sync || return 1
+    if [ "$action" != recover ]; then
+        [ -n "$ROOT" ] || pilot_finish_recovery || return 1
+    fi
 """)
+        source = replace(source, "    restore || die 'incomplete installation recovery failed'",
+                         '''    [ -n "$ROOT" ] || : >"$lock/belt-trial"
+    [ "$action" != recover ] || was_running="$(cat "$backup/running")"
+    case "$was_running" in 0|1) ;; *) die 'invalid previous service state' ;; esac
+    rm -f "$backup/complete"
+    restore || die 'incomplete installation recovery failed'
+''')
         source = replace(source, '        changed=0\n', """        changed=0
-        [ -n "$ROOT" ] || rm -f /etc/owrt-remote/belt-pending-stage
+        [ -n "$ROOT" ] || pilot_finish_recovery || die 'could not restore the agent boot entry'
 """)
+        source = replace(source, '    rollback)\n', '''    rollback)
+        [ -n "$ROOT" ] || pilot_arm_recovery
+        : >"$backup/pending"
+        sync
+        : >"$lock/belt-trial"
+''')
+        # Refuse unrelated changes before arming an explicit rollback.
+        source = replace(source, """        [ -n "$ROOT" ] || pilot_arm_recovery
+        : >"$backup/pending"
+        sync
+        : >"$lock/belt-trial"
+        [ -f "$backup/complete" ] || die 'complete local backup missing'
+        matches || die 'later code edits detected; rollback refused'""",
+                         """        [ -f "$backup/complete" ] || die 'complete local backup missing'
+        matches || die 'later code edits detected; rollback refused'
+        [ -n "$ROOT" ] || pilot_arm_recovery
+        : >"$backup/pending"
+        sync
+        : >"$lock/belt-trial" """.rstrip())
         source = replace(source, '    install)\n', f"""    install)
         trust="$ROOT/etc/owrt-remote/belt-release-sequence"
         safe "$trust"
@@ -222,6 +295,11 @@ fi""")
         source = replace(source, '        : >"$backup/complete";', f"""        printf '%s %s\\n' {sequence} "$manifest_hash" >"$trust.new"
         mv -f "$trust.new" "$trust"
         : >"$backup/complete";""")
+    if version != 126:
+        source = replace(source, "'version 126'", f"'version {version}'")
+        source = replace(source, "'expected version 126'", f"'expected version {version}'")
+        source = replace(source, '[ "$version" -lt 126 ] || { [ "$version" = 126 ]',
+                         f'[ "$version" -lt {version} ] || {{ [ "$version" = {version} ]')
     return replace(source, "        matches || die 'installed files differ'",
                    '        [ -n "$ROOT" ] || pilot_confirm\n        matches || die \'installed files differ\'')
 

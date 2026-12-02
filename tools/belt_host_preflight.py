@@ -63,6 +63,12 @@ def report(policy, release, architecture, root):
         dependencies[key] = {"observed": detected[key], "minimum": expected, "ok": ok}
         if not ok:
             blockers.append(key)
+    if not version_ok(detected["openssl"], "3.0"):
+        ed25519 = run((sys.executable, "-c", "from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey; "
+                       "k=Ed25519PrivateKey.generate(); k.public_key().verify(k.sign(b'probe'), b'probe'); print('ok')")) == "ok"
+        dependencies["ed25519"] = {"ok": ed25519, "source": "python3-cryptography"}
+        if not ed25519:
+            blockers.append("python3-cryptography (Ed25519 on OpenSSL 1.1)")
     if release.get("ID") != "ubuntu" or not codename or release.get("VERSION_CODENAME") != codename:
         blockers.append("unsupported-host")
     if architecture not in policy["probe_architectures"]:

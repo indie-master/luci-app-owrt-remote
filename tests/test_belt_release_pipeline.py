@@ -1,12 +1,16 @@
 """Belt catalog, upstream intake, package identity and host inspection."""
 import importlib.util
 import json
+import hashlib
+import io
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tarfile
 import unittest
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "docker/hub"))
@@ -138,6 +142,75 @@ class BeltReleaseTests(unittest.TestCase):
         self.assertLess(script.index("openssl pkeyutl -verify"), script.index("sh ./install.sh"))
         self.assertEqual(subprocess.run(["sh", "-n"], input=script, text=True).returncode, 0)
 
+    def test_candidate_archive_checks_docker_configuration_and_zip_paths(self):
+        revision = self.data["revision"]
+        path = self.root / "hub.tar.gz"
+        config = {"os": "linux", "architecture": "amd64", "config": {"User": "23088:23088", "Labels": {
+            "org.opencontainers.image.revision": revision,
+            "org.router-orchestrator.hub-source-sha256": file_info(ROOT / "vps/owrt-remote-hub.py")["sha256"],
+        }}}
+
+        def image():
+            raw = json.dumps(config).encode()
+            digest = hashlib.sha256(raw).hexdigest()
+            cfg = "blobs/sha256/" + digest
+            with tarfile.open(path, "w:gz") as archive:
+                for name, blob in [(cfg, raw), ("manifest.json", json.dumps([{"Config": cfg}]).encode())]:
+                    info = tarfile.TarInfo(name)
+                    info.size = len(blob)
+                    archive.addfile(info, io.BytesIO(blob))
+            return "sha256:" + digest
+
+        pipeline.verify_image_archive(path, revision, image())
+        with self.assertRaisesRegex(ValueError, "image ID"):
+            pipeline.verify_image_archive(path, revision, "sha256:" + "0" * 64)
+        config["config"]["User"] = "0"
+        with self.assertRaisesRegex(ValueError, "identify"):
+            pipeline.verify_image_archive(path, revision, image())
+        zipped = self.root / "invalid.zip"
+        with zipfile.ZipFile(zipped, "w") as archive:
+            archive.writestr("../outside", "injected")
+        with self.assertRaisesRegex(ValueError, "archive member"):
+            pipeline.extract_candidate(zipped, self.root / "output", {"candidate.json": 300})
+
+    def test_restart_failure_keeps_pending_and_allows_signed_recovery_retry(self):
+        from tests import test_v126_router_patch as stock
+
+        fixture = stock.V126RouterPatchTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        (fixture.device / "etc/owrt-remote/belt-agent-public-key.pem").write_bytes(self.key.read_bytes())
+        fixture.stage = self.root / "sequence"
+        pipeline.builder.prepare_bundle(fixture.stage, 1, self.data["revision"])
+        service = "etc/init.d/owrt-remote"
+        old = fixture.device / service
+        flag = fixture.device / "test-fail-restart"
+        old.write_text(f'#!/bin/sh\n[ "$1" != restart ] || [ ! -e "{flag}" ]\n')
+        new = fixture.stage / "files" / service
+        new.write_text("#!/bin/sh\nexit 0\n")
+        manifest = fixture.stage / "router-update.manifest"
+        lines = manifest.read_text().splitlines()
+        manifest.write_text("\n".join(f"{file_info(new)['sha256']} 0755 {service}" if line.endswith(" " + service)
+                                      else line for line in lines) + "\n")
+        outer = fixture.stage / "local.manifest"
+        outer.write_text("\n".join(f"{file_info(manifest)['sha256']}  router-update.manifest" if line.endswith("  router-update.manifest")
+                                   else line for line in outer.read_text().splitlines()) + "\n")
+        for path in (manifest, outer):
+            pipeline.builder.sign(self.private, path)
+        installed = fixture.action("install")
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        flag.touch()
+        failed = fixture.action("rollback")
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertNotIn(b"V126_ROUTER_ROLLED_BACK", failed.stdout)
+        pending = fixture.device / "etc/owrt-remote/belt-fork-1-backup/pending"
+        self.assertTrue(pending.exists())
+        flag.unlink()
+        recovered = fixture.action("recover")
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertFalse(pending.exists())
+        installed = fixture.action("install")
+        self.assertEqual(installed.returncode, 0, installed.stderr)
 
 class SyncAndHostTests(unittest.TestCase):
     def test_same_release_downgrade_and_changed_ref(self):

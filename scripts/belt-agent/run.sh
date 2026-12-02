@@ -21,7 +21,8 @@ case "$action" in
         printf 'Pilot started. Log %s\n' "$log" ;;
     approve)
         lock=/tmp/owrt-remote-panel-update/lock
-        [ -f "$lock/belt-awaiting" ] || { echo 'No Belt pilot awaiting acceptance'; exit 1; }
+        [ -f "$lock/belt-awaiting" ] && [ "$(cat "$lock/belt-trial")" = "$stage" ] ||
+            { echo 'This Belt pilot is not awaiting acceptance'; exit 1; }
         touch "$lock/approve" ;;
     status|rollback) exec sh ./install.sh "$action" "$stage" ;;
     *) exit 2 ;;
