@@ -11,6 +11,9 @@ jobs:
     timeout-minutes: 18
     env:
       BELT_SOURCE: 7ff2cf43e2b400f1858d33a497110e2e161b4294
+      BRIDGE_SOURCE: daca8a5d35b7dbaf9959a379d19ed986aa942cc2
+      UCI: 74f6277aabffc943d026f406df57c22595134c42
+      BUSYBOX_IMAGE: busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
       XRAY: ghcr.io/xtls/xray-core@sha256:447ffc750a0b87d6e4f2c38425f68105bfc8c789e59c22d83b94eb7e1e648c50
       LEGACY_XRAY: ghcr.io/xtls/xray-core@sha256:592ec4d11f656db95598d01e76dbcc6e002d67360b96a5436500a938230f52c7
     steps:
@@ -26,6 +29,7 @@ jobs:
           python3 scripts/embed-file-manager.py --check
           python3 scripts/embed-hub-language.py --check
           python3 -m unittest tests.test_v126_tls_default tests.test_security_revision tests.test_reverse_firewall tests.test_xray_port_ownership tests.test_hub_update tests.test_hub_update_components tests.test_file_manager tests.test_mobile_api.MobileApiTests
+          python3 -m unittest tests.test_belt_upgrade_command
       - name: Build the reviewed source as a non-root HUB image
         run: |
           set -euo pipefail
@@ -41,9 +45,10 @@ jobs:
           fixture=$(mktemp -d)
           trap 'rm -rf -- "$fixture"' EXIT
           chmod 755 "$fixture"
-          git fetch --no-tags --depth=1 origin "$BELT_SOURCE"
-          test "$(git rev-parse FETCH_HEAD)" = "$BELT_SOURCE"
+          git fetch --no-tags --depth=1 origin "$BELT_SOURCE" "$BRIDGE_SOURCE"
           git show "$BELT_SOURCE:vps/owrt-remote-hub.py" > "$fixture/belt.py"
+          git show "$BRIDGE_SOURCE:vps/owrt-remote-hub.py" > "$fixture/bridge.py"
+          git show "$BRIDGE_SOURCE:docker/hub/belt_token_bridge.py" > "$fixture/belt_token_bridge.py"
           git show "$BELT_SOURCE:docker/transport_profiles.py" > "$fixture/transport_profiles.py"
           git show "$BELT_SOURCE:docker/xray_releases.py" > "$fixture/xray_releases.py"
           git show "$BELT_SOURCE:docker/host_adapter.py" > "$fixture/host_adapter.py"
@@ -64,3 +69,25 @@ jobs:
             --tmpfs /var/lib/owrt-remote:rw,nosuid,nodev,uid=23088,gid=23088,mode=0700 \
             --mount "type=bind,source=$fixture,target=/fixture,readonly" \
             owrt-v126-ci:"$(git rev-parse HEAD)" python /fixture/rehearsal.py
+      - name: Test real agents, password SSH, offline return and the exact rollback image
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/bridge" "$BRIDGE_SOURCE"
+          source=$(sha256sum "$RUNNER_TEMP/bridge/vps/owrt-remote-hub.py" | cut -d' ' -f1)
+          docker build --platform linux/amd64 --build-arg HUB_GIT_SHA="$BRIDGE_SOURCE" \
+            --build-arg HUB_SOURCE_SHA256="$source" -f "$RUNNER_TEMP/bridge/docker/hub/Dockerfile" \
+            -t belt-bridge:ci "$RUNNER_TEMP/bridge"
+          git init -q "$RUNNER_TEMP/uci"
+          git -C "$RUNNER_TEMP/uci" fetch --no-tags --depth=1 https://github.com/openwrt/uci.git "$UCI"
+          git -C "$RUNNER_TEMP/uci" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/uci" rev-parse HEAD)" = "$UCI"
+          (
+            cd "$RUNNER_TEMP/uci"
+            touch uci_config.h
+            gcc -Os -DUCI_PREFIX='"/usr"' -o uci cli.c libuci.c file.c util.c delta.c parse.c -ldl
+          )
+          busybox=$(docker create --platform linux/amd64 "$BUSYBOX_IMAGE")
+          trap 'docker rm "$busybox" >/dev/null' EXIT
+          docker cp "$busybox:/bin/busybox" "$RUNNER_TEMP/busybox"
+          tests/run_belt_token_rollover.sh belt-bridge:ci owrt-v126-ci:"$(git rev-parse HEAD)" \
+            "$RUNNER_TEMP/uci/uci" "$RUNNER_TEMP/busybox"

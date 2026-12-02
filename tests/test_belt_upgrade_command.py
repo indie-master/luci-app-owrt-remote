@@ -1,0 +1,143 @@
+"""Rehearse the operator transaction with real tar/SQLite and a local Docker stub."""
+import argparse
+import importlib.util
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+spec = importlib.util.spec_from_file_location("belt_upgrade", Path(__file__).parents[1] / "tools/upgrade_belt_hub.py")
+belt = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(belt)
+REVISION = "a" * 40
+PREVIOUS = "sha256:" + "1" * 64
+CANDIDATE = "sha256:" + "2" * 64
+BRIDGE = "sha256:" + "3" * 64
+
+
+class BeltUpgradeTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.state = self.root / "data"
+        self.state.mkdir()
+        (self.state / "agent.token").write_text("fixture-private-value\n")
+        (self.state / ".xray-maintenance-hold").touch()
+        self.config = self.root / ".env"
+        self.config.write_text("RO_HUB_IMAGE=" + belt.OLD_TAG + "\nRO_PORT=8088\n")
+        (self.root / "docker-compose.yml").touch()
+        source = self.root / "candidate"
+        (source / "vps").mkdir(parents=True)
+        (source / "vps/owrt-remote-hub.py").touch()
+        with sqlite3.connect(self.state / "hub.db") as db:
+            db.executescript("""
+                create table routers(id text, vless_uuid text, deleted_at integer, last_seen integer);
+                insert into routers values ('online','uuid-one',0,1), ('offline','uuid-two',0,null);
+                create table router_logs(content blob);
+                insert into router_logs values (x'6c6f6773');
+            """)
+        self.addCleanup(patch.stopall)
+        self.real_run = belt.run
+        self.running = True
+        self.image = PREVIOUS
+        self.reject = None
+        self.actions = []
+        patch.multiple(belt, ROOT=self.root, SOURCE=source, run=self.run_fake,
+                       invariants=lambda: {"hold": "pinned", "peers": ["unchanged"]},
+                       wait_health=self.health_fake).start()
+        self.args = argparse.Namespace(revision=REVISION, accept_read_only_logs=True, bridge_image=belt.BRIDGE_TAG)
+
+    def run_fake(self, *args, show=False):
+        if args[0] == "git":
+            return REVISION + "\n" if "rev-parse" in args else ""
+        if args[:2] == ("docker", "inspect"):
+            return json.dumps([{"State": {"Running": self.running}, "Id": self.image, "Image": self.image,
+                "Config": {"Image": belt.OLD_TAG, "Labels": {"com.docker.compose.config-hash": "live-config"},
+                    "Env": ["OWRT_REMOTE_PUBLIC_URL=https://belt.example.test",
+                    "OWRT_REMOTE_BIND=127.0.0.1", "OWRT_REMOTE_PORT=8088"]},
+                "Mounts": [{"Destination": "/var/lib/owrt-remote", "Type": "bind", "RW": True,
+                            "Source": str(self.state)}]}])
+        if args[:3] == ("docker", "image", "inspect"):
+            reference = args[-1]
+            if reference == belt.BRIDGE_TAG:
+                target, rev, source = BRIDGE, belt.BRIDGE_REV, belt.BRIDGE_SOURCE
+            elif reference in (belt.OLD_TAG, PREVIOUS):
+                target, rev, source = PREVIOUS, "", ""
+            else:
+                target, rev, source = CANDIDATE, REVISION, belt.contents_hash(belt.SOURCE / "vps/owrt-remote-hub.py")
+            return json.dumps([{"Id": target, "Size": 1000, "Architecture": "amd64",
+                                "Config": {"Labels": {belt.REV_LABEL: rev, belt.IMAGE_LABEL: source}}}])
+        if args[:3] == ("docker", "image", "save"):
+            Path(args[-2]).write_text(args[-1])
+            return ""
+        if args[:2] == ("docker", "build"):
+            return ""
+        if args[:2] == ("docker", "exec"):
+            return json.dumps([{"id": router, "legacy_allowed": 1, "confirmed_at": 0}
+                               for router in ("online", "offline")])
+        if args[:2] == ("docker", "compose"):
+            index = args.index("--env-file")
+            image = Path(args[index + 1]).read_text().splitlines()[0].split("=", 1)[1]
+            task = args[index + 2:]
+            if task[0] == "config":
+                if "--hash" in task:
+                    return "hub live-config\n"
+                return json.dumps({"services": {"hub": {"image": image}, "nginx": {"image": "constant"}}})
+            if task[0] == "stop":
+                self.assertEqual(task, ("stop", "hub"))
+                self.actions.append(task)
+                self.running = False
+                return ""
+            self.assertEqual(task, ("up", "-d", "--no-deps", "--no-build", "--pull", "never",
+                                    "--force-recreate", "hub"))
+            self.image = PREVIOUS if image == belt.OLD_TAG else image
+            self.running = True
+            self.actions.append(("up", self.image))
+            return ""
+        return self.real_run(*args, show=show)
+
+    def health_fake(self, port, image, _source, origin):
+        self.assertEqual(port, 8088)
+        self.assertEqual(origin, "https://belt.example.test")
+        self.assertTrue(self.running)
+        self.assertEqual(self.image, image)
+        if image == self.reject:
+            (self.state / "candidate-state").write_bytes(b"retain this state")
+            raise belt.Stop("simulated failed health result")
+
+    def checkpoint(self):
+        result, = self.root.glob("v126-checkpoint.*")
+        return result
+
+    def test_direct_upgrade_and_later_rollback_with_offline_router(self):
+        belt.upgrade(self.args)
+        self.assertEqual(self.actions, [("stop", "hub"), ("up", CANDIDATE)])
+        point = self.checkpoint()
+        self.assertEqual((point / "phase").read_text().strip(), "committed")
+        self.assertEqual(belt.contents_hash(point / "state.tar"),
+                         json.loads((point / "archives.json").read_text())["state.tar"])
+        self.assertNotIn("fixture-private-value", self.config.read_text())
+        (self.state / "post-migration-epoch").touch()
+        belt.manual_rollback(point)
+        self.assertEqual(self.actions[-1], ("up", BRIDGE))
+        self.assertIn(BRIDGE, self.config.read_text())
+        self.assertTrue((self.state / "post-migration-epoch").exists())
+
+    def test_failed_candidate_automatically_restarts_verified_bridge(self):
+        self.reject = CANDIDATE
+        with self.assertRaisesRegex(belt.Stop, "failed health"):
+            belt.upgrade(self.args)
+        self.assertEqual(self.actions, [("stop", "hub"), ("up", CANDIDATE), ("up", BRIDGE)])
+        self.assertIn(BRIDGE, self.config.read_text())
+        self.assertTrue((self.state / "candidate-state").exists())
+
+    def test_backup_failure_resumes_original_before_candidate_can_serve(self):
+        with patch.object(belt, "verified_backup", side_effect=belt.Stop("cannot verify backup")):
+            with self.assertRaisesRegex(belt.Stop, "cannot verify backup"):
+                belt.upgrade(self.args)
+        self.assertEqual(self.actions, [("stop", "hub"), ("up", PREVIOUS)])
+        self.assertIn(belt.OLD_TAG, self.config.read_text())

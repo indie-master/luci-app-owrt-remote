@@ -21,11 +21,13 @@ import urllib.request
 STATE = Path(os.environ["OWRT_REMOTE_STATE_DIR"])
 HUB = Path("/opt/owrt-remote/owrt-remote-hub.py")
 BELT = Path("/fixture/belt.py")
+BRIDGE = Path("/fixture/bridge.py")
 XRAY = Path("/fixture/xray")
 LEGACY_XRAY = Path("/fixture/xray-legacy")
 ARCHIVE = b"Belonging to Belt: <archived log>\n"
 PASSWORD = "fixture-owner-password"
 ENV = dict(os.environ, OWRT_REMOTE_XRAY_CONTROL_BACKEND="host_adapter",
+           OWRT_REMOTE_BELT_BRIDGE="1",
            OWRT_REMOTE_HOST_ADAPTER_SOCKET="/tmp/v126-adapter.sock",
            OWRT_REMOTE_PUBLIC_URL="https://belt.example.test")
 OPERATIONS = []
@@ -51,6 +53,8 @@ def request(path, payload=None, *, cookie="", bearer="", status=200):
         headers["Cookie"] = "owrt_remote_session=" + cookie + "; owrt_remote_ios_app=standalone"
     if bearer:
         headers["Authorization"] = "Bearer " + bearer
+        # Belt's loopback backend receives this from the TLS-terminating nginx.
+        headers["X-Forwarded-Proto"] = "https"
     if payload is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(f"http://127.0.0.1:{HUB_PORT}" + path, headers=headers,
@@ -228,6 +232,7 @@ def main():
                     "reverse_tag": f"reverse-{name}", "ssh_reverse_tag": f"reverse-{name}-ssh",
                 })
                 rows.append(dict(row))
+            offline = dict(belt.upsert_router(db, {"id": "offline", "name": "offline", "vps_transport": "tcp"}))
             db.execute("insert into router_logs(router_id,content) values (?,?)", ("wss", ARCHIVE))
         (STATE / "unknown-archive").mkdir()
         (STATE / "unknown-archive" / "old.log").write_bytes(ARCHIVE)
@@ -289,17 +294,21 @@ def main():
             assert handler.prepare_ssh_askpass(env, PASSWORD) is None
             assert subprocess.check_output([env["SSH_ASKPASS"]], text=True, env=env).strip() == PASSWORD
             for row in rows:
-                request("/api/heartbeat", {"id": row["id"]}, bearer=credentials, status=401)
+                legacy_reply = json.loads(request("/api/heartbeat", {"id": row["id"]}, bearer=credentials))
+                assert legacy_reply["ok"] and not legacy_reply["heartbeat_ignored"] and not legacy_reply["xray_command"]
                 token = hub.router_agent_token(row)
                 reply = json.loads(request("/api/heartbeat", {"id": row["id"], "xray": "running",
                                                                "event": "wan-reconnect"}, bearer=token))
                 assert reply["ok"] and not reply["hub_update"] and not reply["heartbeat_ignored"]
+                request("/api/heartbeat", {"id": row["id"]}, bearer=credentials, status=401)
                 other = "tcp" if row["id"] == "wss" else "wss"
                 request("/api/heartbeat", {"id": other}, bearer=token, status=401)
                 assert direct_reverse(row)
                 assert b"OWRT reverse LuCI fixture" in request("/access/" + row["id"] + "/", cookie=cookie)
                 assert json.loads(request("/api/ssh/" + row["id"] + "/check", cookie=cookie))["tcp_ok"]
                 request("/router/" + row["id"] + "/config", cookie=cookie, status=409)
+            reply = json.loads(request("/api/heartbeat", {"id": offline["id"]}, bearer=credentials))
+            assert reply["router"]["online"] and not reply["heartbeat_ignored"]
             assert request("/api/router/wss/logs/download", cookie=cookie) == expected_log
             assert b"&lt;archived log&gt;" in request("/router/wss/logs", cookie=cookie)
             request("/api/router/wss/logs/download", status=401)
@@ -318,14 +327,16 @@ def main():
         # The previous source boots on the latest state. A backup restore is
         # separately checked above, with no overwrite of candidate writes.
         with ExitStack() as previous:
-            app_process(previous, "rollback-hub", BELT)
-            await_test(lambda: health(BELT))
+            app_process(previous, "rollback-hub", BRIDGE)
+            await_test(lambda: health(BRIDGE))
             for channel, stream in sessions:
                 channel.sendall(b"same connection across HUB rollback\n")
                 assert stream.readline(256) == b"same connection across HUB rollback\n"
             for row in rows:
                 assert direct_reverse(row)
-                assert json.loads(request("/api/heartbeat", {"id": row["id"]}, bearer=credentials))["ok"]
+                assert json.loads(request("/api/heartbeat", {"id": row["id"]}, bearer=hub.router_agent_token(row)))["ok"]
+                request("/api/heartbeat", {"id": row["id"]}, bearer=credentials, status=401)
+            assert json.loads(request("/api/heartbeat", {"id": offline["id"]}, bearer=credentials))["ok"]
             assert hub.verify_password_login("fixture-owner", PASSWORD)[0]
         with closing(sqlite3.connect(STATE / "hub.db")) as db:
             assert db.execute("pragma integrity_check").fetchone() == ("ok",)

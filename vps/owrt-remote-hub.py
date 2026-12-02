@@ -4617,7 +4617,7 @@ def xray_control_snapshot(conn, router_id):
             'history': [dict(item) for item in conn.execute('select * from router_xray_commands where router_id=? and hidden=0 order by created_at desc,rowid desc limit 30', (router_id,))]}
 
 
-def heartbeat(conn, payload):
+def heartbeat(conn, payload, *, commit=True):
     router_id = clean_router_id(payload.get("id"))
     # Serialize the read/compare/write, including concurrent manual heartbeats.
     conn.execute('update routers set last_seen=last_seen where id=?', (router_id,))
@@ -4630,7 +4630,8 @@ def heartbeat(conn, payload):
         # instance with the same ID. New config carries a new VLESS identity.
         router = row_to_router(row)
         router['_heartbeat_ignored'] = True
-        conn.commit()
+        if commit:
+            conn.commit()
         return router
     ts = now_ts()
     previous = router_reported_status(row) if row else {}
@@ -4737,7 +4738,8 @@ def heartbeat(conn, payload):
             row['vless_uuid'],
         ),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     if not changed.rowcount:
         router = row_to_router(get_router(conn, router_id))
         router['_heartbeat_ignored'] = True
@@ -4747,10 +4749,12 @@ def heartbeat(conn, payload):
     new_endpoint = tachyon.get('port', 0) if tachyon.get('installed') and tachyon.get('mode') == 'standalone' else 0
     tachyon_reload = old_endpoint != new_endpoint
     if tachyon.get('installed') and tachyon.get('mode') == 'standalone' and not row['tachyon_entry_port']:
-        conn.execute('begin immediate')
+        if commit:
+            conn.execute('begin immediate')
         current = get_active_router(conn, router_id)
         if not current or current['vless_uuid'] != row['vless_uuid']:
-            conn.commit()
+            if commit:
+                conn.commit()
             router = row_to_router(get_router(conn, router_id))
             router['_heartbeat_ignored'] = True
             return router
@@ -4758,7 +4762,8 @@ def heartbeat(conn, payload):
         if not current_entry:
             conn.execute('update routers set tachyon_entry_port=? where id=?', (allocate_tachyon_entry(conn), router_id))
             tachyon_reload = True
-        conn.commit()
+        if commit:
+            conn.commit()
     router = row_to_router(get_router(conn, router_id))
     entry_now = int(router.get("entry_port") or 0)
     ssh_entry_now = int(router.get("ssh_entry_port") or 0)
@@ -20023,6 +20028,7 @@ class App:
         self.db_path = Path(db_path)
         self.session_token = session
         self.agent_token = agent
+        self.belt_legacy_token = ""
         self.public_url = public_url.rstrip("/")
         self.router_state_lock = threading.Lock()
         self.xray_control_csrf = secrets.token_urlsafe(32)
@@ -23728,15 +23734,35 @@ exit 127
             return
         if path == "/api/heartbeat":
             try:
+                bridge = bool(self.app.belt_legacy_token)
+                if bridge and (self.headers.get("Transfer-Encoding")
+                               or not 0 < int(self.headers.get("Content-Length", "0")) <= 131072):
+                    self.send_json(413, {"ok": False, "error": "invalid heartbeat length"})
+                    return
                 payload = self.read_payload()
-                scoped=self.agent_ok(payload)
-                if not scoped:
+                if not bridge and not self.agent_ok(payload):
                     self.send_json(401, {"ok": False, "error": "bad router agent credential"})
                     return
                 with self.app.conn() as conn:
-                    router = heartbeat(conn, payload)
+                    scoped = True
+                    if bridge:
+                        from belt_token_bridge import authorize, confirm
+                        router_id = payload.get("id") if isinstance(payload, dict) else None
+                        https = isinstance(self.request, ssl.SSLSocket) or (
+                            self.client_address[0] in {"127.0.0.1", "::1"} and self.request_scheme() == "https")
+                        conn.execute("begin immediate")
+                        credential_row, scoped = authorize(
+                            conn, router_id, self.headers.get("Authorization", ""),
+                            self.app.belt_legacy_token, self.app.agent_token, https)
+                        if credential_row is None:
+                            self.send_json(401, {"ok": False, "error": "bad router agent credential"})
+                            return
+                    router = heartbeat(conn, payload, commit=not bridge)
                     heartbeat_ignored = router.pop('_heartbeat_ignored', False)
-                    xray_command = None if heartbeat_ignored else xray_control_exchange(conn, router['id'], payload)
+                    if bridge and scoped and not heartbeat_ignored:
+                        confirm(conn, credential_row)
+                    xray_command = (xray_control_exchange(conn, router['id'], payload)
+                                    if scoped and not heartbeat_ignored else None)
                     if heartbeat_ignored:
                         # A retired agent must not receive the new instance's
                         # tunnel credentials in the heartbeat response.
@@ -25088,7 +25114,13 @@ def make_http_server(app, host, port, tls_cert="", tls_key=""):
 
 def cmd_serve(args):
     hub_prepare_mobile_api()
-    app = App(args.db, session_token(), agent_token(), args.public_url)
+    legacy, master = "", None
+    if DOCKER_RUNTIME:
+        from belt_token_bridge import initialize_belt_upgrade
+        with connect(args.db) as conn:
+            legacy, master = initialize_belt_upgrade(conn, STATE_DIR)
+    app = App(args.db, session_token(), master or agent_token(), args.public_url)
+    app.belt_legacy_token = legacy
     health_host = args.host if args.host not in {'', '0.0.0.0', '::'} else ('::1' if args.host == '::' else '127.0.0.1')
     app.hub_update.health_url = 'http://' + ('[' + health_host + ']' if ':' in health_host else health_host) + ':' + str(args.port) + '/health'
     with app.conn():

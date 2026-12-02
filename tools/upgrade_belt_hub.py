@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""Replace only the Belt HUB from a pinned, clean v126 checkout."""
+import argparse
+from contextlib import closing
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlsplit
+from urllib.request import build_opener, ProxyHandler
+
+ROOT = Path("/opt/router-orchestrator")
+SOURCE = Path(__file__).resolve().parents[1]
+HUB = "router-orchestrator-hub"
+PEERS = ("router-orchestrator-xray", "router-orchestrator-nginx")
+XCONFIG = Path("/etc/xray/owrt-remote.json")
+ADAPTER = Path("/run/router-orchestrator/control.sock")
+LOCK = "/run/lock/belt-agent-token-migration.lock"
+OLD_TAG = "router-orchestrator-hub:unified-7ff2cf43e2b4"
+OLD_SOURCE = "7518228147dd54164bdbbdd5266ee2158429c7d0ad3585467a5e97fd7c04d4b2"
+BRIDGE_REV = "daca8a5d35b7dbaf9959a379d19ed986aa942cc2"
+BRIDGE_SOURCE = "3d5410dae5748e5e20e9c5c3b74d8175a3cd3496875fe8b82583aa825544d890"
+BRIDGE_TAG = "router-orchestrator-hub:belt-token-bridge-" + BRIDGE_REV[:12]
+BRIDGE_TOOL = "/opt/owrt-remote/belt_token_bridge.py"
+IMAGE_LABEL = "org.router-orchestrator.hub-source-sha256"
+REV_LABEL = "org.opencontainers.image.revision"
+NO_PROXY = build_opener(ProxyHandler({}))
+
+
+class Stop(RuntimeError):
+    pass
+
+
+def require(condition, reason):
+    if not condition:
+        raise Stop(reason)
+
+
+def run(*argv, show=False):
+    result = subprocess.run(argv, text=True, stdout=None if show else subprocess.PIPE,
+                            stderr=None if show else subprocess.PIPE, check=False)
+    require(result.returncode == 0, f"{argv[0]} {argv[1]} failed (exit {result.returncode})")
+    return result.stdout
+
+
+def docker_json(*argv):
+    return json.loads(run("docker", *argv))
+
+
+def image(reference, revision=None, source=None):
+    item, = docker_json("image", "inspect", reference)
+    require(re.fullmatch(r"sha256:[0-9a-f]{64}", item["Id"]), "Invalid image ID")
+    if revision:
+        labels = item["Config"]["Labels"] or {}
+        require(item["Architecture"] == "amd64" and labels.get(REV_LABEL) == revision
+                and labels.get(IMAGE_LABEL) == source, "HUB image provenance differs from the reviewed build")
+    return item
+
+
+def compose(settings, *argv, show=False):
+    return run("docker", "compose", "--project-directory", str(ROOT), "-f",
+               str(ROOT / "docker-compose.yml"), "--env-file", str(settings), *argv, show=show)
+
+
+def contents_hash(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def invariants():
+    files = [ROOT / "data/.xray-maintenance-hold", XCONFIG, ROOT / "docker-compose.yml"]
+    require(all(p.is_file() and not p.is_symlink() for p in files) and ADAPTER.is_socket(),
+            "HOLD, Xray configuration, Compose and Host Adapter must be intact")
+    peers = docker_json("inspect", *PEERS)
+    require(all(item["State"]["Running"] for item in peers), "Existing Xray and nginx must be running")
+    return {"files": {str(p): contents_hash(p) for p in files},
+            "peers": [[p["Id"], p["Image"], p["State"]["Pid"]] for p in peers]}
+
+
+def db_snapshot(state):
+    database = state / "hub.db"
+    require(database.is_file() and not database.is_symlink(), "Belt SQLite state is missing")
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+        require(db.execute("pragma integrity_check").fetchall() == [("ok",)], "SQLite integrity check failed")
+        require(db.execute("select 1 from sqlite_master where type='table' and name='router_logs'").fetchone(),
+                "Belt Global Logs archive is missing")
+        roster = db.execute("select id, vless_uuid from routers where coalesce(deleted_at,0)=0 order by id").fetchall()
+        require(bool(roster) and all(uuid for _, uuid in roster), "Incomplete Belt router roster")
+        return roster
+
+
+def atomically(path, data):
+    fd, pending = tempfile.mkstemp(prefix=".belt-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(pending, path)
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        Path(pending).unlink(missing_ok=True)
+
+
+def save_json(path, value):
+    atomically(path, json.dumps(value).encode() + b"\n")
+
+
+def settings_for(checkpoint, name, old, target, model):
+    updated, count = re.subn(rb"(?m)^RO_HUB_IMAGE=[^\r\n]*$", b"RO_HUB_IMAGE=" + target.encode(), old)
+    require(count == 1, "Exactly one RO_HUB_IMAGE assignment is required")
+    settings = checkpoint / (name + ".env")
+    atomically(settings, updated)
+    result = json.loads(compose(settings, "config", "--format", "json"))
+    require(result["services"]["hub"]["image"] == target, "Compose image override failed")
+    result["services"]["hub"]["image"] = model["services"]["hub"]["image"]
+    require(model == result, "The resolved Compose model must change only the HUB image")
+    return settings
+
+
+def wait_health(port, expected_image, expected_source, origin):
+    deadline = time.monotonic() + 105
+    while time.monotonic() < deadline:
+        try:
+            endpoints = (f"http://127.0.0.1:{port}", origin)
+            for endpoint in endpoints:
+                url = endpoint.rstrip("/") + "/health?panel-update=1"
+                with NO_PROXY.open(url, timeout=3) as response:
+                    health = json.load(response)
+                    if response.geturl() != url or health.get("ok") is not True or health.get("revision") != expected_source:
+                        break
+            else:
+                item, = docker_json("inspect", HUB)
+                if item["State"]["Running"] and item["Image"] == expected_image:
+                    return
+        except (OSError, ValueError, Stop):
+            pass
+        time.sleep(2)
+    raise Stop("HUB health or running image did not match the reviewed build")
+
+
+def recreate(settings):
+    compose(settings, "up", "-d", "--no-deps", "--no-build", "--pull", "never",
+            "--force-recreate", "hub", show=True)
+
+
+def verify_roster(expected, *, allow_new=False):
+    status = json.loads(run("docker", "exec", HUB, "python", BRIDGE_TOOL, "status"))
+    proven = {row["id"] for row in status if row["confirmed_at"] or row["legacy_allowed"]}
+    require(expected <= proven and (allow_new or proven == expected),
+            "Running HUB did not verify the Belt credential roster")
+
+
+def verified_backup(checkpoint, state, images):
+    archive = checkpoint / "state.tar"
+    flags = ("--acls", "--xattrs", "--numeric-owner")
+    run("tar", *flags, "--one-file-system", "-C", str(state), "-cpf", str(archive), ".")
+    with tempfile.TemporaryDirectory(prefix="restore-check-", dir=checkpoint) as restore:
+        run("tar", *flags, "-C", restore, "-xpf", str(archive))
+        run("diff", "-qr", "--no-dereference", str(state), restore)
+        roster = db_snapshot(Path(restore))
+    archive_paths = [archive]
+    for name, tag in images.items():
+        path = checkpoint / (name + "-image.tar")
+        run("docker", "image", "save", "-o", str(path), tag)
+        archive_paths.append(path)
+    for path in archive_paths:
+        with path.open("rb") as stream:
+            os.fsync(stream.fileno())
+    save_json(checkpoint / "archives.json", {p.name: contents_hash(p) for p in archive_paths})
+    return roster
+
+
+def port_and_mount(item):
+    variables = dict(entry.split("=", 1) for entry in item["Config"]["Env"])
+    matches = [mount for mount in item["Mounts"] if mount["Destination"] == "/var/lib/owrt-remote"]
+    state = ROOT / "data"
+    require(len(matches) == 1 and matches[0]["Type"] == "bind" and matches[0]["RW"]
+            and matches[0]["Source"] == str(state) and state.is_dir() and not state.is_symlink(),
+            "Belt state mount differs from the reviewed layout")
+    url = urlsplit(variables.get("OWRT_REMOTE_PUBLIC_URL", ""))
+    require(url.scheme == "https" and url.hostname and not url.username and not url.password
+            and url.path in ("", "/") and not url.query and not url.fragment,
+            "The live HUB must use its existing canonical HTTPS origin")
+    port = int(variables.get("OWRT_REMOTE_PORT", "8088"))
+    require(1 <= port <= 65535 and variables.get("OWRT_REMOTE_BIND") == "127.0.0.1",
+            "The live HUB backend must listen on loopback")
+    return port, state, variables
+
+
+def finish(checkpoint, phase, settings):
+    current = (ROOT / ".env").read_bytes()
+    require(any(current == (checkpoint / name).read_bytes() for name in ("previous.env", "candidate.env", "rollback.env")),
+            "The active .env changed outside this upgrade")
+    atomically(ROOT / ".env", settings.read_bytes())
+    atomically(checkpoint / "phase", (phase + "\n").encode())
+
+
+def rollback(checkpoint, record, *, previous=False):
+    name = "previous" if previous else "rollback"
+    target = record[name]
+    require(invariants() == record["invariants"], "HOLD, Xray, nginx or Compose changed during the operation")
+    settings = checkpoint / (name + ".env")
+    recreate(settings)
+    wait_health(record["port"], target, OLD_SOURCE if previous else BRIDGE_SOURCE, record["origin"])
+    if not previous:
+        # The same SQLite and key epoch remain live, including any later confirmations.
+        status = json.loads(run("docker", "exec", HUB, "python", BRIDGE_TOOL, "status"))
+        require(isinstance(status, list), "Rollback credential epoch could not be verified")
+    require(invariants() == record["invariants"], "HOLD, Xray, nginx or Compose changed during rollback")
+    finish(checkpoint, "rolled-back", settings)
+
+
+def upgrade(args):
+    require(re.fullmatch(r"[a-f0-9]{40}", args.revision or "") and args.accept_read_only_logs,
+            "Supply the reviewed --revision and acknowledge the Global Logs intake pause")
+    require(run("git", "-C", str(SOURCE), "rev-parse", "HEAD").strip() == args.revision
+            and not run("git", "-C", str(SOURCE), "status", "--porcelain").strip(),
+            "Use a clean checkout at the exact reviewed revision")
+    current, = docker_json("inspect", HUB)
+    require(current["State"]["Running"] and current["Config"]["Image"] == OLD_TAG, "Expected the original running Belt HUB")
+    port, state, variables = port_and_mount(current)
+    baseline = invariants()
+    require(bool(variables.get("OWRT_REMOTE_AGENT_TOKEN")) or (state / "agent.token").is_file(),
+            "Original Belt credential is unavailable")
+    origin = variables["OWRT_REMOTE_PUBLIC_URL"]
+    wait_health(port, current["Image"], OLD_SOURCE, origin)
+    db_snapshot(state)
+    bridge = image(args.bridge_image, BRIDGE_REV, BRIDGE_SOURCE)
+    settings = ROOT / ".env"
+    require(settings.is_file() and not settings.is_symlink(), "Expected the original Belt .env")
+    old = settings.read_bytes()
+    model = json.loads(compose(settings, "config", "--format", "json"))
+    require(image(model["services"]["hub"]["image"])["Id"] == current["Image"],
+            "Live HUB image differs from the resolved Compose model")
+    current_hash = current["Config"]["Labels"].get("com.docker.compose.config-hash")
+    require(bool(current_hash) and compose(settings, "config", "--hash", "hub").split() == ["hub", current_hash],
+            "Live HUB configuration differs from the existing Compose settings")
+    source_hash = contents_hash(SOURCE / "vps/owrt-remote-hub.py")
+    tag = "router-orchestrator-hub:v126-r10-" + args.revision[:12]
+    run("docker", "build", "--platform", "linux/amd64", "-f", str(SOURCE / "docker/hub/Dockerfile"),
+        "--build-arg", "HUB_SOURCE_SHA256=" + source_hash, "--build-arg", "HUB_GIT_SHA=" + args.revision,
+        "-t", tag, str(SOURCE), show=True)
+    candidate = image(tag, args.revision, source_hash)["Id"]
+    state_size = int(run("du", "-sb", str(state)).split()[0])
+    require(shutil.disk_usage(ROOT).free > state_size * 2 + bridge["Size"] + image(current["Image"])["Size"] + 32 * 1024**2,
+            "Not enough space for the backup and verification copy")
+
+    checkpoint = Path(tempfile.mkdtemp(prefix="v126-checkpoint.", dir=ROOT))
+    print(f"Checkpoint {checkpoint}", flush=True)
+    record = {"port": port, "origin": origin, "invariants": baseline, "previous": current["Image"],
+              "candidate": candidate, "rollback": bridge["Id"]}
+    # Keep the original tagged Compose setting for a pre-cutover recovery.
+    atomically(checkpoint / "previous.env", old)
+    next_settings = settings_for(checkpoint, "candidate", old, candidate, model)
+    settings_for(checkpoint, "rollback", old, bridge["Id"], model)
+    save_json(checkpoint / "upgrade.json", record)
+    require(settings.read_bytes() == old and invariants() == baseline
+            and docker_json("inspect", HUB)[0]["Id"] == current["Id"], "Belt changed during preflight")
+
+    candidate_attempted = False
+    try:
+        atomically(checkpoint / "phase", b"stopping\n")
+        compose(checkpoint / "previous.env", "stop", "hub", show=True)
+        require(not docker_json("inspect", HUB)[0]["State"]["Running"], "Failed to stop the SQLite writer")
+        roster = verified_backup(checkpoint, state, {"previous": current["Image"], "bridge": bridge["Id"]})
+        atomically(checkpoint / "phase", b"candidate\n")
+        candidate_attempted = True
+        recreate(next_settings)
+        wait_health(port, candidate, source_hash, origin)
+        verify_roster({router_id for router_id, _ in roster})
+        require(invariants() == baseline, "HOLD, Xray, nginx or Compose changed during the operation")
+        finish(checkpoint, "committed", next_settings)
+    except (Exception, KeyboardInterrupt):
+        print("Upgrade stopped. Returning the HUB to a compatible image.", file=sys.stderr, flush=True)
+        try:
+            rollback(checkpoint, record, previous=not candidate_attempted)
+        except (Exception, KeyboardInterrupt) as error:
+            raise Stop(f"Automatic rollback could not be verified. Preserve live state and use {checkpoint}. {error}") from None
+        raise
+    print("v126 HUB ready. Offline routers retain their rostered shared token. Token changes are a separate step.")
+
+
+def manual_rollback(path):
+    require(path.parent == ROOT and path.name.startswith("v126-checkpoint.") and not path.is_symlink(),
+            "Use the checkpoint printed by this command")
+    phase = (path / "phase").read_text().strip()
+    require(phase in {"stopping", "candidate", "committed"}, "Checkpoint has no rollback pending or available")
+    record = json.loads((path / "upgrade.json").read_text())
+    current = (ROOT / ".env").read_bytes()
+    require(any(current == (path / name).read_bytes() for name in ("previous.env", "candidate.env", "rollback.env")),
+            "The active .env no longer belongs to this checkpoint")
+    rollback(path, record, previous=phase == "stopping")
+    print("HUB rollback verified")
+
+
+def interrupt(*_):
+    raise KeyboardInterrupt
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--revision")
+    parser.add_argument("--bridge-image", default=BRIDGE_TAG)
+    parser.add_argument("--accept-read-only-logs", action="store_true")
+    parser.add_argument("--rollback", type=Path, metavar="CHECKPOINT")
+    args = parser.parse_args()
+    require(os.geteuid() == 0, "Run this command as root on the approved Belt host")
+    os.umask(0o077)
+    for key in ("RO_HUB_IMAGE", "COMPOSE_FILE", "COMPOSE_PROJECT_NAME", "COMPOSE_ENV_FILES", "COMPOSE_PROFILES"):
+        os.environ.pop(key, None)
+    signal.signal(signal.SIGTERM, interrupt)
+    signal.signal(signal.SIGHUP, interrupt)
+    fd = os.open(LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd):
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.rollback:
+            manual_rollback(args.rollback.absolute())
+        else:
+            upgrade(args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Stop, OSError, ValueError, KeyError, sqlite3.Error) as error:
+        sys.exit(str(error))
+    except KeyboardInterrupt:
+        sys.exit("Interrupted")
