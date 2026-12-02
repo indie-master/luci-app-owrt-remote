@@ -181,8 +181,8 @@ def import_certificate(hostname, *, root=MOUNTED_TLS, pairs=None, roots=SOURCE_R
                 shutil.rmtree(temp)
     raise ProfileError("no valid existing certificate found in approved source directories")
 
-def managed_acme(stack, hostname, *, reader_gid):
-    """Issue/renew a dedicated DNS-01 lineage and snapshot it for review."""
+def issue_acme(stack, hostname):
+    """Issue or renew a dedicated DNS-01 lineage without touching system Certbot."""
     from stack_runtime import protected
 
     name = domain(hostname)
@@ -215,6 +215,11 @@ def managed_acme(stack, hostname, *, reader_gid):
     except (OSError, subprocess.SubprocessError):
         raise ProfileError("managed ACME issuance or renewal failed") from None
     stack.guard()
-    lineage = config / "live" / name
-    return import_certificate(name, root=Path(stack.config["RO_TLS_DIR"]), reader_gid=reader_gid,
+    return config, config / "live" / name
+
+
+def managed_acme(stack, hostname, *, reader_gid):
+    """Issue/renew a dedicated DNS-01 lineage and snapshot it for review."""
+    config, lineage = issue_acme(stack, hostname)
+    return import_certificate(hostname, root=Path(stack.config["RO_TLS_DIR"]), reader_gid=reader_gid,
                               pairs=[(lineage / "fullchain.pem", lineage / "privkey.pem")], roots=[config])
