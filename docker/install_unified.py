@@ -462,7 +462,7 @@ def prepare_terminal():
     if not user:
         m.require(not exists(TERMINAL_HOME), "Unexpected terminal home")
         run("useradd", "--create-home", "--home-dir", TERMINAL_HOME, "--shell", "/bin/bash",
-            "--comment", TERMINAL_MARK, "-K", "CREATE_MAIL_SPOOL=no", TERMINAL_USER)
+            "--comment", TERMINAL_MARK, TERMINAL_USER)
         user = account()
     m.require(user.pw_gecos == TERMINAL_MARK and user.pw_dir == str(TERMINAL_HOME)
               and user.pw_uid != 0, "Foreign terminal user")
