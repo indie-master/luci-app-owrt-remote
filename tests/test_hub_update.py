@@ -121,6 +121,20 @@ class UpdateTests(unittest.TestCase):
         (self.directory / 'release.json').write_bytes(encoded)
         (self.directory / 'release.sig').write_bytes(self.signing_key.sign(encoded))
 
+    def test_docker_never_offers_the_upstream_installer(self):
+        revision = "d" * 40
+        with mock.patch.object(hub, "DOCKER_RUNTIME", True), \
+                mock.patch.dict(os.environ, {"OWRT_REMOTE_DOCKER_REVISION": revision}), \
+                mock.patch.object(self.manager, "fetch_candidate") as upstream:
+            self.manager.check(force=True)
+            status = self.manager.snapshot()
+        upstream.assert_not_called()
+        self.assertEqual(status["current_version"], hub.HUB_LOADED_VERSION)
+        self.assertEqual(status["current_release"], hub.HUB_LOADED_RELEASE)
+        self.assertEqual(status["docker_revision"], revision)
+        self.assertIsNone(status["docker_candidate"])
+        self.assertFalse(status["available"] or status["checked"] or status["checking"])
+
     def test_check_uses_own_repository_even_when_version_is_unchanged(self):
         for source in ('https://raw.githubusercontent.com/kzolotarev95/luci-app-owrt-remote/main',
                        'https://gitverse.ru/api/repos/kzolotarev95/luci-app-owrt-remote/raw/branch/main'):

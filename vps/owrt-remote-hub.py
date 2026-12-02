@@ -15700,7 +15700,7 @@ function initHubUpdate() {{
         button.title = state.notice;
       }});
       message(state.current_version + '-r' + state.current_release + ' · Docker ' +
-              (state.docker_revision || state.current_revision).slice(0, 12) + '. ' + state.notice);
+              (state.docker_revision ? state.docker_revision.slice(0, 12) : 'без метки ревизии') + '. ' + state.notice);
       return;
     }}
     const job = state.job || {{}}, busy = active(job), failed = job.status === 'failed';
@@ -20058,7 +20058,7 @@ class HubUpdateManager:
             return {"runtime": "docker", "current_version": HUB_LOADED_VERSION,
                     "current_release": HUB_LOADED_RELEASE, "current_revision": HUB_LOADED_REVISION,
                     "docker_revision": docker_revision, "docker_candidate": None,
-                    "available": False, "checked": True, "checking": False, "job": {},
+                    "available": False, "checked": False, "checking": False, "job": {},
                     "notice": "Совместимый Docker-кандидат не подтверждён. Обновление выполняется оператором.",
                     "csrf": self.csrf}
         with self.lock:

@@ -202,6 +202,36 @@ def old_phase():
     Path("/tmp/archive").write_bytes(log_bytes())
 
 
+def verify_password_file_manager(row, directory, hostkey):
+    path = "/opt/owrt-remote/owrt-remote-hub.py"
+    spec = importlib.util.spec_from_file_location("belt_file_manager", path)
+    app = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(app)
+    manager = app.hub_file_manager_module().Manager(directory / "files")
+    handler = app.Handler.__new__(app.Handler)
+    # Pin the known fixture host key before the first password-bearing request.
+    alias = "owrt-file-" + manager.identity(row)
+    manager.directory.mkdir(mode=0o700)
+    fields = hostkey.with_suffix(".pub").read_text().split()
+    known = manager.directory / (alias + ".known_hosts")
+    known.write_text(f"{alias} {fields[0]} {fields[1]}\n")
+    known.chmod(0o600)
+    password = SSH_PASSWORD.decode()
+    assert manager.connect(handler, row, "fixture", password)["connected"]
+    target = directory / "router-files"
+    manager.execute(handler, row, "mkdir", str(target), password)
+    payload = b"fixture binary\x00 data\n"
+    child = str(target / "sample.bin")
+    manager.execute(handler, row, "upload", child, password, data=payload)
+    listed, = manager.execute(handler, row, "list", str(target), password)["entries"]
+    assert listed["name"] == "sample.bin"
+    downloaded = manager.execute(handler, row, "download", child, password)
+    assert downloaded["data"] == payload
+    manager.execute(handler, row, "delete", child, password, expected=downloaded["revision"])
+    assert not manager.execute(handler, row, "list", str(target), password)["entries"]
+    print("File Manager password SSH: pinned key, mkdir, upload, list, download and delete PASS")
+
+
 def live_password_ssh(operator, identifier, token):
     Path("/run/sshd").mkdir(mode=0o755, exist_ok=True)
     row = router(identifier)
@@ -291,6 +321,7 @@ PrintMotd no
                 raise TimeoutError("SSH fixture never listened")
             pty_client(untrusted, permit_password=False)
             pty_client(known, permit_password=True)
+            verify_password_file_manager(row, directory, hostkey)
         finally:
             if sshd.poll() is None:
                 sshd.terminate()
