@@ -4,52 +4,93 @@ pilot_xray_value() {
 }
 
 pilot_preflight() {
-    local tool host port transport uuid tag endpoint
+    local tool host port uuid tag endpoint version arch manager missing first_uuid tls opt
     [ "$(id -u)" = 0 ] || die 'root required'
-    for tool in uci ubus jsonfilter openssl curl sha256sum readlink tar nohup; do
-        command -v "$tool" >/dev/null || die "required dependency missing: $tool"
+    missing=''
+    for tool in uci ubus jsonfilter openssl curl sha256sum readlink tar; do
+        command -v "$tool" >/dev/null || missing="$missing $tool"
     done
-    grep -Eq "^DISTRIB_RELEASE='24\.10\.[0-9]+'$" /etc/openwrt_release || die 'expected OpenWrt 24.10'
-    grep -Fxq "DISTRIB_TARGET='ramips/mt7621'" /etc/openwrt_release || die 'expected ramips/mt7621'
-    [ "$(ubus call system board | jsonfilter -e '@.board_name')" = netis,n6 ] || die 'expected Netis N6'
-    awk '/^MemAvailable:/ {exit !($2 >= 16384)}' /proc/meminfo || die 'less than 16 MiB available RAM'
+    manager=unknown
+    if command -v apk >/dev/null; then manager=apk
+    elif command -v opkg >/dev/null; then manager=opkg; fi
+    [ -z "$missing" ] || die "missing commands ($manager):$missing"
+    [ "$manager" != unknown ] || die 'OpenWrt package manager not found'
+    version="$(sed -n "s/^DISTRIB_RELEASE='\([^']*\)'$/\1/p" /etc/openwrt_release)"
+    arch="$(sed -n "s/^DISTRIB_ARCH='\([^']*\)'$/\1/p" /etc/openwrt_release)"
+    case "$version" in
+        23.05.*|24.10.*) ;;
+        *) die 'OpenWrt release outside the reviewed 23.05 and 24.10 families' ;;
+    esac
+    case "$arch" in ''|*[!A-Za-z0-9._-]*) die 'OpenWrt architecture not reported' ;; esac
+    awk '/^MemAvailable:/ && $2 >= 16384 {ok=1} END {exit !ok}' /proc/meminfo || die 'less than 16 MiB available RAM'
     [ "$was_running" = 1 ] || die 'existing service must be running'
     [ -s /etc/config/owrtremote ] || die 'current UCI missing'
-    [ -x /etc/init.d/owrt-remote-logs ] && [ -r /usr/lib/owrt-remote/logs.sh ] || die 'legacy log service missing'
+    [ -z "$(uci -q changes owrtremote)" ] || die 'unsaved router settings'
+    [ -x /etc/init.d/owrt-remote-logs ] && [ -r /usr/lib/owrt-remote/logs.sh ] || die 'existing log service missing'
     [ ! -e /etc/owrt-remote/control/stopped ] || die 'Xray was stopped by operator'
     hub="$(pilot_uci hub_url)"
     case "$hub" in https://*) ;; *) die 'existing HTTPS Hub URL required' ;; esac
     host="$(pilot_uci vps_host)"
     port="$(pilot_uci vps_port)"
-    transport="$(pilot_uci vps_transport)"
-    [ "$host:$port:$transport" = 'sprt-wrt.cdnvc.xyz:443:ws' ] || die 'existing Belt WSS pilot endpoint differs'
+    case "$port" in ''|*[!0-9]*) die 'invalid VPS port' ;; esac
+    [ "${#port}" -le 5 ] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die 'invalid VPS port'
+    [ -n "$host" ] || die 'VPS host missing'
     xray_config="$(pilot_uci xray_config || printf /etc/xray/owrt-remote-client.json)"
     xray_bin="$(pilot_uci xray_bin || printf /usr/bin/xray)"
     case "$xray_config" in /etc/xray/*) ;; *) die 'unexpected Xray configuration path' ;; esac
     safe "$xray_config"
     [ -s "$xray_config" ] && [ -x "$xray_bin" ] || die 'installed Xray or active JSON missing'
-    [ "$(pilot_uci vps_sni)" = "$host" ] &&
-        [ "$(pilot_uci vps_ws_path)" = /owrt-ws/ ] &&
-        [ "$(pilot_uci reverse_tag)" = reverse-in ] &&
-        [ "$(pilot_uci ssh_reverse_tag)" = reverse-in-ssh ] || die 'existing SNI, path or reverse tags differ'
+    case "$(pilot_uci vps_transport || true)" in
+        ''|tcp) trial_network=tcp ;;
+        ws) trial_network=ws ;;
+        *) die 'the current transport is outside the Belt TCP/WSS profiles' ;;
+    esac
+    trial_security="$(pilot_xray_value "$xray_config" vps-interconn streamSettings.security)"
+    trial_sni=''; trial_path=''
+    case "$trial_network:$trial_security" in
+        ws:tls)
+            trial_sni="$(pilot_uci tls_server_name || pilot_uci vps_sni)"
+            trial_path="$(pilot_uci vps_ws_path || printf /owrt-ws/)"
+            ;;
+        tcp:tls) trial_sni="$(pilot_uci tls_server_name || printf '%s' "$host")" ;;
+        tcp:none)
+            local pin
+            pin="$(printf '%s\n' "$host" "$port" "$(pilot_uci vless_uuid)" "$(pilot_uci ssh_vless_uuid)" | sha256sum | awk '{print $1}')"
+            [ "$(cat /etc/owrt-remote/belt-legacy-tcp.sha256 2>/dev/null || true)" = "$pin" ] &&
+                [ "$(pilot_uci vps_transport || true)" = tcp ] || die 'this exact TCP Legacy profile requires prior local authorization'
+            ;;
+        *) die 'working Xray security does not match the supported profile' ;;
+    esac
+    first_uuid="$(pilot_uci vless_uuid)"
+    [ "$first_uuid" != "$(pilot_uci ssh_vless_uuid)" ] || die 'LuCI and SSH identities must differ'
     for endpoint in vps-interconn vps-ssh-interconn; do
         if [ "$endpoint" = vps-interconn ]; then
-            uuid="$(pilot_uci vless_uuid)"; tag="$(pilot_uci reverse_tag)"
+            uuid="$first_uuid"; tag="$(pilot_uci reverse_tag || printf reverse-in)"
         else
-            uuid="$(pilot_uci ssh_vless_uuid)"; tag="$(pilot_uci ssh_reverse_tag)"
+            uuid="$(pilot_uci ssh_vless_uuid)"
+            tag="$(pilot_uci ssh_reverse_tag || printf '%s-ssh' "$(pilot_uci reverse_tag || printf reverse-in)")"
         fi
         [ -n "$uuid" ] &&
             [ "$(pilot_xray_value "$xray_config" "$endpoint" settings.id)" = "$uuid" ] &&
             [ "$(pilot_xray_value "$xray_config" "$endpoint" settings.reverse.tag)" = "$tag" ] &&
             [ "$(pilot_xray_value "$xray_config" "$endpoint" settings.port)" = "$port" ] &&
-            [ "$(pilot_xray_value "$xray_config" "$endpoint" streamSettings.network)" = ws ] &&
-            [ "$(pilot_xray_value "$xray_config" "$endpoint" streamSettings.security)" = tls ] &&
-            [ "$(pilot_xray_value "$xray_config" "$endpoint" streamSettings.tlsSettings.serverName)" = "$host" ] &&
-            [ "$(pilot_xray_value "$xray_config" "$endpoint" streamSettings.wsSettings.path)" = /owrt-ws/ ] || die 'running WSS profile differs'
+            [ "$(pilot_xray_value "$xray_config" "$endpoint" streamSettings.network)" = "$trial_network" ] &&
+            [ "$(pilot_xray_value "$xray_config" "$endpoint" streamSettings.security)" = "$trial_security" ] || die 'running Xray profile differs'
+        if [ "$trial_security" = tls ]; then
+            tls="$(pilot_xray_value "$xray_config" "$endpoint" streamSettings.tlsSettings.allowInsecure || true)"
+            [ -n "$trial_sni" ] && [ "${tls:-false}" = false ] &&
+                [ "$(pilot_xray_value "$xray_config" "$endpoint" streamSettings.tlsSettings.serverName)" = "$trial_sni" ] || die 'existing TLS profile differs'
+        fi
+        if [ "$trial_network" = ws ]; then
+            [ "$(pilot_xray_value "$xray_config" "$endpoint" streamSettings.wsSettings.path)" = "$trial_path" ] || die 'existing WS path differs'
+        fi
     done
     uci_sha="$(digest /etc/config/owrtremote)"
     xray_sha="$(digest "$xray_bin")"
+    json_sha="$(digest "$xray_config")"
     pilot_check_heartbeat /usr/sbin/owrt-remote || die 'existing agent HTTPS heartbeat failed'
+    printf 'BELT_PREFLIGHT=%s %s %s %s/%s\n' "$version" "$arch" "$manager" "$trial_network" "$trial_security"
+    printf 'BELT_PROFILE=%s %s %s\n' "$json_sha" "$trial_network" "$trial_security"
 }
 
 pilot_check_heartbeat() {
@@ -108,19 +149,23 @@ pilot_restore() {
 }
 
 pilot_confirm() {
-    local count
+    local count limit
+    limit=${BELT_ACCEPTANCE_SECONDS:-180}
+    case "$limit" in ''|*[!0-9]*) die 'invalid acceptance window' ;; esac
+    [ "${#limit}" -le 3 ] && [ "$limit" -ge 60 ] && [ "$limit" -le 600 ] || die 'acceptance window outside 60–600 seconds'
     count=0
     rm -f "$lock/approve"
     : >"$lock/belt-awaiting"
     printf '%s\n' 'Проверьте LuCI и SSH через HUB, затем подтвердите по локальному SSH.'
-    while [ "$count" -lt 36 ] && [ ! -f "$lock/approve" ]; do
+    while [ "$count" -lt "$limit" ] && [ ! -f "$lock/approve" ]; do
         sleep 5
-        count=$((count + 1))
+        count=$((count + 5))
     done
     [ -f "$lock/approve" ] &&
         pilot_check_heartbeat /usr/sbin/owrt-remote &&
-        [ "$(jsonfilter -i "$lock/heartbeat.json" -e '@.router.status.belt_applied_profile.network')" = ws ] &&
-        [ "$(jsonfilter -i "$lock/heartbeat.json" -e '@.router.status.belt_applied_profile.security')" = tls ] &&
+        [ "$(jsonfilter -i "$lock/heartbeat.json" -e '@.router.status.belt_applied_profile.network')" = "$trial_network" ] &&
+        [ "$(jsonfilter -i "$lock/heartbeat.json" -e '@.router.status.belt_applied_profile.security')" = "$trial_security" ] &&
+        [ "$(digest "$xray_config")" = "$json_sha" ] &&
         [ "$(digest /etc/config/owrtremote)" = "$uci_sha" ] &&
         [ "$(digest "$xray_bin")" = "$xray_sha" ] ||
         die 'no reverse acceptance or no valid heartbeat; restoring old agent'

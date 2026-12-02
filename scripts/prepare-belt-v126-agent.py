@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import importlib.util
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -41,7 +42,7 @@ def agent_source(source):
     source = replace(source, '\theartbeat-diagnostics)\n', '\tlogs-sync)\n\t\tsync_global_logs\n\t\t;;\n\theartbeat-diagnostics)\n')
     source = replace(source, '  "transport_security": $(json_string "$(uci_get transport_security tls)"),\n'
                              '  "tls_server_name": $(json_string "$(uci_get tls_server_name "$(uci_get vps_host \'\')")"),',
-                     '  "belt_applied_profile": $(belt_applied_profile || printf null),')
+                     '  "belt_applied_profile": $(belt_applied_profile || printf null),\n  "belt_agent_build": $(json_string "$(cat /usr/share/owrt-remote/belt-agent-build 2>/dev/null || true)"),')
     source = replace(source, '\tif "$xray_bin" help 2>/dev/null | grep -q \'run\'; then\n\t\texec',
                      '''\tumask 077
 \tlocal stamp
@@ -56,6 +57,13 @@ def agent_source(source):
                      '\t[ -x "$(xray_bin_path)" ] || die "installed Xray is missing"')
     source = replace(source, '\txray_control_dispatch "$response" || log',
                      '\t[ -f /tmp/owrt-remote-panel-update/lock/belt-awaiting ] || xray_control_dispatch "$response" || log')
+    source = replace(source, '\txray_config="$(render_client_config)" || die "cannot create Xray configuration"',
+                     """\tif [ -f /tmp/owrt-remote-panel-update/lock/belt-trial ]; then
+        xray_config="$(uci_get xray_config /etc/xray/owrt-remote-client.json)"
+        validate_xray_config "$xray_config" || return 1
+    else
+        xray_config="$(render_client_config)" || die "cannot create Xray configuration"
+    fi""")
     return source
 
 
@@ -104,44 +112,61 @@ def build(output, key):
         raise ValueError("Upstream agent signing key is not valid for Belt")
     with tempfile.TemporaryDirectory(prefix=".belt-agent-", dir=output.parent) as temp:
         stage = Path(temp) / "bundle"
-        stage.mkdir(mode=0o700)
-        manifest = ["OWRT_ROUTER_UPDATE 1", "version 126", "release 10"]
-        for name, mode in inventory().items():
-            data = (ROOT / "files" / name).read_bytes()
-            if name == "usr/sbin/owrt-remote":
-                data = agent_source(data.decode()).encode()
-            if name == "usr/lib/owrt-remote/control.sh":
-                data = control_source(data.decode()).encode()
-            if name == "www/cgi-bin/owrt-remote":
-                data = b"\n".join(line for line in data.split(b"\n")
-                                  if b'class="routerNavItem routerDonate"' not in line
-                                  and b't.me/+LZDsQJhUfcNhYWEy' not in line)
-            path = stage / "files" / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-            manifest.append(f"{hashlib.sha256(data).hexdigest()} {mode} {name}")
-        inventory_file = stage / "router-update.manifest"
-        inventory_file.write_text("\n".join(manifest) + "\n")
-        install = stage / "install.sh"
-        install.write_text(install_source())
-        for path in (install, stage / "files/usr/sbin/owrt-remote"):
-            subprocess.run(["sh", "-n", str(path)], check=True)
-        outer = stage / "local.manifest"
-        outer.write_text("OWRT_LOCAL_ROUTER_V126 1\n" + "".join(
-            f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
-            for path in (install, inventory_file)))
-        for path in (inventory_file, outer):
-            sign(key, path)
+        prepare_bundle(stage)
+        for name in ("router-update.manifest", "local.manifest"):
+            sign(key, stage / name)
         if output.exists():
             raise FileExistsError(output)
         stage.rename(output)
 
 
-def install_source():
+def prepare_bundle(stage, sequence=None, revision=None):
+    if sequence is not None and (type(sequence) is not int or not 1 <= sequence <= 999999999
+                                 or not revision or not re.fullmatch(r"[a-f0-9]{40}", revision)):
+        raise ValueError("Invalid fork release identity")
+    stage.mkdir(mode=0o700)
+    manifest = ["OWRT_ROUTER_UPDATE 1", "version 126", "release 10"]
+    files = dict(inventory())
+    if sequence is not None:
+        files["usr/share/owrt-remote/belt-agent-build"] = "0644"
+    for name, mode in files.items():
+        if name == "usr/share/owrt-remote/belt-agent-build":
+            data = f"{sequence} {revision}\n".encode()
+        elif name == "usr/lib/owrt-remote/panel-update.sh":
+            data = (ASSETS / "panel-update.sh").read_bytes()
+        else:
+            data = (ROOT / "files" / name).read_bytes()
+        if name == "usr/sbin/owrt-remote":
+            data = agent_source(data.decode()).encode()
+        if name == "usr/lib/owrt-remote/control.sh":
+            data = control_source(data.decode()).encode()
+        if name == "www/cgi-bin/owrt-remote":
+            data = b"\n".join(line for line in data.split(b"\n")
+                              if b'class="routerNavItem routerDonate"' not in line
+                              and b't.me/+LZDsQJhUfcNhYWEy' not in line
+                              and b'<div class="routerNavCaption">' not in line
+                              and b'<div class="routerNavSep">' not in line)
+        path = stage / "files" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        manifest.append(f"{hashlib.sha256(data).hexdigest()} {mode} {name}")
+    inventory_file = stage / "router-update.manifest"
+    inventory_file.write_text("\n".join(manifest) + "\n")
+    install = stage / "install.sh"
+    install.write_text(install_source(sequence))
+    for path in (install, stage / "files/usr/sbin/owrt-remote"):
+        subprocess.run(["sh", "-n", str(path)], check=True)
+    outer = stage / "local.manifest"
+    outer.write_text("OWRT_LOCAL_ROUTER_V126 1\n" + "".join(
+        f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
+        for path in (install, inventory_file)))
+
+
+def install_source(sequence=None):
     source = (ROOT / "scripts/router-v126-local.sh").read_text()
     source = replace(source, "/panel-update-public-key.pem", "/belt-agent-public-key.pem")
     source = replace(source, "local-v126-r", "belt-v126-r")
-    source = replace(source, 'rm -f "$lock/pid";rmdir', 'rm -f "$lock/pid" "$lock/approve" "$lock/heartbeat.json" "$lock/belt-awaiting";rmdir')
+    source = replace(source, 'rm -f "$lock/pid";rmdir', 'rm -f "$lock/pid" "$lock/approve" "$lock/heartbeat.json" "$lock/belt-awaiting" "$lock/belt-trial";rmdir')
     hooks = (ASSETS / "pilot.sh").read_text()
     source = replace(source, "if [ -f \"$backup/pending\" ];then", hooks + '\nif [ -f "$backup/pending" ];then')
     source = replace(source, '            [ "$(uci -q get owrtremote.main.transport_security || echo tls)" = tls ] || die \'apply the TLS config from Hub first\'',
@@ -150,6 +175,30 @@ def install_source():
                      '    [ -n "$ROOT" ] || pilot_restore\n    sync\n    [ "$was_running" = 0 ] || "$service" restart')
     source = replace(source, '        printf \'%s\\n\' "$was_running" >"$backup/running"',
                      '        [ -n "$ROOT" ] || pilot_backup\n        printf \'%s\\n\' "$was_running" >"$backup/running"')
+    source = replace(source, "        changed=1\n", '        changed=1\n        : >"$lock/belt-trial"\n')
+    source = replace(source, '    status)\n', '    check)\n        [ -n "$ROOT" ] || pilot_preflight\n        ;;\n    status)\n')
+    if sequence is not None:
+        source = replace(source, 'belt-v126-r${candidate_release}-backup', f'belt-fork-{sequence}-backup')
+        source = replace(source, 'if [ -f "$backup/pending" ];then', """for pending in "$ROOT"/etc/owrt-remote/belt-*/pending; do
+    [ ! -f "$pending" ] || [ "$pending" = "$backup/pending" ] ||
+        die 'recover the earlier unfinished Belt installation first'
+done
+if [ -f "$backup/pending" ];then""")
+        source = replace(source, '    install)\n', f"""    install)
+        trust="$ROOT/etc/owrt-remote/belt-release-sequence"
+        safe "$trust"
+        seen=0; previous_manifest=''
+        if [ -f "$trust" ]; then read -r seen previous_manifest <"$trust"; fi
+        case "$seen" in ''|*[!0-9]*) die 'invalid fork high water mark' ;; esac
+        manifest_hash="$(digest "$stage/router-update.manifest")"
+        [ "$seen" -lt {sequence} ] || {{
+            [ "$seen" = {sequence} ] && [ "$previous_manifest" = "$manifest_hash" ] ||
+                die 'fork downgrade or reused release sequence'
+        }}
+""")
+        source = replace(source, '        : >"$backup/complete";', f"""        printf '%s %s\\n' {sequence} "$manifest_hash" >"$trust.new"
+        mv -f "$trust.new" "$trust"
+        : >"$backup/complete";""")
     return replace(source, "        matches || die 'installed files differ'",
                    '        [ -n "$ROOT" ] || pilot_confirm\n        matches || die \'installed files differ\'')
 

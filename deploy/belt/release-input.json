@@ -1,0 +1,8 @@
+{
+  "sequence": 1,
+  "upstream_version": 126,
+  "upstream_release": 10,
+  "upstream_tag": "v126-r10",
+  "upstream_commit": "017c16cbe85d07393d9af88e389d2ed9dd70e41d",
+  "channel": "stable"
+}

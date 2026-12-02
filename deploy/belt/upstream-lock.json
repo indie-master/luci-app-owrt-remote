@@ -1,0 +1,27 @@
+{
+  "assets": {
+    "ANDROID-SHA256SUMS": "sha256:3982fe8f38b5c267b553e8f7a089910c3199ecf23c480cef18076dd5c87113b0",
+    "OWRT-Hub-Android-0.3.15-v126.apk": "sha256:ac14c5619580347ac252874ea02b668362d821c5ee70caf0c9362ef8380f9dd0",
+    "SHA256SUMS": "sha256:855b819024b512659d9247182cf90e2a0fb8cd52ce18215a5108b0c8a32d901d",
+    "hub-release.json": "sha256:a3e961320e6bf2c2c84d35581c3e1ad35e35b13450a3610babe36ea808c593b6",
+    "hub-release.sig": "sha256:c33047822d652a7e9993ae3ed49969dcf68645f0b0c34e573c5830bb5cdadceb",
+    "hub_fleet_api.py": "sha256:6c4101b1cb565ce2653f1da3b23f795a581f7bf5368a0196dce2dd821a6c02ea",
+    "hub_fleet_bootstrap.py": "sha256:91d9dd73609d05f8b2e57ad6c8c1417a5f43de3d5f05c5dcd5594da8dbcbae25",
+    "hub_fleet_driver.py": "sha256:c0a23f88c8dba821cb04f98806b27ff056c228d9f6927480903e587cf294d7b0",
+    "hub_fleet_migration.py": "sha256:6795e3859dac77e79439b9883a141f08783bc34dd33f4ffd016820cef37c3b4a",
+    "hub_import.py": "sha256:06a18c38636ea3ddb7823be51198a50b0685f464d2b57401e2c0c618da247fd4",
+    "log-maintenance.py": "sha256:a405ba17beb0122c602e9a82c95050d93723fae557388b6625a25ed491ba517f",
+    "luci-app-owrt-remote_126-r10_openwrt-23.05_all.ipk": "sha256:5149d9de5283310f03e5b2206d9affbf784c8b1e18e6c454e7da003d3de6691d",
+    "luci-app-owrt-remote_126-r10_openwrt-24.10_all.ipk": "sha256:27e3659245f30e1a427d4f81bac9aabf28b8ba274bfbb98aa4abd196b26a0ce6",
+    "luci-app-owrt-remote_126-r10_openwrt-25.12_noarch.apk": "sha256:e48ee246b9c3815e93f96254f922caf5fd084c0295ae68e38afbea5fdd052e24",
+    "mobile_api.py": "sha256:4a1577c18dc40917f09a14feb5d1d10edf5e7c5b966450d50bac2c7bc8d2a174",
+    "owrt-remote-hub.py": "sha256:28ff823fa44c8fec86f8e908a77981c7e35ed3c970b58bc741a569f1855c977c",
+    "report-23.05-x86_64.json": "sha256:1ffd597046d184542fa8a0f353103029165071793dca17a509b0a17439aacb09",
+    "report-24.10-x86_64.json": "sha256:04d70eff43ed7fd03f00dc41cd61b2b5382b0ea0c1c2e73f8a671c3544ef6815",
+    "report-25.12-x86_64.json": "sha256:59cb57081cb90e2052e8ca8fed31a45db46d9a9dd21ce664f20dceab954ea214",
+    "router-models.json": "sha256:78ea5e4fc60b73c3c7272ff312c2501f1453758bc73b7fdeaf06c92dacf8f110"
+  },
+  "commit": "017c16cbe85d07393d9af88e389d2ed9dd70e41d",
+  "object": "f96cdacefbccad23d66aaabb57afe8c9fc0795c4",
+  "tag": "v126-r10"
+}

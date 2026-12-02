@@ -8559,7 +8559,6 @@ def hub_sidebar_html(username, is_owner):
         <button class="hubNavItem" data-hub-action="update" data-hub-owner type="button"{owner_hidden}>{icon('download')}<span>Обновление панели</span></button>
       </div>
     </details>
-    <div class="hubNavCaption">Сообщество</div>
   </nav>
   <div class="hubSidebarFooter"><div id="hubSidebarConnection" role="status"><i class="hubStateDot"></i>Подключение к Hub</div><button class="hubSidebarAccount" type="button" data-hub-action="access"><span class="hubAvatar">{html.escape((username or 'U')[:2].upper())}</span><span data-hub-username>{safe_username}</span></button><a class="hubSidebarAccount" href="/logout">Выйти из Hub</a></div>
 </aside>'''
@@ -16352,6 +16351,8 @@ window.setTimeout(focusTerminal, 80);
 
 def router_updates_html(csrf):
     default_command = signed_router_update_command()
+    if DOCKER_RUNTIME:
+        default_command = "belt-signed"
     return r'''<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Обновить роутеры — OWRT Hub</title><style>
@@ -16369,7 +16370,7 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
 </style></head><body><main class="wrap">
 <section class="panel"><div class="head"><h1>Обновить роутеры</h1><div class="head-actions"><button id="refreshRouters" type="button" disabled>Обновить информацию о роутерах</button><a class="btn" href="/">Вернуться в Hub</a></div></div>
 <blockquote class="note">Отметь нужные роутеры в общем списке. Команда выполняется на выбранных устройствах по очереди через SSH. Для каждого можно указать свой пароль root или использовать SSH-ключ. Если SSH-туннель не работает, отправить команду этому роутеру через VPS не получится.</blockquote>
-<form id="updateForm"><label for="command">Ссылка или команда обновления</label><textarea id="command" name="command" required maxlength="8192" autocapitalize="off" autocorrect="off" spellcheck="false">__COMMAND__</textarea>
+<form id="updateForm"><label for="command">Ссылка или команда обновления</label><textarea __BELT_READONLY__ id="command" name="command" required maxlength="8192" autocapitalize="off" autocorrect="off" spellcheck="false">__COMMAND__</textarea>
 <div class="hint form-hint">Вставь прямую ссылку HTTP/HTTPS на установочный shell-скрипт с любого своего источника или полную команду. Для ссылки загрузка и запуск выполняются автоматически.</div>
 <label for="sshPassword">Общий SSH-пароль root (необязательно)</label><input id="sshPassword" name="ssh_password" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Для роутеров с режимом «Общий пароль»">
 <div class="hint form-hint">Пароль используется только текущей очередью и не сохраняется на диске или в браузере. Закрытие вкладки не останавливает обновления. Перезапуск Hub прерывает очередь; начатая установка на роутере продолжает работать.</div>
@@ -16484,7 +16485,7 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
   window.addEventListener('pagehide',()=>{stopped=true;if(timer!==null)clearTimeout(timer);clearPasswords();});
   window.addEventListener('pageshow',()=>{if(stopped){stopped=false;refresh();}});refresh();
 })();
-</script></body></html>'''.replace('__COMMAND__', html.escape(default_command)).replace('__CSRF__', json.dumps(csrf))
+</script></body></html>'''.replace('__COMMAND__', html.escape(default_command)).replace('__BELT_READONLY__', 'readonly' if DOCKER_RUNTIME else '').replace('__CSRF__', json.dumps(csrf))
 
 
 def router_xray_control_html(router, csrf):
@@ -19050,10 +19051,13 @@ class RouterUpdateManager:
         self.transport_lock = threading.Lock()
         self.transport = None
 
-    def _ssh(self, row, script, password):
+    def _ssh(self, row, script, password, *, belt=False):
         # Keep this transport interruptible without changing other SSH features.
         helper = Handler.__new__(Handler)
         env, args = helper.ssh_exec_args(int(row['ssh_entry_port']), allow_password=bool(password))
+        if belt:
+            from belt_fleet_update import strict_ssh
+            args = strict_ssh(args, STATE_DIR)
         askpass = helper.prepare_ssh_askpass(env, password)
         process = None
         received = False
@@ -19115,8 +19119,12 @@ class RouterUpdateManager:
 
     def start(self, command, password, request_id, operation='update', router_ids=None, ssh_passwords=None):
         if DOCKER_RUNTIME and operation == 'update':
-            raise RuntimeError("Review the router package separately. The upstream updater retires the legacy journal.")
-        if operation not in {'update', 'reboot'}:
+            from belt_fleet_update import COMMAND, offer
+            if command != COMMAND:
+                raise RuntimeError("Разрешён только проверенный подписанный комплект Belt")
+            command = offer(STATE_DIR, with_agent=True)
+            operation = 'belt-update'
+        if operation not in {'update', 'reboot', 'belt-update'}:
             raise ValueError('Неизвестное действие очереди.')
         if operation == 'update' and (not isinstance(command, str) or not command.strip() or len(command.encode('utf-8')) > 8192 or '\x00' in command):
             raise ValueError('Укажи команду обновления размером до 8 КиБ без нулевых символов.')
@@ -19133,7 +19141,8 @@ class RouterUpdateManager:
             raise ValueError('Некорректные индивидуальные SSH-пароли.')
         if not isinstance(request_id, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{16,80}', request_id):
             raise ValueError('Некорректный идентификатор запроса. Обнови страницу.')
-        command = normalize_router_update_command(command) if operation == 'update' else ''
+        if operation == 'update':
+            command = normalize_router_update_command(command)
         with self.lock:
             if self.job and self.job['request_id'] == request_id:
                 if self.job['operation'] != operation:
@@ -19252,10 +19261,16 @@ class RouterUpdateManager:
                         continue
                     if operation == 'reboot':
                         self._reboot_one(index, current, password, job_id)
+                    elif operation == 'belt-update':
+                        self._belt_update_one(index, current, command, password, job_id)
                     else:
                         self._update_one(index, current, command, password, job_id)
                 except Exception as exc:
                     cancelled = self.cancel_event.is_set()
+                    if operation == 'belt-update':
+                        self.cancel_event.set()
+                        add_notification("belt-agent-update", "Очередь обновления Belt остановлена",
+                                         self._safe(exc, password), "warning", data={"router_id": row["id"]})
                     self._set(index, state='cancelled' if cancelled else 'error',
                               message=('Остановлено до отправки команды ' + ('reboot' if operation == 'reboot' else 'установки'))
                               if cancelled else self._ssh_error(exc, password))
@@ -19266,6 +19281,85 @@ class RouterUpdateManager:
             with self.lock:
                 self.job['state'] = 'finished'
                 self.job['finished_at'] = time.time()
+
+    def _belt_update_one(self, index, row, release, password, job_id):
+        from belt_fleet_update import prepare_script, reverse_ready
+        from belt_token_bridge import ROSTER
+
+        if not router_update_status(row)["online"]:
+            self._set(index, state="skipped", message="Пропущен офлайн-роутер")
+            return
+        if not self.app.belt_legacy_token:
+            raise RuntimeError("Требуется активная индивидуальная авторизация Belt")
+        data, package = release
+        expected = f"{data['sequence']} {data['revision']}"
+        if row_to_router(row)["status"].get("belt_agent_build") == expected:
+            self._set(index, state="skipped", message="Эта сборка Belt уже работает")
+            return
+        with self.app.conn() as conn:
+            confirmed = conn.execute(f"""
+                select 1 from {ROSTER}
+                where id=? and vless_uuid=? and legacy_allowed=0 and confirmed_at>0
+                """, (row["id"], row["vless_uuid"])).fetchone()
+        if not confirmed:
+            self._set(index, state="skipped", message="Сначала подтвердите индивидуальный HTTPS heartbeat")
+            return
+        if not reverse_ready(row):
+            raise RuntimeError("До обновления не отвечают оба reverse-канала")
+        task = f"{job_id}-{index}"
+        stage, prepare = prepare_script(row, task, data, package)
+        self._set(index, state="connecting", message="Проверяю устройство и подпись комплекта")
+        preflight = self._ssh(row, prepare, password, belt=True)
+        match = re.search(r"(?m)^BELT_PROFILE=([a-f0-9]{64}) (tcp|ws) (none|tls)$", preflight)
+        if not match:
+            raise RuntimeError("Устройство не подтвердило совместимость и хеш профиля")
+        old_config, network, security = match.groups()
+        if self._cancelled():
+            return
+        install = f"sh {shlex.quote(stage + '/install.sh')} install {shlex.quote(stage)}"
+        self._set(index, state="running", output=self._safe(preflight, password),
+                  message=f"Пробный запуск сборки Belt {data['sequence']}")
+        started = now_ts()
+        try:
+            self._ssh(row, router_update_launch_script(task, install, 300), password, belt=True)
+        except RuntimeError:
+            pass  # The detached installer may already be running. Do not send it again.
+        accepted = False
+        deadline = time.monotonic() + 315
+        while not self._cancelled() and time.monotonic() < deadline:
+            with self.app.conn() as conn:
+                active = get_active_router(conn, row["id"])
+            if not active or any(active[name] != row[name] for name in (
+                    "vless_uuid", "ssh_vless_uuid", "entry_port", "ssh_entry_port")):
+                raise RuntimeError("Назначение роутера изменилось. Пробная установка откатится локально.")
+            status = row_to_router(active)
+            applied = status["status"].get("belt_applied_profile")
+            if status["online"] and active["last_seen"] > started and (
+                    status["status"].get("belt_agent_build") == expected and isinstance(applied, dict)
+                    and (applied.get("network"), applied.get("security"), applied.get("sha256")) ==
+                        (network, security, old_config) and network == row["vps_transport"]):
+                try:
+                    if not accepted and reverse_ready(row):
+                        response = self._ssh(row, "lock=/tmp/owrt-remote-panel-update/lock\n"
+                                             '[ -f "$lock/belt-awaiting" ] || exit 1\n'
+                                             'touch "$lock/approve" && echo BELT_APPROVED',
+                                             password, belt=True)
+                        accepted = "BELT_APPROVED" in response.splitlines()
+                except RuntimeError:
+                    pass
+            try:
+                fields = router_update_fields(self._ssh(row, router_update_poll_script(task), password, belt=True))
+            except RuntimeError:
+                fields = {}
+            if fields.get("STATE") == "done":
+                if accepted and fields.get("RC") == "0":
+                    self._set(index, state="success", message="Belt обновлён. LuCI и SSH подтверждены.")
+                    add_notification("belt-agent-update", "Агент Belt обновлён",
+                                     data={"router_id": row["id"], "sequence": data["sequence"]})
+                    return
+                raise RuntimeError("Агент не завершил обновление. Проверьте локальный откат и журнал.")
+            self.wake.wait(self.POLL_SECONDS)
+        raise RuntimeError("Приёмка не завершена. Установщик на роутере завершит проверку или откат.")
 
     def _reboot_one(self, index, row, password, job_id):
         if not int(row.get('ssh_entry_port') or 0):
@@ -20055,11 +20149,21 @@ class HubUpdateManager:
     def snapshot(self):
         if DOCKER_RUNTIME:
             docker_revision = os.environ.get("OWRT_REMOTE_DOCKER_REVISION", "")
+            candidate = None
+            try:
+                from belt_fleet_update import offer
+                published = offer(STATE_DIR)
+                if published["revision"] != docker_revision:
+                    candidate = {key: published[key] for key in ("sequence", "revision", "upstream_tag")}
+            except (ImportError, OSError, ValueError, TypeError, subprocess.SubprocessError):
+                pass
+            notice = (f"Проверен релиз Belt {candidate['sequence']} ({candidate['upstream_tag']})."
+                      if candidate else "Совместимый Docker-кандидат не подтверждён.")
             return {"runtime": "docker", "current_version": HUB_LOADED_VERSION,
                     "current_release": HUB_LOADED_RELEASE, "current_revision": HUB_LOADED_REVISION,
-                    "docker_revision": docker_revision, "docker_candidate": None,
-                    "available": False, "checked": False, "checking": False, "job": {},
-                    "notice": "Совместимый Docker-кандидат не подтверждён. Обновление выполняется оператором.",
+                    "docker_revision": docker_revision, "docker_candidate": candidate,
+                    "available": bool(candidate), "checked": bool(candidate), "checking": False, "job": {},
+                    "notice": notice + " Обновление выполняется оператором.",
                     "csrf": self.csrf}
         with self.lock:
             job = hub_update_state(self.directory)
@@ -21920,6 +22024,8 @@ a{{display:inline-flex;margin-top:18px;color:#93c5fd}}
                         applied.get("network"), applied.get("security")) in (("ws", "tls"), ("tcp", "tls"), ("tcp", "none")):
                     result["reported"]["applied_profile"] = {key: str(applied.get(key, ""))[:255]
                                                                for key in ("network", "security", "sni", "ws_path", "sha256")}
+                    result["reported"].update(transport=applied["network"], security=applied["security"],
+                                              sni=applied.get("sni"), ws_path=applied.get("ws_path"))
                 result["server"] = None
                 if row["entry_port"] or row["ssh_entry_port"]:
                     config = adapter("xray.current")["config"]
@@ -21938,7 +22044,6 @@ a{{display:inline-flex;margin-top:18px;color:#93c5fd}}
             if page:
                 assigned, server, reported = result["assigned"], result["server"], result["reported"]
                 unknown = "Не подтверждено"
-                applied = reported.get("applied_profile", {})
                 details = {
                     "Назначено HUB · транспорт": assigned["transport"],
                     "Назначено HUB · адрес VPS": assigned["host"],
@@ -21957,7 +22062,7 @@ a{{display:inline-flex;margin-top:18px;color:#93c5fd}}
                     "Агент сообщил · адрес VPS": reported["host"],
                     "Агент сообщил · защита транспорта": reported["security"],
                     "Агент сообщил · SNI": reported["sni"],
-                    "Агент · профиль активного Xray": " · ".join(applied.get(key, "") for key in ("network", "security", "sni", "ws_path") if applied.get(key)),
+                    "Агент сообщил · WS path": reported.get("ws_path"),
                     "Heartbeat": iso_time(reported["last_seen"]) if reported["last_seen"] else None,
                     "Xray на роутере": reported["xray"] if reported["online"] else None,
                 }
@@ -22362,7 +22467,7 @@ byId('refresh').addEventListener('click',refresh);render();refresh();setInterval
             except ValueError as exc:
                 self.send_json(400, {'ok': False, 'error': str(exc)})
                 return
-            except RuntimeError as exc:
+            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
                 self.send_json(409, {'ok': False, 'error': str(exc)})
                 return
         job = manager.snapshot()

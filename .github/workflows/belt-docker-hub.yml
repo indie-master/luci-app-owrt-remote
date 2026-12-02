@@ -35,7 +35,7 @@ jobs:
     env:
       BELT_SOURCE: 7ff2cf43e2b400f1858d33a497110e2e161b4294
       BRIDGE_SOURCE: daca8a5d35b7dbaf9959a379d19ed986aa942cc2
-      PRODUCTION_BASE: d87de1c14682da6637d4a0f45b7202267b3521a6
+      PRODUCTION_BASE: 42d1fc7d80f7b89a7bb9fe8ab77477de006f0aad
       UCI: 74f6277aabffc943d026f406df57c22595134c42
       BUSYBOX_IMAGE: busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
       XRAY: ghcr.io/xtls/xray-core@sha256:447ffc750a0b87d6e4f2c38425f68105bfc8c789e59c22d83b94eb7e1e648c50
@@ -53,7 +53,7 @@ jobs:
           python3 scripts/embed-file-manager.py --check
           python3 scripts/embed-hub-language.py --check
           python3 -m unittest tests.test_v126_tls_default tests.test_security_revision tests.test_reverse_firewall tests.test_xray_port_ownership tests.test_hub_update tests.test_hub_update_components tests.test_file_manager tests.test_mobile_api.MobileApiTests
-          python3 -m unittest tests.test_belt_upgrade_command
+          python3 -m unittest tests.test_belt_upgrade_command tests.test_belt_release_pipeline
       - name: Exercise dependency preparation on BusyBox without stat or timeout
         run: |
           set -euo pipefail
@@ -144,3 +144,40 @@ jobs:
             tests.test_vps_host_heartbeat tests.test_xray_control tests.test_host_policy
           tests/run_belt_token_rollover.sh belt-bridge:ci owrt-v126-ci:"$(git rev-parse HEAD)" \
             "$RUNNER_TEMP/uci/uci" "$RUNNER_TEMP/busybox" belt-baseline:ci
+
+      - name: Prepare unsigned candidate from the tested image and source
+        run: python3 scripts/belt-release.py stage --image "owrt-v126-ci:$(git rev-parse HEAD)" --output "$RUNNER_TEMP/belt-candidate"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: belt-candidate-${{ github.sha }}
+          path: ${{ runner.temp }}/belt-candidate
+          if-no-files-found: error
+
+  host-probe:
+    name: host-${{ matrix.os.version }}-${{ matrix.arch.name }}
+    runs-on: ${{ matrix.arch.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - {version: '20.04', image: 'ubuntu@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214'}
+          - {version: '22.04', image: 'ubuntu@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb'}
+          - {version: '24.04', image: 'ubuntu@sha256:261d8cb462e9e7dba34577fd5e443220b1d9cc650157958bbab4523a5c5124e2'}
+          - {version: '26.04', image: 'ubuntu@sha256:2431ef40ba297198424288808116592542a461063c4abe97e2bbe048582b8d49'}
+        arch:
+          - {name: amd64, runner: ubuntu-24.04}
+          - {name: arm64, runner: ubuntu-24.04-arm}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Run read-only host probe with the distro Python
+        env:
+          IMAGE: ${{ matrix.os.image }}
+          VERSION: ${{ matrix.os.version }}
+          ARCH: ${{ matrix.arch.name }}
+        run: |
+          set -euo pipefail
+          docker run --rm --platform "linux/$ARCH" -v "$GITHUB_WORKSPACE:/src:ro" "$IMAGE"             bash -ec 'apt-get -qq update; apt-get -qq install --no-install-recommends -y python3 ca-certificates >/dev/null; python3 /src/tools/belt_host_preflight.py --identify-only' > "$RUNNER_TEMP/host.json"
+          jq -e --arg version "$VERSION" --arg arch "$ARCH"             '.os == $version and .architecture == $arch and .actions_applied == [] and (.dependencies.python.observed | length > 0)'             "$RUNNER_TEMP/host.json"

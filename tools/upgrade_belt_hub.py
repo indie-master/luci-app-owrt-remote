@@ -409,6 +409,32 @@ def rollback(checkpoint, record, *, previous=False, expected=None):
     finish(checkpoint, "rolled-back", settings)
 
 
+def signed_image(path, state, revision, source_hash):
+    sys.path.insert(0, str(SOURCE / "docker/hub"))
+    from belt_release import verify, verify_asset
+    key = state / "belt-agent-public-key.pem"
+    raw = (path / "belt-release.json").read_bytes()
+    signature = (path / "belt-release.json.sig").read_bytes()
+    marker = state / "belt-hub-release.json"
+    previous = json.loads(marker.read_text()) if marker.exists() else {}
+    data = verify(raw, signature, key, minimum=previous.get("sequence", 0),
+                  previous_digest=previous.get("sha256"))
+    require(data["revision"] == revision, "Signed HUB does not match the reviewed Git SHA")
+    policy = path / "host-requirements.json"
+    verify_asset(data, policy)
+    require(policy.read_bytes() == (SOURCE / "deploy/belt/host-requirements.json").read_bytes(),
+            "Signed host requirements differ from the checkout")
+    archive = path / "belt-hub.tar.gz"
+    with tempfile.TemporaryDirectory(prefix="belt-verify-", dir=ROOT) as folder:
+        private = Path(folder) / archive.name
+        shutil.copyfile(archive, private)
+        verify_asset(data, private)
+        run("docker", "load", "--input", str(private), show=True)
+    identity = image(data["docker_image_id"], revision, source_hash)["Id"]
+    require(identity == data["docker_image_id"], "Loaded Docker image differs from the signed candidate")
+    return identity, {"sequence": data["sequence"], "sha256": hashlib.sha256(raw).hexdigest()}
+
+
 def upgrade(args):
     require(re.fullmatch(r"[a-f0-9]{40}", args.revision or ""), "Supply the reviewed --revision")
     require(run("git", "-C", str(SOURCE), "rev-parse", "HEAD").strip() == args.revision
@@ -446,11 +472,15 @@ def upgrade(args):
     require(bool(current_hash) and compose(settings, "config", "--hash", "hub", baseline=baseline).split() == ["hub", current_hash],
             "Live HUB configuration differs from the existing Compose settings")
     source_hash = contents_hash(SOURCE / "vps/owrt-remote-hub.py")
-    tag = "router-orchestrator-hub:v126-r10-" + args.revision[:12]
-    run("docker", "build", "--platform", "linux/amd64", "-f", str(SOURCE / "docker/hub/Dockerfile"),
-        "--build-arg", "HUB_SOURCE_SHA256=" + source_hash, "--build-arg", "HUB_GIT_SHA=" + args.revision,
-        "-t", tag, str(SOURCE), show=True)
-    candidate = image(tag, args.revision, source_hash)["Id"]
+    release_marker = None
+    if getattr(args, "release", None):
+        candidate, release_marker = signed_image(args.release.absolute(), state, args.revision, source_hash)
+    else:
+        tag = "router-orchestrator-hub:v126-r10-" + args.revision[:12]
+        run("docker", "build", "--platform", "linux/amd64", "-f", str(SOURCE / "docker/hub/Dockerfile"),
+            "--build-arg", "HUB_SOURCE_SHA256=" + source_hash, "--build-arg", "HUB_GIT_SHA=" + args.revision,
+            "-t", tag, str(SOURCE), show=True)
+        candidate = image(tag, args.revision, source_hash)["Id"]
     state_size = int(run("du", "-sb", str(state)).split()[0])
     require(shutil.disk_usage(ROOT).free > state_size * 2 + recovery["Size"] + previous["Size"] + 32 * 1024**2,
             "Not enough space for the backup and verification copy")
@@ -488,6 +518,10 @@ def upgrade(args):
         wait_health(port, candidate, source_hash, origin)
         verify_roster(state, roster)
         require(invariants() == baseline, "HOLD, Xray, nginx or Compose changed during the operation")
+        if release_marker:
+            marker = state / "belt-hub-release.json"
+            save_json(marker, release_marker)
+            os.chmod(marker, 0o644)  # Non-secret high-water metadata read by the HUB.
         finish(checkpoint, "committed", next_settings)
     except (Exception, KeyboardInterrupt):
         print("Upgrade stopped. Returning the HUB to a compatible image.", file=sys.stderr, flush=True)
@@ -520,6 +554,7 @@ def interrupt(*_):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--revision")
+    parser.add_argument("--release", type=Path, help="Local verified Belt release directory")
     parser.add_argument("--bridge-image", default=BRIDGE_TAG)
     parser.add_argument("--accept-read-only-logs", action="store_true")
     parser.add_argument("--rollback", type=Path, metavar="CHECKPOINT")
