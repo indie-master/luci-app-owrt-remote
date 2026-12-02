@@ -124,6 +124,7 @@ def apt(packages, *, live=True):
 def preflight(args, *, managed):
     packages = distro()
     root_guard()
+    protected(BASE.parent)
     m.require(Path("/run/systemd/system").is_dir(), "A booted systemd host is required")
     m.require((os.cpu_count() or 0) >= 2, "At least two CPUs are required")
     memory = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines() if ":" in line)
@@ -195,6 +196,9 @@ def fill_args(args, record):
             else:
                 args.cert = Path(ask("Path to the complete TLS certificate chain"))
                 args.key = Path(ask("Path to the TLS private key"))
+        if not record and not args.preflight and args.mode != "standalone" and not args.transport_route:
+            routes = ask("Optional transport SNI[:loopback-port], separated by commas")
+            args.transport_route = [route.strip() for route in routes.split(",") if route.strip()]
     m.require(args.mode in MODES and args.host, "Provide --mode and --host")
     args.host = nginx_host(args.host)
     m.require(bool(args.cert) == bool(args.key) and bool(args.acme_email) == bool(args.acme_credentials)
@@ -586,8 +590,10 @@ def existing_install():
     record = record_on_disk()
     if exists(BASE):
         path = protected(BASE)
+        if record:
+            return record
         tolerated = {PRIVATE} if exists(PRIVATE) and protected(PRIVATE).is_dir() and not any(PRIVATE.iterdir()) else set()
-        m.require(record or (path.is_dir() and set(path.iterdir()) <= tolerated),
+        m.require(path.is_dir() and set(path.iterdir()) <= tolerated,
                   "Existing deployment directory is not owned by this installer")
     return record
 
@@ -663,7 +669,7 @@ def install(args, record, tx):
             tx.activate(lambda: ready(config, ca), root_guard)
         else:
             ready(config, ca)
-        save(dict(record, phase="active", ca=str(ca) if ca else None))
+        save(dict(record, phase="active", ca=str(ca) if ca else None, units=unit_hashes()))
     except BaseException:
         tx.restore(uninstall=True)
         raise
@@ -673,8 +679,9 @@ def install(args, record, tx):
 def remove_terminal():
     user = account()
     if user:
+        observed = (TERMINAL / "ready").read_text().strip() if exists(TERMINAL / "ready") else str(user.pw_uid)
         m.require(user.pw_gecos == TERMINAL_MARK and user.pw_dir == str(TERMINAL_HOME) and
-                  (TERMINAL / "ready").read_text().strip() == str(user.pw_uid), "Foreign terminal user")
+                  observed == str(user.pw_uid), "Foreign terminal user")
         run("userdel", "--remove", TERMINAL_USER)
 
 
@@ -691,6 +698,9 @@ def remove(args, record, tx):
         yes(args, "approve_nginx_reload", "Restore the prior nginx configuration and reload nginx? yes/no")
         tx.restore(uninstall=True)
     if record["phase"] != "removing":
+        units = record.get("units", unit_hashes())
+        m.require(all(units.get(name) == digest for name, digest in unit_hashes().items()),
+                  "An installer systemd unit has changed")
         # Backup an initialized stack using its own stopped-state SQLite backup path.
         if exists(ENV):
             stack = Stack(ENV, open_settings(ENV))
@@ -701,10 +711,10 @@ def remove(args, record, tx):
                 stack_cli("stop", live=True)
                 stack_cli("backup", live=True)
                 entries = [item["Id"] for item in stack.inspect(entries["current"]).values()]
-                save(dict(record, phase="removing", containers=entries))
+                save(dict(record, phase="removing", containers=entries, units=units))
                 record = record_on_disk()
         if record["phase"] != "removing":
-            save(dict(record, phase="removing", containers=[]))
+            save(dict(record, phase="removing", containers=[], units=units))
             record = record_on_disk()
     for identifier in record["containers"]:
         if not run("docker", "container", "inspect", identifier, check=False).returncode:
@@ -714,7 +724,7 @@ def remove(args, record, tx):
     for name in (*HUB_UNITS, TERMINAL_SERVICE, TERMINAL_TIMER):
         path = UNIT_DIRECTORY / name
         if exists(path):
-            m.require(str(BASE) in protected(path).read_text() or name in {TIMER, TERMINAL_TIMER},
+            m.require(record["units"].get(name) == m.file_hash(protected(path)),
                       f"Unexpected systemd unit {path}")
             path.unlink()
     selector = BASE / "managed-stack.conf"
@@ -729,6 +739,31 @@ def remove(args, record, tx):
     print(f"Router Orchestrator removed. Private recovery data retained under {PRIVATE}.")
 
 
+def unit_hashes():
+    return {name: m.file_hash(protected(UNIT_DIRECTORY / name))
+            for name in (*HUB_UNITS, TERMINAL_SERVICE, TERMINAL_TIMER) if exists(UNIT_DIRECTORY / name)}
+
+
+def settle_update(record):
+    switch = record.get("update")
+    if not switch:
+        return record
+    stack = Stack(ENV, open_settings(ENV))
+    entries = json.loads(protected(stack.journal).read_text())
+    if entries.get("pending"):
+        stack_cli("recover", live=True)
+    image = open_settings(ENV)["RO_IMAGE"]
+    sha, = [sha for sha in switch.values() if image == "router-orchestrator-hub:" + sha[:12]]
+    run("git", "-C", SOURCE, "checkout", "--detach", sha)
+    run("systemctl", "restart", ADAPTER)
+    previous = switch["from"] if sha == switch["to"] else record.get("previous_sha")
+    updated = dict(record, sha=sha, previous_sha=previous)
+    del updated["update"]
+    save(updated)
+    (PRIVATE / "candidate.env").unlink(missing_ok=True)
+    return updated
+
+
 def update(args, record, tx):
     m.require(record["phase"] == "active", "Finish the original install before updating")
     stack, _ = stack_record()
@@ -737,20 +772,29 @@ def update(args, record, tx):
         tx.check_installed(contents)
     ca = Path(record["ca"]) if record.get("ca") else None
     if args.action == "rollback":
-        stack_cli("rollback", live=True)
+        previous = record.get("previous_sha")
+        m.require(previous, "No prior installer HUB revision is available")
+        pending = dict(record, update={"from": record["sha"], "to": previous})
+        save(pending)
+        try:
+            stack_cli("rollback", live=True)
+        finally:
+            settle_update(pending)
     elif args.sha != record["sha"]:
-        m.require((m.ROOT / "docker-compose.yml").read_bytes() == (SOURCE / "docker-compose.yml").read_bytes(),
-                  "This update changes the stack model and requires a reviewed migration")
+        for path in ("docker-compose.yml", *(f"deploy/systemd/{name}" for name in HUB_UNITS)):
+            m.require((m.ROOT / path).read_bytes() == (SOURCE / path).read_bytes(),
+                      f"This update changes {path} and requires a reviewed migration")
         yes(args, "approve_update", "Back up the stack and deploy the reviewed HUB update? yes/no")
         hub, _ = build(args.sha, stack.config, source=m.ROOT)
         incoming = PRIVATE / "candidate.env"
         write_env(dict(stack.config, RO_IMAGE=hub), incoming)
         run("git", "-C", SOURCE, "fetch", "--no-tags", m.ROOT, args.sha)
-        stack_cli("update", "--candidate-env", incoming, "--acknowledge-schema-risk", live=True)
-        run("git", "-C", SOURCE, "checkout", "--detach", args.sha)
-        save(dict(record, sha=args.sha))
-        run("systemctl", "restart", ADAPTER)
-        incoming.unlink(missing_ok=True)
+        pending = dict(record, update={"from": record["sha"], "to": args.sha})
+        save(pending)
+        try:
+            stack_cli("update", "--candidate-env", incoming, "--acknowledge-schema-risk", live=True)
+        finally:
+            settle_update(pending)
     terminal_sync(verify=True)
     ready(open_settings(ENV), ca)
     if contents := tx.load():
@@ -799,6 +843,8 @@ def main():
         record = existing_install()
         fill_args(args, record)
         tx = Transaction(PRIVATE / "nginx-journal.json", run)
+        if record and record.get("update"):
+            record = settle_update(record)
         if args.action == "install":
             m.require(not record or record["phase"] in {"preparing", "active"}, "Installation was removed or removal is pending")
             preflight(args, managed=bool(record))

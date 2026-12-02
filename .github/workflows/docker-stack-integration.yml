@@ -46,6 +46,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends nginx libnginx-mod-stream openssh-server
           sudo docker info >/dev/null
+          sudo chown root:root /opt
+          sudo chmod go-w /opt
       - name: Verify the reviewed Compose version for the root operator
         run: |
           cd "$(mktemp -d)"
@@ -69,6 +71,7 @@ jobs:
         run: |
           sudo systemctl status nginx router-orchestrator-host-adapter.service router-orchestrator-terminal.service --no-pager || true
           sudo docker ps -a || true
+          sudo namei -l /opt/router-orchestrator/installation/terminal/key /etc/ssh/ssh_host_ed25519_key.pub || true
           sudo journalctl -u nginx -u router-orchestrator-terminal.service -n 40 --no-pager || true
   stack:
     runs-on: ubuntu-24.04

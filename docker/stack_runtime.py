@@ -42,7 +42,7 @@ def protected(path):
         info = item.lstat()
         sticky_parent = item != path and stat.S_ISDIR(info.st_mode) and info.st_mode & stat.S_ISVTX
         m.require(info.st_uid == 0 and (not info.st_mode & 0o022 or sticky_parent),
-                  "Stack inputs require root ownership and protected permissions")
+                  f"Stack inputs require root ownership and protected permissions: {item}")
     m.require(path.is_dir() or path.is_file(), "Stack input must be a regular file or directory")
     return path
 
