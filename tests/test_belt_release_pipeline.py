@@ -124,9 +124,16 @@ class BeltReleaseTests(unittest.TestCase):
         pinned = belt_fleet_update.strict_ssh(args, self.root)
         self.assertIn("StrictHostKeyChecking=yes", pinned)
         self.assertNotIn("UserKnownHostsFile=/dev/null", pinned)
+        agent = self.root / "agent"
+        pipeline.builder.prepare_bundle(agent, 1, self.data["revision"])
+        for name in ("local.manifest", "router-update.manifest"):
+            pipeline.builder.sign(self.private, agent / name)
+        archive = self.root / "bundle.tar.gz"
+        pipeline.archive(agent, archive)
         _, script = belt_fleet_update.prepare_script({
             "id": "test", "vless_uuid": "fake-a", "ssh_vless_uuid": "fake-b"
-        }, "123def-0", self.data, b"signed payload")
+        }, "123def-0", self.data, archive.read_bytes())
+        self.assertLess(script.index("Insufficient Flash"), script.index('mkdir "$stage"'))
         self.assertLess(script.index("sha256sum -c"), script.index("tar -x"))
         self.assertLess(script.index("openssl pkeyutl -verify"), script.index("sh ./install.sh"))
         self.assertEqual(subprocess.run(["sh", "-n"], input=script, text=True).returncode, 0)

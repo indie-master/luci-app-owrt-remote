@@ -3,9 +3,11 @@ import base64
 from functools import lru_cache
 import hashlib
 import http.client
+import io
 import json
 import shlex
 import socket
+import tarfile
 
 from belt_release import verify, verify_asset
 
@@ -62,17 +64,37 @@ def strict_ssh(args, state):
             for item in args]
 
 
+def bundle_flash_kib(package):
+    # This executes only after the signed archive digest has been verified.
+    # Bound expansion independently before staging on a small OpenWrt overlay.
+    seen, extracted = set(), 0
+    with tarfile.open(fileobj=io.BytesIO(package), mode="r:gz") as archive:
+        for entry in archive:
+            parts = entry.name.split("/")
+            if not entry.isfile() or any(part in {"", ".", ".."} for part in parts) or entry.name in seen:
+                raise ValueError("Unsafe member in the signed agent archive")
+            seen.add(entry.name)
+            extracted += entry.size
+            if len(seen) > 128 or extracted > 8 * 1024**2:
+                raise ValueError("Signed agent archive expands beyond the staging limit")
+    if not {"install.sh", "local.manifest", "local.manifest.sig",
+            "router-update.manifest", "router-update.manifest.sig", "recovery.sh"}.issubset(seen):
+        raise ValueError("Incomplete signed agent archive")
+    return (len(package) + extracted * 2 + 1023) // 1024 + 4096
+
+
 def prepare_script(row, task_id, data, package):
     if any(ch not in "0123456789abcdef-" for ch in task_id):
         raise ValueError("Invalid task identity")
     stage = "/root/.belt-update-" + task_id
     identity = hashlib.sha256("\0".join(str(row[key]) for key in ("id", "vless_uuid", "ssh_vless_uuid")).encode()).hexdigest()
     digest = data["assets"]["belt-agent.tar.gz"]["sha256"]
+    required = bundle_flash_kib(package)
     encoded = base64.b64encode(package).decode("ascii")
     encoded = "\n".join(encoded[i:i + 76] for i in range(0, len(encoded), 76))
     return stage, f"""set -eu
 umask 077
-for tool in uci openssl base64 sha256sum tar setsid; do
+for tool in uci openssl base64 sha256sum tar setsid df awk; do
     command -v "$tool" >/dev/null || {{ echo "Required tool missing: $tool"; exit 1; }}
 done
 key=/etc/owrt-remote/belt-agent-public-key.pem
@@ -81,6 +103,11 @@ actual=$(printf '%s\\000%s\\000%s' "$(uci -q get owrtremote.main.router_id)" \\
     "$(uci -q get owrtremote.main.vless_uuid)" "$(uci -q get owrtremote.main.ssh_vless_uuid)" | sha256sum)
 [ "${{actual%% *}}" = {identity} ] || {{ echo 'Wrong device on pinned reverse SSH port'; exit 1; }}
 stage={shlex.quote(stage)}
+flash="$(df -Pk /root | awk 'END {{print $4}}')"
+case "$flash" in ''|*[!0-9]*) echo 'Cannot determine persistent Flash capacity'; exit 1 ;; esac
+[ "$flash" -ge {required} ] || {{ echo 'Insufficient Flash before staging the Belt bundle'; exit 1; }}
+awk '/^MemAvailable:/ && $2 >= 16384 {{ok=1}} END {{exit !ok}}' /proc/meminfo ||
+    {{ echo 'Insufficient RAM before staging the Belt bundle'; exit 1; }}
 mkdir "$stage"
 trap 'rm -rf "$stage"' EXIT
 cd "$stage"
