@@ -1,0 +1,30 @@
+#!/bin/sh /etc/rc.common
+# Early recovery entry for the signed Belt installer. OpenWrt has mounted its
+# persistent overlay before starting rc.d services. No network is needed here.
+START=96
+
+start() {
+    local state stage key digest
+    state=/etc/owrt-remote/belt-pending-stage
+    [ -s "$state" ] && [ ! -L "$state" ] || return 0
+    IFS= read -r stage <"$state" || return 1
+    case "$stage" in /root/*) ;; *) return 1 ;; esac
+    [ "$(readlink -f "$stage")" = "$stage" ] || return 1
+    key=/etc/owrt-remote/belt-agent-public-key.pem
+    [ -f "$key" ] && [ ! -L "$key" ] || return 1
+    for name in local.manifest local.manifest.sig install.sh; do
+        [ -f "$stage/$name" ] && [ ! -L "$stage/$name" ] || return 1
+    done
+    openssl pkeyutl -verify -pubin -inkey "$key" -rawin \
+        -in "$stage/local.manifest" -sigfile "$stage/local.manifest.sig" >/dev/null 2>&1 || return 1
+    digest="$(sha256sum "$stage/install.sh" | awk '{print $1}')"
+    grep -Fqx "$digest  install.sh" "$stage/local.manifest" || return 1
+    unset OWRT_V126_TEST_ROOT
+    if /bin/sh "$stage/install.sh" recover "$stage"; then
+        rm -f "$state"
+        logger -t owrt-remote 'Belt: проверка незавершённого обновления при загрузке завершена'
+    else
+        logger -t owrt-remote 'Belt: требуется локальное восстановление из резервной копии'
+        return 1
+    fi
+}

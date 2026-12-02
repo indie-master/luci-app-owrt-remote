@@ -83,6 +83,39 @@ class BeltReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pipeline.builder.agent_source("# Incoming incompatible script")
 
+    def test_signed_recovery_and_downgrade_on_temporary_router(self):
+        from tests import test_v126_router_patch as stock
+
+        fixture = stock.V126RouterPatchTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        public = fixture.device / "etc/owrt-remote/belt-agent-public-key.pem"
+        public.write_bytes(self.key.read_bytes())
+
+        def use_release(sequence):
+            fixture.stage = self.root / str(sequence)
+            pipeline.builder.prepare_bundle(fixture.stage, sequence, "a" * 40)
+            for name in ("local.manifest", "router-update.manifest"):
+                pipeline.builder.sign(self.private, fixture.stage / name)
+
+        use_release(2)
+        result = fixture.action("install")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        backup = fixture.device / "etc/owrt-remote/belt-fork-2-backup"
+        (backup / "complete").rename(backup / "pending")
+        result = fixture.action("recover")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((fixture.device / "usr/sbin/owrt-remote").read_bytes(),
+                         fixture.previous["usr/sbin/owrt-remote"])
+        fixture.preserved()
+        self.assertFalse((backup / "pending").exists())
+        self.assertIn("2 ", (fixture.device / "etc/owrt-remote/belt-release-sequence").read_text())
+        use_release(1)
+        result = fixture.action("install")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"downgrade", result.stderr)
+        fixture.preserved()
+
     def test_fleet_pin_is_required_and_package_is_verified_before_execution(self):
         args = ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"]
         with self.assertRaisesRegex(ValueError, "known_hosts"):

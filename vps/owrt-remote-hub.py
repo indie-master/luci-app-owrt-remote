@@ -16375,7 +16375,8 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
 <label for="sshPassword">Общий SSH-пароль root (необязательно)</label><input id="sshPassword" name="ssh_password" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Для роутеров с режимом «Общий пароль»">
 <div class="hint form-hint">Пароль используется только текущей очередью и не сохраняется на диске или в браузере. Закрытие вкладки не останавливает обновления. Перезапуск Hub прерывает очередь; начатая установка на роутере продолжает работать.</div>
 <section class="router-picker" aria-labelledby="pickerTitle"><div class="head"><h2 id="pickerTitle">Выбор роутеров</h2><span id="selectionCount" role="status">Загрузка списка…</span></div>
-<div class="picker-tools"><button type="button" id="selectAll" disabled>Выбрать все</button><button type="button" id="selectOnline" disabled>Только в сети</button><button type="button" id="selectNone" disabled>Снять выбор</button></div>
+<div class="picker-tools"><button type="button" id="selectAll" disabled>Выбрать все</button><button type="button" id="selectOnline" disabled>Только в сети</button><button type="button" id="selectNone" disabled>Снять выбор</button><select id="selectGroup" aria-label="Выбрать группу" disabled><option value="">Выбрать группу</option></select></div>
+<p id="fleetRelease" role="status" hidden></p>
 <p class="hint">Пустой общий пароль означает вход по SSH-ключу. Режим «Свой пароль» требует пароль именно этого роутера. Режим «SSH-ключ» не использует общий пароль.</p><div id="routerSelection"></div></section>
 <div class="actions"><button class="primary" id="start" type="submit" disabled>Обновить выбранные</button><button class="reboot" id="rebootAll" type="button" disabled>Перезапустить выбранные</button><button id="cancel" type="button" disabled>Остановить всё</button></div></form>
 <div class="hint form-hint action-hint">«Остановить всё» сразу прекращает очередь и отправляет остановку текущей задачи. Уже внесённые установщиком изменения не откатываются. Если SSH недоступен, панель покажет, что остановка на роутере не подтверждена. При перезапуске очередь останавливается сразу, но уже отправленный reboot отменить нельзя.</div><div class="hint form-hint">Перезапуск идёт по очереди. «Успешно» означает, что роутер загрузился заново и SSH восстановился. Ожидание — до 3 минут на роутер; при ошибке или отсутствии подтверждения очередь продолжится.</div>
@@ -16399,8 +16400,15 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
   function requestToken(action){if(requestId&&requestAction!==action)forgetRequest();if(!requestId){requestAction=action;const bytes=crypto.getRandomValues(new Uint8Array(16));requestId=Array.from(bytes,n=>n.toString(16).padStart(2,'0')).join('');try{sessionStorage.setItem(requestKey,requestId);sessionStorage.setItem(requestKey+'-action',action);}catch(error){}}return requestId;}
   function forgetRequest(){requestId='';try{sessionStorage.removeItem(requestKey);sessionStorage.removeItem(requestKey+'-action');}catch(error){}}
   function rebooting(){return job&&job.operation==='reboot';}
+  const groupSelect=document.getElementById('selectGroup'), releaseNotice=document.getElementById('fleetRelease');
+  let groupSignature='', verifiedOffer=null, dockerFleet=false;
+  groupSelect.addEventListener('change',()=>{
+    if(!groupSelect.value)return;
+    routers.forEach(router=>selectionState.get(router.id).selected=router.group_id===groupSelect.value);
+    renderSelection();controls();
+  });
   function selectedRouters(){return routers.filter(router=>selectionState.get(router.id)?.selected);}
-  function controls(){const active=job&&job.state==='running',locked=pending||active,chosen=selectedRouters();start.disabled=locked||!chosen.length;rebootAll.disabled=locked||!chosen.length;command.disabled=locked;password.disabled=locked;cancel.disabled=pending||!active||job.cancel_requested;refreshRouters.disabled=pending;refreshRouters.textContent=refreshing?'Обновляю информацию…':'Обновить информацию о роутерах';selectionCount.textContent='Выбрано '+chosen.length+' из '+routers.length;['selectAll','selectOnline','selectNone'].forEach(id=>document.getElementById(id).disabled=locked||!routers.length);selection.querySelectorAll('input,select').forEach(node=>node.disabled=locked);}
+  function controls(){const active=job&&job.state==='running',locked=pending||active,chosen=selectedRouters();start.disabled=locked||!chosen.length||(dockerFleet&&!verifiedOffer);groupSelect.disabled=locked||groupSelect.options.length<2;rebootAll.disabled=locked||!chosen.length;command.disabled=locked;password.disabled=locked;cancel.disabled=pending||!active||job.cancel_requested;refreshRouters.disabled=pending;refreshRouters.textContent=refreshing?'Обновляю информацию…':'Обновить информацию о роутерах';selectionCount.textContent='Выбрано '+chosen.length+' из '+routers.length;['selectAll','selectOnline','selectNone'].forEach(id=>document.getElementById(id).disabled=locked||!routers.length);selection.querySelectorAll('input,select').forEach(node=>node.disabled=locked);}
   function renderSelection(){
     const ids=new Set(routers.map(router=>router.id));
     for(const id of selectionState.keys())if(!ids.has(id))selectionState.delete(id);
@@ -16422,7 +16430,7 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
         secret.addEventListener('input',()=>{state.password=secret.value;});
       }
       row.querySelector('.picker-device strong').textContent=router.name||router.id;
-      const meta=row.querySelector('.picker-device small');meta.textContent=router.id+' · '+(router.online?'Онлайн':'Офлайн');meta.className=router.online?'ok':'error';
+      const meta=row.querySelector('.picker-device small');meta.textContent=[router.id,router.online?'Онлайн':'Офлайн',router.agent_build,router.transport].filter(Boolean).join(' · ');meta.className=router.online?'ok':'error';
       row.querySelector('.router-check').checked=state.selected;row.querySelector('.router-auth').value=state.mode;row.querySelector('.router-secret-label').hidden=state.mode!=='individual';
       // Keep existing fields in place so heartbeat polling preserves focus and typed passwords.
       if(selection.children[index]!==row)selection.insertBefore(row,selection.children[index]||null);
@@ -16457,6 +16465,14 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
     outcomeList.replaceChildren(fragment);outcomeList.scrollTop=scrollTop;outcomeList.querySelectorAll('article').forEach(row=>{const output=row.querySelector('pre');if(output)output.scrollTop=open.get(row.dataset.router)?.top||0;});
   }
   function render(data){
+    dockerFleet=Object.hasOwn(data,'belt_offer');verifiedOffer=data.belt_offer;
+    releaseNotice.hidden=!dockerFleet;
+    releaseNotice.textContent=verifiedOffer?'Проверен каталог Belt '+verifiedOffer.sequence+' · upstream '+verifiedOffer.upstream_tag:'Подписанный каталог Belt недоступен.';
+    const groups=data.groups||[], signatureGroups=JSON.stringify(groups);
+    if(signatureGroups!==groupSignature){
+      groupSignature=signatureGroups;groupSelect.replaceChildren(new Option('Выбрать группу',''));
+      groups.forEach(group=>groupSelect.add(new Option(group.name,group.id)));
+    }
     job=data.job;routers=data.routers||[];renderSelection();controls();dashboard();renderOutcomes();document.getElementById('queueResults').hidden=!job;const items=job?job.items:[], signature=JSON.stringify([items,routers]);if(signature===lastRender)return;lastRender=signature;
     const open=new Map(Array.from(results.querySelectorAll('article')).map(row=>[row.dataset.router,{open:!!row.querySelector('details[open]'),top:row.querySelector('pre')?.scrollTop||0}])), fragment=document.createDocumentFragment();
     items.forEach(item=>{const row=document.createElement('article'), title=document.createElement('strong'), detail=document.createElement('p'), id=document.createElement('small');
@@ -16474,7 +16490,7 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
     const missing=selected.find(router=>{const state=selectionState.get(router.id);return state.mode==='individual'&&!state.password;});
     if(missing){status.className='error';status.textContent='Укажи SSH-пароль для '+(missing.name||missing.id)+'.';const row=Array.from(selection.children).find(row=>row.dataset.router===missing.id);row?.querySelector('.router-password').focus();return;}
     generation++;pending=true;controls();if(timer!==null)clearTimeout(timer);
-    try{const body={ssh_password:password.value,router_ids:selected.map(router=>router.id),ssh_passwords:{},request_id:requestToken(action)};selected.forEach(router=>{const state=selectionState.get(router.id);if(state.mode!=='common')Object.defineProperty(body.ssh_passwords,router.id,{value:state.mode==='key'?'':state.password,enumerable:true});});if(action==='update')body.command=command.value;const data=await api(action==='reboot'?'/reboot':'/start',body);clearPasswords();render(data);status.className='';status.textContent=summary();}catch(error){clearPasswords();status.className='error';status.textContent='Запуск не подтверждён: '+error.message+'. Проверяю состояние очереди.';}finally{pending=false;controls();if(!stopped)timer=setTimeout(refresh,1000);}
+    try{const body={ssh_password:password.value,router_ids:selected.map(router=>router.id),ssh_passwords:{},request_id:requestToken(action)};selected.forEach(router=>{const state=selectionState.get(router.id);if(state.mode!=='common')Object.defineProperty(body.ssh_passwords,router.id,{value:state.mode==='key'?'':state.password,enumerable:true});});if(action==='update'){body.command=command.value;if(dockerFleet)body.release_revision=verifiedOffer?.revision;}const data=await api(action==='reboot'?'/reboot':'/start',body);clearPasswords();render(data);status.className='';status.textContent=summary();}catch(error){clearPasswords();status.className='error';status.textContent='Запуск не подтверждён: '+error.message+'. Проверяю состояние очереди.';}finally{pending=false;controls();if(!stopped)timer=setTimeout(refresh,1000);}
   }
   form.addEventListener('submit',event=>{event.preventDefault();startQueue('update');});
   rebootAll.addEventListener('click',()=>startQueue('reboot'));
@@ -18782,7 +18798,9 @@ def router_update_status(row):
     xray = str(status.get('xray') or '')
     return {'id': row['id'], 'name': router_update_name(row),
             'online': bool(last_seen and now_ts() - last_seen <= router_online_timeout(status)),
-            'last_seen': last_seen,
+            'last_seen': last_seen, 'group_id': row.get('group_id', ''),
+            'agent_build': str(status.get('belt_agent_build') or '')[:60],
+            'transport': str(row.get('vps_transport') or '')[:20],
             'xray': xray if xray in {'running', 'stopped'} else 'unknown'}
 
 
@@ -19117,12 +19135,14 @@ class RouterUpdateManager:
     def start_reboot(self, password, request_id, router_ids=None, ssh_passwords=None):
         return self.start('', password, request_id, operation='reboot', router_ids=router_ids, ssh_passwords=ssh_passwords)
 
-    def start(self, command, password, request_id, operation='update', router_ids=None, ssh_passwords=None):
+    def start(self, command, password, request_id, operation='update', router_ids=None, ssh_passwords=None, release_revision=None):
         if DOCKER_RUNTIME and operation == 'update':
             from belt_fleet_update import COMMAND, offer
             if command != COMMAND:
                 raise RuntimeError("Разрешён только проверенный подписанный комплект Belt")
             command = offer(STATE_DIR, with_agent=True)
+            if release_revision != command[0]["revision"]:
+                raise RuntimeError("Каталог изменился. Обновите список перед запуском.")
             operation = 'belt-update'
         if operation not in {'update', 'reboot', 'belt-update'}:
             raise ValueError('Неизвестное действие очереди.')
@@ -22456,7 +22476,8 @@ byId('refresh').addEventListener('click',refresh);render();refresh();setInterval
                         raise ValueError('Ожидается объект индивидуальных SSH-паролей.')
                 if action == 'start':
                     manager.start(payload.get('command'), payload.get('ssh_password', ''), payload.get('request_id'),
-                                  router_ids=payload.get('router_ids'), ssh_passwords=payload.get('ssh_passwords'))
+                                  router_ids=payload.get('router_ids'), ssh_passwords=payload.get('ssh_passwords'),
+                                  release_revision=payload.get('release_revision'))
                 elif action == 'reboot':
                     manager.start_reboot(payload.get('ssh_password', ''), payload.get('request_id'),
                                          router_ids=payload.get('router_ids'), ssh_passwords=payload.get('ssh_passwords'))
@@ -22473,7 +22494,17 @@ byId('refresh').addEventListener('click',refresh);render();refresh();setInterval
         job = manager.snapshot()
         with self.app.conn() as conn:
             rows = [dict(row) for row in list_router_rows(conn)]
+            groups = [{"id": group["id"], "name": group["name"]} for group in list_router_groups(conn)]
         routers = [router_update_status(row) for row in rows]
+        extra = {}
+        if DOCKER_RUNTIME:
+            from belt_fleet_update import offer
+            extra["belt_offer"] = None
+            try:
+                catalog = offer(STATE_DIR)
+                extra["belt_offer"] = {key: catalog[key] for key in ("sequence", "revision", "upstream_tag")}
+            except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+                pass
         if job:
             # A queue may predate a rename, including an in-flight SSH probe.
             # Overlay current Hub names on the copy without altering its results.
@@ -22481,7 +22512,7 @@ byId('refresh').addEventListener('click',refresh);render();refresh();setInterval
             for item in job['items']:
                 if item['id'] in custom_names:
                     item['name'] = custom_names[item['id']]
-        self.send_json(200, {'ok': True, 'selection_supported': True, 'job': job, 'routers': routers})
+        self.send_json(200, {'ok': True, 'selection_supported': True, 'job': job, 'routers': routers, 'groups': groups, **extra})
 
     def ssh_ws(self):
         if self.headers.get("Origin") and self.headers["Origin"] != self.request_origin():

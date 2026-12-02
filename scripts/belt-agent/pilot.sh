@@ -170,3 +170,31 @@ pilot_confirm() {
         [ "$(digest "$xray_bin")" = "$xray_sha" ] ||
         die 'no reverse acceptance or no valid heartbeat; restoring old agent'
 }
+
+pilot_arm_recovery() {
+    local helper link marker
+    helper=/etc/init.d/owrt-remote-belt-recover
+    link=/etc/rc.d/S96owrt-remote-belt-recover
+    marker=/etc/owrt-remote/belt-pending-stage
+    case "$stage" in /root/*) ;; *) die 'power-safe staging requires a persistent directory under /root' ;; esac
+    [ "$(readlink -f "$stage")" = "$stage" ] || die 'staging directory is not canonical'
+    safe "$helper"; safe "$marker"
+    if [ -e "$helper" ]; then
+        [ "$(digest "$helper")" = "$(digest "$stage/recovery.sh")" ] || die 'existing Belt recovery service differs'
+    else
+        cp "$stage/recovery.sh" "$helper.belt-new"
+        chmod 755 "$helper.belt-new"
+        mv -f "$helper.belt-new" "$helper"
+    fi
+    if [ -L "$link" ]; then
+        [ "$(readlink "$link")" = ../init.d/owrt-remote-belt-recover ] || die 'conflicting Belt recovery boot link'
+    elif [ -e "$link" ]; then
+        die 'conflicting Belt recovery boot entry'
+    else
+        ln -s ../init.d/owrt-remote-belt-recover "$link"
+    fi
+    [ ! -e "$marker" ] || [ "$(cat "$marker")" = "$stage" ] || die 'recover the earlier Belt transaction first'
+    printf '%s\n' "$stage" >"$marker.new"
+    mv -f "$marker.new" "$marker"
+    sync
+}

@@ -156,10 +156,16 @@ def prepare_bundle(stage, sequence=None, revision=None):
     install.write_text(install_source(sequence))
     for path in (install, stage / "files/usr/sbin/owrt-remote"):
         subprocess.run(["sh", "-n", str(path)], check=True)
+    assets = [install, inventory_file]
+    if sequence is not None:
+        recovery = stage / "recovery.sh"
+        recovery.write_bytes((ASSETS / recovery.name).read_bytes())
+        subprocess.run(["sh", "-n", str(recovery)], check=True)
+        assets.append(recovery)
     outer = stage / "local.manifest"
     outer.write_text("OWRT_LOCAL_ROUTER_V126 1\n" + "".join(
         f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
-        for path in (install, inventory_file)))
+        for path in assets))
 
 
 def install_source(sequence=None):
@@ -184,6 +190,23 @@ def install_source(sequence=None):
         die 'recover the earlier unfinished Belt installation first'
 done
 if [ -f "$backup/pending" ];then""")
+        source = replace(source, 'action=$1;stage=$2', """action=$1;stage=$2
+if [ "$action" = recover ] && [ -z "$ROOT" ]; then
+    [ "$(cat /etc/owrt-remote/belt-pending-stage)" = "$stage" ] || exit 1
+fi""")
+        source = replace(source, 'case "$action" in\n', 'case "$action" in\n    recover) exit 0 ;;\n')
+        source = replace(source, '\"$service\" running >/dev/null 2>&1 && was_running=1 || true',
+                         '[ "$action" = recover ] || { "$service" running >/dev/null 2>&1 && was_running=1 || true; }')
+        source = replace(source, '        : >"$backup/pending";sync', """        safe "$stage/recovery.sh"
+        grep -Fqx "$(digest "$stage/recovery.sh")  recovery.sh" "$stage/local.manifest" || die 'recovery script checksum differs'
+        [ -n "$ROOT" ] || pilot_arm_recovery
+        : >"$backup/pending";sync""")
+        source = replace(source, '    rm -f "$backup/pending"\n', """    rm -f "$backup/pending"
+    [ -n "$ROOT" ] || rm -f /etc/owrt-remote/belt-pending-stage
+""")
+        source = replace(source, '        changed=0\n', """        changed=0
+        [ -n "$ROOT" ] || rm -f /etc/owrt-remote/belt-pending-stage
+""")
         source = replace(source, '    install)\n', f"""    install)
         trust="$ROOT/etc/owrt-remote/belt-release-sequence"
         safe "$trust"

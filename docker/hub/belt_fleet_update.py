@@ -1,5 +1,6 @@
 """Belt-specific operations for the existing RouterUpdateManager queue."""
 import base64
+from functools import lru_cache
 import hashlib
 import http.client
 import json
@@ -12,14 +13,34 @@ COMMAND = "belt-signed"
 STAGE_LIMIT = 2 * 1024**2
 
 
+@lru_cache(maxsize=8)
+def cached_offer(raw, signature, key, key_inode, key_mtime, minimum, previous):
+    return verify(raw, signature, key, minimum=minimum, previous_digest=previous)
+
+
+def small(path, limit):
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"Oversized update metadata: {path.name}")
+    return data
+
+
 def offer(state, *, with_agent=False):
     stage = state / "belt-release"
-    raw = (stage / "belt-release.json").read_bytes()
-    signature = (stage / "belt-release.json.sig").read_bytes()
+    raw = small(stage / "belt-release.json", 16384)
+    signature = small(stage / "belt-release.json.sig", 64)
     marker = state / "belt-hub-release.json"
-    previous = json.loads(marker.read_text()) if marker.exists() else {}
-    data = verify(raw, signature, state / "belt-agent-public-key.pem",
-                  minimum=previous.get("sequence", 0), previous_digest=previous.get("sha256"))
+    previous = json.loads(small(marker, 1024)) if marker.exists() else {}
+    key = state / "belt-agent-public-key.pem"
+    identity = key.stat()
+    if with_agent:
+        data = verify(raw, signature, key, minimum=previous.get("sequence", 0),
+                      previous_digest=previous.get("sha256"))
+    else:
+        data = cached_offer(raw, signature, key, identity.st_ino, identity.st_mtime_ns,
+                            previous.get("sequence", 0), previous.get("sha256"))
+
     if not with_agent:
         return data
     path = stage / "belt-agent.tar.gz"

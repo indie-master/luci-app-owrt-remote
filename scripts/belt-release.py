@@ -20,7 +20,7 @@ from belt_release import ASSETS, COMPATIBILITY, FORK, KEY_FINGERPRINT, file_info
 spec = importlib.util.spec_from_file_location("builder", ROOT / "scripts/prepare-belt-v126-agent.py")
 builder = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(builder)
-JOBS = {"operator-python310", "rehearsal"} | {
+JOBS = {"operator-python310", "rehearsal", "hub-arm64"} | {
     f"host-{version}-{arch}" for version in ("20.04", "22.04", "24.04", "26.04") for arch in ("amd64", "arm64")
 }
 

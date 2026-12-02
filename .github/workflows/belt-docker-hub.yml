@@ -53,6 +53,7 @@ jobs:
           python3 scripts/embed-file-manager.py --check
           python3 scripts/embed-hub-language.py --check
           python3 -m unittest tests.test_v126_tls_default tests.test_security_revision tests.test_reverse_firewall tests.test_xray_port_ownership tests.test_hub_update tests.test_hub_update_components tests.test_file_manager tests.test_mobile_api.MobileApiTests
+          git fetch --no-tags --depth=1 origin "$BELT_SOURCE"
           python3 -m unittest tests.test_belt_upgrade_command tests.test_belt_release_pipeline
       - name: Exercise dependency preparation on BusyBox without stat or timeout
         run: |
@@ -181,3 +182,25 @@ jobs:
           set -euo pipefail
           docker run --rm --platform "linux/$ARCH" -v "$GITHUB_WORKSPACE:/src:ro" "$IMAGE"             bash -ec 'apt-get -qq update; apt-get -qq install --no-install-recommends -y python3 ca-certificates >/dev/null; python3 /src/tools/belt_host_preflight.py --identify-only' > "$RUNNER_TEMP/host.json"
           jq -e --arg version "$VERSION" --arg arch "$ARCH"             '.os == $version and .architecture == $arch and .actions_applied == [] and (.dependencies.python.observed | length > 0)'             "$RUNNER_TEMP/host.json"
+
+  hub-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build and verify local HUB health on native arm64
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          source=$(sha256sum vps/owrt-remote-hub.py | cut -d' ' -f1)
+          docker build --platform linux/arm64 -f docker/hub/Dockerfile --build-arg HUB_SOURCE_SHA256="$source"             --build-arg HUB_GIT_SHA="$sha" --tag belt-arm64-ci .
+          test "$(docker image inspect -f '{{.Architecture}}' belt-arm64-ci)" = arm64
+          cid=$(docker run -d --network none --read-only --cap-drop=ALL --security-opt=no-new-privileges             --tmpfs /tmp:rw,size=32m --tmpfs /var/lib/owrt-remote:rw,size=64m,uid=23088,gid=23088,mode=0700 belt-arm64-ci)
+          trap 'docker logs "$cid"; docker rm -f "$cid" >/dev/null' EXIT
+          for i in $(seq 1 25); do
+            if docker exec "$cid" python3 -c 'from urllib.request import urlopen; import os,json; assert json.load(urlopen("http://127.0.0.1:8088/health?panel-update=1",timeout=1))["ok"]; assert os.getuid()==23088' 2>/dev/null; then exit 0; fi
+            sleep 1
+          done
+          exit 1
