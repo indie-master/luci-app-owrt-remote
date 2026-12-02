@@ -143,7 +143,7 @@ def authorize(conn, router_id, authorization, legacy, master, https):
         f"select legacy_allowed from {ROSTER} where id=? and vless_uuid=? and confirmed_at=0",
         (router_id, row["vless_uuid"]),
     ).fetchone()
-    return (row if entry and entry[0] else None), False
+    return (row if entry and type(entry[0]) is int and entry[0] == 1 else None), False
 
 
 def confirm(conn, row):

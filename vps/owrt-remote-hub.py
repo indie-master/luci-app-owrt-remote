@@ -20151,13 +20151,35 @@ class App:
             return restart_vps_xray(self.db_path) if DOCKER_RUNTIME else restart_vps_xray()
 
     def remove_router(self, router_id):
-        if DOCKER_RUNTIME:
-            raise ValueError("Removing an active reverse route requires a separate Belt Xray operation")
         with self.router_admin_lock:
             with self.conn() as conn:
+                if DOCKER_RUNTIME:
+                    from belt_runtime import adapter, verify_unassigned_reverse
+                    if router_id != clean_router_id(router_id):
+                        raise ValueError("Некорректный ID роутера")
+                    conn.execute("begin immediate")
+                    row = get_active_router(conn, router_id)
+                    if row is None:
+                        return {"deleted": False, "warnings": []}
+                    if self.belt_legacy_token:
+                        from belt_token_bridge import ROSTER
+                        if conn.execute(f"select 1 from {ROSTER} where id=? and vless_uuid=?",
+                                        (router_id, row["vless_uuid"])).fetchone():
+                            raise ValueError("У роутера уже есть запись авторизации Belt")
+                    if row["last_seen"] or not row["heartbeat_requires_identity"]:
+                        raise ValueError("Роутер уже зарегистрирован; для удаления нужна отдельная операция Belt")
+                    if conn.execute("select 1 from router_logs where router_id=? and (length(content)>0 or last_sync>0)",
+                                    (router_id,)).fetchone():
+                        raise ValueError("Роутер уже присылал Global Logs")
+                    try:
+                        config = adapter("xray.current")["config"]
+                    except (OSError, KeyError, TypeError, RuntimeError, ValueError):
+                        raise ValueError("Host Adapter не подтвердил действующую конфигурацию Xray") from None
+                    verify_unassigned_reverse(config, row)
+                    conn.execute("delete from router_logs where router_id=?", (router_id,))
                 deleted = delete_router(conn, router_id)
             result = {'deleted': deleted, 'warnings': []}
-            if deleted:
+            if deleted and not DOCKER_RUNTIME:
                 try: result['xray'] = reload_vps_xray(self.db_path)
                 except Exception as error: result['warnings'].append('Не удалось применить CFG Xray: '+str(error))
             return result

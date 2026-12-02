@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+import uuid
 from unittest.mock import patch
 
 
@@ -42,11 +43,16 @@ class BeltUpgradeTests(unittest.TestCase):
         (source / "vps/owrt-remote-hub.py").touch()
         with sqlite3.connect(self.state / "hub.db") as db:
             db.executescript("""
-                create table routers(id text, vless_uuid text, deleted_at integer, last_seen integer);
-                insert into routers values ('online','uuid-one',0,1), ('offline','uuid-two',0,null);
+                create table routers(id text primary key, vless_uuid text, ssh_vless_uuid text,
+                                     ssh_entry_port integer, deleted_at integer, last_seen integer,
+                                     heartbeat_requires_identity integer);
                 create table router_logs(content blob);
                 insert into router_logs values (x'6c6f6773');
             """)
+            for number in range(1, 7):
+                db.execute("insert into routers values (?,?,?,?,0,?,0)",
+                           (f"old-{number}", str(uuid.UUID(int=number)), str(uuid.UUID(int=10+number)),
+                            19100+number, 1 if number < 6 else None))
         self.addCleanup(patch.stopall)
         self.real_run = belt.run
         self.running = True
@@ -85,14 +91,16 @@ class BeltUpgradeTests(unittest.TestCase):
             return ""
         if args[:2] == ("docker", "build"):
             return ""
-        if args[:2] == ("docker", "run"):
-            self.assertIn("none", args)
-            self.rehearsed.append(args[-5])
-            return json.dumps([{"id": router, "legacy_allowed": 1, "confirmed_at": 0}
-                               for router in ("online", "offline")])
-        if args[:2] == ("docker", "exec"):
-            return json.dumps([{"id": router, "legacy_allowed": 1, "confirmed_at": 0}
-                               for router in ("online", "offline")])
+        if args[:2] in (("docker", "run"), ("docker", "exec")):
+            directory = self.state
+            if args[1] == "run":
+                self.assertIn("none", args)
+                self.rehearsed.append(args[-5])
+                directory = Path(args[args.index("--mount") + 1].split(",")[1].removeprefix("source="))
+            return json.dumps([
+                {"id": router, **{key: row[key] for key in ("ssh_entry_port", "legacy_allowed", "confirmed_at")}}
+                for router, row in belt.db_snapshot(directory)["routers"].items()
+            ])
         if args[:2] == ("docker", "compose"):
             index = args.index("--env-file")
             image = Path(args[index + 1]).read_text().splitlines()[0].split("=", 1)[1]
@@ -110,6 +118,8 @@ class BeltUpgradeTests(unittest.TestCase):
                                     "--force-recreate", "hub"))
             self.image = PREVIOUS if image == self.live_tag else image
             self.running = True
+            if self.image in (CANDIDATE, BRIDGE) and belt.db_snapshot(self.state)["epoch"] is None:
+                self.initialize_epoch()
             self.actions.append(("up", self.image))
             return ""
         return self.real_run(*args, show=show)
@@ -156,9 +166,26 @@ class BeltUpgradeTests(unittest.TestCase):
         self.assertEqual(self.actions, [("stop", "hub"), ("up", PREVIOUS)])
         self.assertIn(belt.OLD_TAG, self.config.read_text())
 
-    def test_running_v126_is_its_own_rollback_image(self):
+    def initialize_epoch(self):
+        with sqlite3.connect(self.state / "hub.db") as db:
+            db.executescript("""
+                create table belt_agent_token_migration_meta(singleton integer, master_hash text, legacy_hash text);
+                create table belt_agent_token_migration(id text, vless_uuid text, legacy_allowed integer, confirmed_at integer);
+                insert into belt_agent_token_migration select id, vless_uuid, 1, 0 from routers;
+            """)
+            db.execute("insert into belt_agent_token_migration_meta values (1, ?, ?)", ("a"*64, "b"*64))
+
+    def use_v126_with_pending_router(self):
         self.live_tag = "router-orchestrator-hub:v126-r10-reviewed"
         self.config.write_text("RO_HUB_IMAGE=" + self.live_tag + "\nRO_PORT=8088\n")
+        self.initialize_epoch()
+        with sqlite3.connect(self.state / "hub.db") as db:
+            db.execute("insert into routers values ('test', ?, ?, 19140, 0, null, 1)",
+                       (str(uuid.UUID(int=20)), str(uuid.UUID(int=21))))
+
+    def test_running_v126_is_its_own_rollback_image(self):
+        self.use_v126_with_pending_router()
+        before = belt.db_snapshot(self.state)
         self.reject = CANDIDATE
         with self.assertRaisesRegex(belt.Stop, "failed health"):
             belt.upgrade(self.args)
@@ -166,6 +193,33 @@ class BeltUpgradeTests(unittest.TestCase):
         self.assertEqual(self.rehearsed, [CANDIDATE, PREVIOUS])
         self.assertIn(PREVIOUS, self.config.read_text())
         self.assertTrue((self.state / "candidate-state").exists())
+        self.assertEqual(belt.db_snapshot(self.state), before)
+
+    def test_v126_upgrade_and_manual_rollback_keep_pending_router(self):
+        self.use_v126_with_pending_router()
+        before = belt.db_snapshot(self.state)
+        self.assertEqual(len(before["routers"]), 7)
+        belt.upgrade(self.args)
+        self.assertEqual(belt.db_snapshot(self.state), before)
+        belt.manual_rollback(self.checkpoint())
+        self.assertEqual(belt.db_snapshot(self.state), before)
+        self.assertEqual(self.actions, [("stop", "hub"), ("up", CANDIDATE), ("up", PREVIOUS)])
+
+    def test_contradictory_grant_blocks_preflight(self):
+        self.use_v126_with_pending_router()
+        with sqlite3.connect(self.state / "hub.db") as db:
+            db.execute("update belt_agent_token_migration set confirmed_at=7 where id='old-1'")
+        with self.assertRaisesRegex(belt.Stop, "Invalid Belt credential state"):
+            belt.upgrade(self.args)
+        self.assertEqual(self.actions, [])
+
+    def test_missing_grant_for_legacy_offline_router_blocks_preflight(self):
+        self.use_v126_with_pending_router()
+        with sqlite3.connect(self.state / "hub.db") as db:
+            db.execute("delete from belt_agent_token_migration where id='old-6'")
+        with self.assertRaisesRegex(belt.Stop, "credential state disagrees with registration for old-6"):
+            belt.upgrade(self.args)
+        self.assertEqual(self.actions, [])
 
 
 class BeltPreflightTests(unittest.TestCase):

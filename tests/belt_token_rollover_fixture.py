@@ -139,6 +139,8 @@ def prepare():
                 public_url=HTTPS))
         db_agent_offline = IDS[1]
         conn.execute("update routers set last_seen=1 where id=?", (db_agent_offline,))
+        for number in range(4):
+            old.upsert_router(conn, dict(id=f"legacy-{number}", vps_transport="tcp"))
     (Path("/tmp/fixture-routers")).mkdir(exist_ok=True)
     for identifier in IDS:
         directory = Path("/tmp/fixture-routers") / identifier
@@ -294,13 +296,17 @@ PrintMotd no
                 sshd.terminate()
 
 
-def add_new_router():
+def insert_router(identifier, **details):
     spec = importlib.util.spec_from_file_location("v126_reference", "/opt/owrt-remote/owrt-remote-hub.py")
     app = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(app)
     with app.connect() as conn:
-        row = dict(app.upsert_router(conn, dict(id=NEW, name=NEW, vps_host="127.0.0.1",
-                                                vps_transport="tcp", public_url=HTTPS)))
+        return dict(app.upsert_router(conn, dict(id=identifier, name=identifier, vps_host="127.0.0.1",
+                                                vps_transport="tcp", public_url=HTTPS, **details)))
+
+
+def add_new_router():
+    row = insert_router(NEW)
     token = credential(NEW)
     directory = Path("/tmp/fixture-routers") / NEW
     directory.mkdir()
@@ -346,7 +352,8 @@ def v126_phase():
     heartbeat(NEW, token, ignored=True)
     assert not roster()[NEW]["confirmed_at"]
     heartbeat(NEW, token, new=True)
-    assert roster()[NEW]["confirmed_at"] and operator.report(roster())
+    assert roster()[NEW]["confirmed_at"]
+    check_pending()
     cursor = len(ARCHIVE + b"legacy on v126\n")
     assert post_log(first, SHARED, b"denied\n", cursor) == 401
     assert post_log(first, credential(offline), b"denied\n", cursor) == 401
@@ -360,9 +367,26 @@ def baseline_phase():
     assert roster()[IDS[1]]["legacy_allowed"] and router(IDS[1])["last_seen"] == 1
     heartbeat(IDS[0], SHARED)
     assert log_bytes() == Path("/tmp/archive").read_bytes()
+    if "test" not in roster():
+        assert len(roster()) == 6 and all(item["legacy_allowed"] for item in roster().values())
+        row = insert_router("test", entry_port=18140, ssh_entry_port=19140, reverse_tag="test-reverse")
+        Path("/tmp/pending-identity").write_text(row["vless_uuid"] + row["ssh_vless_uuid"])
+    check_pending()
+
+
+def check_pending():
+    identity = Path("/tmp/pending-identity")
+    if identity.exists():
+        row = router("test")
+        assert row["vless_uuid"] + row["ssh_vless_uuid"] == identity.read_text()
+        assert row["ssh_entry_port"] == 19140 and not row["last_seen"]
+        assert not roster()["test"]["legacy_allowed"] and not roster()["test"]["confirmed_at"]
+        assert not lookup("select 1 from belt_agent_token_migration where id='test'")
+        assert request("/api/heartbeat", {"id": "test"}, SHARED)[0] == 401
 
 
 def previous_phase():
+    check_pending()
     for identifier in (*IDS, NEW):
         heartbeat(identifier, credential(identifier), new=identifier == NEW)
         assert roster()[identifier]["confirmed_at"] and not roster()[identifier]["legacy_allowed"]

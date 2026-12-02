@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from urllib.parse import urlsplit
 from urllib.request import build_opener, ProxyHandler
 
@@ -165,9 +166,42 @@ def db_snapshot(state):
         require(db.execute("pragma integrity_check").fetchall() == [("ok",)], "SQLite integrity check failed")
         require(db.execute("select 1 from sqlite_master where type='table' and name='router_logs'").fetchone(),
                 "Belt Global Logs archive is missing")
-        roster = db.execute("select id, vless_uuid from routers where coalesce(deleted_at,0)=0 order by id").fetchall()
-        require(bool(roster) and all(uuid for _, uuid in roster), "Incomplete Belt router roster")
-        return roster
+        db.execute("begin")
+        columns = {row[1] for row in db.execute("pragma table_info(routers)")}
+        identity_required = "heartbeat_requires_identity" if "heartbeat_requires_identity" in columns else "0"
+        rows = db.execute("select id, vless_uuid, ssh_vless_uuid, ssh_entry_port, last_seen "
+                          f", {identity_required} from routers where coalesce(deleted_at,0)=0 order by id").fetchall()
+        tables = {name for name, in db.execute("select name from sqlite_master where type='table'")}
+        epoch = None
+        grants = {}
+        meta, migration = "belt_agent_token_migration_meta", "belt_agent_token_migration"
+        require((meta in tables) == (migration in tables), "Incomplete Belt credential epoch")
+        if meta in tables:
+            epochs = db.execute(f"select singleton, master_hash, legacy_hash from {meta}").fetchall()
+            require(len(epochs) == 1 and epochs[0][0] == 1
+                    and all(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) for value in epochs[0][1:])
+                    and epochs[0][1] != epochs[0][2], "Invalid Belt credential epoch")
+            epoch = list(epochs[0][1:])
+            for name, identity, legacy, confirmed in db.execute(
+                    f"select id, vless_uuid, legacy_allowed, confirmed_at from {migration}"):
+                require(type(legacy) is int and type(confirmed) is int
+                        and ((legacy == 1 and confirmed == 0) or (legacy == 0 and confirmed > 0)),
+                        f"Invalid Belt credential state for {name}")
+                require((name, identity) not in grants, "Duplicate Belt credential grant")
+                grants[name, identity] = [legacy, confirmed]
+        roster = {}
+        for name, identity, ssh_identity, ssh_port, last_seen, requires_identity in rows:
+            require(isinstance(name, str) and bool(name) and name not in roster
+                    and all(isinstance(value, str) and str(uuid.UUID(value)) == value
+                            for value in (identity, ssh_identity))
+                    and type(ssh_port) is int and 0 <= ssh_port <= 65535, "Invalid Belt router identity")
+            auth = grants.get((name, identity), [0, 0])
+            if epoch is not None and auth[0] == 0:
+                require(bool(auth[1]) == bool(last_seen) and (auth[1] or requires_identity == 1),
+                        f"Belt credential state disagrees with registration for {name}")
+            roster[name] = {"uuid": identity, "ssh_uuid": ssh_identity, "ssh_entry_port": ssh_port,
+                            "legacy_allowed": auth[0], "confirmed_at": auth[1]}
+        return {"epoch": epoch, "routers": roster}
 
 
 def atomically(path, data):
@@ -229,10 +263,45 @@ def recreate(settings, baseline):
             "--force-recreate", "hub", baseline=baseline, show=True)
 
 
-def verify_roster(expected):
-    status = json.loads(run("docker", "exec", HUB, "python", BRIDGE_TOOL, "status"))
-    proven = {row["id"] for row in status if row["confirmed_at"] or row["legacy_allowed"]}
-    require(proven == expected, "Running HUB did not verify the Belt credential roster")
+def compare_rosters(before, after, *, allow_confirmation=False):
+    require(before["routers"].keys() == after["routers"].keys(), "Belt router roster changed")
+    if before["epoch"] is not None:
+        require(before["epoch"] == after["epoch"], "Belt credential epoch changed")
+    for name, previous in before["routers"].items():
+        current = after["routers"][name]
+        require(all(previous[key] == current[key] for key in ("uuid", "ssh_uuid", "ssh_entry_port")),
+                f"Belt router identity changed for {name}")
+        # v119 has no epoch. Its initial frozen roster is created by v126.
+        if before["epoch"] is None:
+            continue
+        old_auth = previous["legacy_allowed"], previous["confirmed_at"]
+        new_auth = current["legacy_allowed"], current["confirmed_at"]
+        confirmed_now = allow_confirmation and old_auth[1] == 0 and new_auth[0] == 0 and new_auth[1] > 0
+        require(old_auth == new_auth or confirmed_now, f"Belt credential state changed for {name}")
+
+
+def check_status(status, snapshot):
+    expected = [{"id": name, **{key: row[key] for key in ("ssh_entry_port", "confirmed_at", "legacy_allowed")}}
+                for name, row in snapshot["routers"].items()]
+    require(snapshot["epoch"] is not None and isinstance(status, list)
+            and all(isinstance(row, dict) and isinstance(row.get("id"), str)
+                    and all(type(row.get(key)) is int for key in ("ssh_entry_port", "confirmed_at", "legacy_allowed"))
+                    for row in status)
+            and sorted(status, key=lambda row: row["id"]) == expected,
+            "Running HUB credential roster differs from SQLite")
+
+
+def verify_roster(state, expected):
+    for _ in range(3):
+        before = db_snapshot(state)
+        compare_rosters(expected, before, allow_confirmation=True)
+        status = json.loads(run("docker", "exec", HUB, "python", BRIDGE_TOOL, "status"))
+        after = db_snapshot(state)
+        compare_rosters(before, after, allow_confirmation=True)
+        if before == after:
+            check_status(status, after)
+            return
+    raise Stop("Belt credential roster changed repeatedly during verification")
 
 
 def rehearse_images(state, versions, roster):
@@ -260,7 +329,6 @@ finally:
     process.terminate()
     process.wait(timeout=10)
 """
-    epoch = None
     for target, source in versions:
         status = json.loads(run("docker", "run", "--rm", "--network", "none", "--read-only",
                                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
@@ -268,11 +336,9 @@ finally:
                                 "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m",
                                 "--mount", f"type=bind,source={state},target=/var/lib/owrt-remote",
                                 target, "python", "-c", program, source))
-        require(db_snapshot(state) == roster, "HUB rehearsal changed the router identities")
-        status = sorted(status, key=lambda row: row["id"])
-        require({row["id"] for row in status} == {router_id for router_id, _ in roster}
-                and (epoch is None or status == epoch), "Rollback rehearsal differs from the candidate credential roster")
-        epoch = status
+        snapshot = db_snapshot(state)
+        compare_rosters(roster, snapshot)
+        check_status(status, snapshot)
 
 
 def verified_backup(checkpoint, state, images, versions=()):
@@ -322,18 +388,22 @@ def finish(checkpoint, phase, settings):
     atomically(checkpoint / "phase", (phase + "\n").encode())
 
 
-def rollback(checkpoint, record, *, previous=False):
+def rollback(checkpoint, record, *, previous=False, expected=None):
     name = "previous" if previous else "rollback"
     target = record[name]
     require(invariants() == record["invariants"], "HOLD, Xray, nginx or Compose changed during the operation")
+    state = ROOT / "data"
+    before = db_snapshot(state)
+    if expected is not None:
+        compare_rosters(expected, before, allow_confirmation=True)
     settings = checkpoint / (name + ".env")
     recreate(settings, record["invariants"])
     fallback = OLD_SOURCE if previous else BRIDGE_SOURCE
     wait_health(record["port"], target, record.get(name + "_source", fallback), record["origin"])
     if not previous or record.get("previous_source", OLD_SOURCE) != OLD_SOURCE:
-        # The same SQLite and key epoch remain live, including any later confirmations.
-        status = json.loads(run("docker", "exec", HUB, "python", BRIDGE_TOOL, "status"))
-        require(isinstance(status, list), "Rollback credential epoch could not be verified")
+        verify_roster(state, before)
+    else:
+        compare_rosters(before, db_snapshot(state))
     require(invariants() == record["invariants"], "HOLD, Xray, nginx or Compose changed during rollback")
     finish(checkpoint, "rolled-back", settings)
 
@@ -362,7 +432,7 @@ def upgrade(args):
     if not legacy:
         require((state / "agent.token").is_file() and not variables.get("OWRT_REMOTE_AGENT_TOKEN"),
                 "The isolated upgrade rehearsal requires the original Belt agent.token file")
-        verify_roster({router_id for router_id, _ in roster})
+        verify_roster(state, roster)
     recovery = image(args.bridge_image, BRIDGE_REV, BRIDGE_SOURCE) if legacy else previous
     recovery_source = BRIDGE_SOURCE if legacy else previous_source
     settings = ROOT / ".env"
@@ -400,6 +470,7 @@ def upgrade(args):
           "HOLD, Compose, Host Adapter, Xray and nginx checked.", flush=True)
 
     candidate_attempted = False
+    before_upgrade = roster
     try:
         atomically(checkpoint / "phase", b"stopping\n")
         compose(checkpoint / "previous.env", "stop", "hub", baseline=baseline, show=True)
@@ -409,17 +480,18 @@ def upgrade(args):
             images["bridge"] = recovery["Id"]
         versions = () if legacy else ((candidate, source_hash), (recovery["Id"], recovery_source))
         roster = verified_backup(checkpoint, state, images, versions)
+        compare_rosters(before_upgrade, roster, allow_confirmation=True)
         atomically(checkpoint / "phase", b"candidate\n")
         candidate_attempted = True
         recreate(next_settings, baseline)
         wait_health(port, candidate, source_hash, origin)
-        verify_roster({router_id for router_id, _ in roster})
+        verify_roster(state, roster)
         require(invariants() == baseline, "HOLD, Xray, nginx or Compose changed during the operation")
         finish(checkpoint, "committed", next_settings)
     except (Exception, KeyboardInterrupt):
         print("Upgrade stopped. Returning the HUB to a compatible image.", file=sys.stderr, flush=True)
         try:
-            rollback(checkpoint, record, previous=not candidate_attempted)
+            rollback(checkpoint, record, previous=not candidate_attempted, expected=roster)
         except (Exception, KeyboardInterrupt) as error:
             raise Stop(f"Automatic rollback could not be verified. Preserve live state and use {checkpoint}. {error}") from None
         print("Automatic HUB rollback verified", file=sys.stderr, flush=True)

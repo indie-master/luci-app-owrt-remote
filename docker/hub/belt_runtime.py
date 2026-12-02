@@ -76,6 +76,45 @@ def verify_reverse(config, rows):
     return count
 
 
+def verify_unassigned_reverse(config, row):
+    router_id = row["id"]
+    references = {
+        f"entry-{router_id}", f"ssh-{router_id}", f"tachyon-{router_id}",
+        f"{router_id}@owrt-remote", f"{router_id}-ssh@owrt-remote",
+        row["reverse_tag"], row["ssh_reverse_tag"],
+    } - {"", None}
+    identities = {row["vless_uuid"].lower(), row["ssh_vless_uuid"].lower()} - {""}
+    ports = {row["entry_port"], row["ssh_entry_port"], row["tachyon_entry_port"]} - {0, None}
+
+    def values(value):
+        if isinstance(value, dict):
+            for item in value.values():
+                yield from values(item)
+        elif isinstance(value, list):
+            for item in value:
+                yield from values(item)
+        elif isinstance(value, str):
+            yield value
+
+    if (not isinstance(config, dict) or not all(isinstance(config.get(key), list) for key in ("inbounds", "outbounds"))
+            or not isinstance(config.get("routing"), dict) or not isinstance(config["routing"].get("rules"), list)):
+        raise ValueError("Host Adapter не подтвердил полную конфигурацию Xray")
+    if any(value in references or value.lower() in identities for value in values(config)):
+        raise ValueError("Карточка связана с клиентом, тегом или маршрутом действующего Xray")
+    for inbound in config["inbounds"]:
+        if not isinstance(inbound, dict):
+            raise ValueError("Host Adapter не подтвердил структуру слушателей Xray")
+        spec = inbound.get("port")
+        if spec is None:  # Unix sockets do not claim a TCP or UDP port.
+            continue
+        for item in str(spec).split(","):
+            first, _, last = item.strip().partition("-")
+            if not first.isascii() or not first.isdecimal() or (last and (not last.isascii() or not last.isdecimal())):
+                raise ValueError("Host Adapter не подтвердил диапазон портов Xray")
+            if any(int(first) <= port <= int(last or first) for port in ports):
+                raise ValueError("Один из reverse-портов карточки занят слушателем действующего Xray")
+
+
 def restart(rows, state):
     if os.path.lexists(Path(state) / ".xray-maintenance-hold"):
         raise RuntimeError("Xray maintenance HOLD is active")

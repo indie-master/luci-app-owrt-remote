@@ -251,13 +251,17 @@ def main():
         adapter_source.CONFIG = config_path
         adapter_source.HOLD = STATE / ".xray-maintenance-hold"
         adapter_source.LIFECYCLE_LOCK = directory / "xray.lock"
+        used_port = None
 
         class Adapter(adapter_source.Adapter):
             def handle(self, request):
                 OPERATIONS.append(request.get("op"))
                 if request.get("op") == "xray.status":
                     return {"ok": True, "active": all(child.poll() is None for child in children)}
-                return super().handle(request)
+                response = super().handle(request)
+                if request.get("op") == "xray.current" and used_port is not None:
+                    response["config"]["inbounds"].append({"tag": "existing-listener", "port": used_port})
+                return response
 
         adapter = Adapter(uid=os.getuid(), allow_restart=True)
 
@@ -327,6 +331,25 @@ def main():
             assert answer["ok"] and OPERATIONS == ["xray.current"]
             request("/api/xray/restart", {"confirm": True}, cookie=cookie, status=409)
             assert OPERATIONS == ["xray.current"]
+            OPERATIONS.clear()
+            fields = {"id": "test", "entry_port": 18140, "ssh_entry_port": 19140, "reverse_tag": "reverse-test"}
+            assert json.loads(request("/api/router", fields, cookie=cookie))["ok"]
+            request("/api/heartbeat", {"id": "test"}, bearer=credentials, status=401)
+            used_port = "19139-19141"
+            refusal = json.loads(request("/api/router/test/delete", {}, cookie=cookie, status=409))
+            assert "reverse-портов" in refusal["error"]
+            with closing(sqlite3.connect(STATE / "hub.db")) as db:
+                assert db.execute("select deleted_at from routers where id='test'").fetchone() == (0,)
+                db.execute("insert into router_logs(router_id) values ('test')")
+                db.commit()
+            used_port = None
+            assert json.loads(request("/api/router/test/delete", {}, cookie=cookie))["deleted"]
+            assert OPERATIONS == ["xray.current", "xray.current"]
+            with closing(sqlite3.connect(STATE / "hub.db")) as db:
+                assert db.execute("select entry_port,ssh_entry_port,deleted_at>0 from routers where id='test'").fetchone() == (0, 0, 1)
+                assert not db.execute("select 1 from router_logs where router_id='test'").fetchone()
+                assert not db.execute("select 1 from belt_agent_token_migration where id='test'").fetchone()
+            assert all(direct_reverse(row) for row in rows)
             with socket.socket(socket.AF_UNIX) as probe:
                 probe.connect(ENV["OWRT_REMOTE_HOST_ADAPTER_SOCKET"])
                 probe.sendall(b'{"op":"xray.restart"}\n')
