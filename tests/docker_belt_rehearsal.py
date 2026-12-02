@@ -1,0 +1,344 @@
+"""Exercise a Belt-source to v126 HUB replacement on synthetic state and real Xray."""
+from contextlib import ExitStack, closing
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
+import json
+import os
+from pathlib import Path
+import socket
+import socketserver
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+
+STATE = Path(os.environ["OWRT_REMOTE_STATE_DIR"])
+HUB = Path("/opt/owrt-remote/owrt-remote-hub.py")
+BELT = Path("/fixture/belt.py")
+XRAY = Path("/fixture/xray")
+LEGACY_XRAY = Path("/fixture/xray-legacy")
+ARCHIVE = b"Belonging to Belt: <archived log>\n"
+PASSWORD = "fixture-owner-password"
+ENV = dict(os.environ, OWRT_REMOTE_XRAY_CONTROL_BACKEND="host_adapter",
+           OWRT_REMOTE_HOST_ADAPTER_SOCKET="/tmp/v126-adapter.sock",
+           OWRT_REMOTE_PUBLIC_URL="https://belt.example.test")
+OPERATIONS = []
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def request(path, payload=None, *, cookie="", bearer="", status=200):
+    headers = {"User-Agent": "Mozilla/5.0 (iPhone) AppleWebKit/605.1.15 Version/26.0 Mobile Safari/604.1"}
+    if cookie:
+        headers["Cookie"] = "owrt_remote_session=" + cookie + "; owrt_remote_ios_app=standalone"
+    if bearer:
+        headers["Authorization"] = "Bearer " + bearer
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(f"http://127.0.0.1:{HUB_PORT}" + path, headers=headers,
+                                 data=json.dumps(payload).encode() if payload is not None else None)
+    try:
+        response = urllib.request.urlopen(req, timeout=3)
+    except urllib.error.HTTPError as error:
+        response = error
+    with closing(response):
+        body = response.read()
+        if response.code != status:
+            raise AssertionError(f"{path}: expected HTTP {status}, got {response.code}")
+        return body
+
+
+def await_test(check, retries=80):
+    error = None
+    for _ in range(retries):
+        try:
+            if check():
+                return
+        except (OSError, ValueError, AssertionError) as exc:
+            error = exc
+        time.sleep(0.25)
+    raise AssertionError(f"Fixture readiness failed: {error}")
+
+
+def process(stack, label, *argv):
+    logs = open(Path("/tmp/owrt-fixture") / (label + ".log"), "w+")
+    stack.callback(logs.close)
+    proc = subprocess.Popen(argv, env=ENV, stdout=logs, stderr=logs)
+
+    def stop():
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        elif proc.returncode:
+            logs.seek(0)
+            print(f"{label} exited with {proc.returncode}: {logs.read()[-2500:]}", file=sys.stderr)
+
+    stack.callback(stop)
+    return proc
+
+
+def server(stack, instance):
+    thread = threading.Thread(target=instance.serve_forever, daemon=True)
+    thread.start()
+    stack.callback(instance.server_close)
+    stack.callback(instance.shutdown)
+    return instance
+
+
+class LuCI(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b'<html><script src="/luci-static/test.js"></script>OWRT reverse LuCI fixture</html>'
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Set-Cookie", "sysauth=fixture; Path=/")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+class SSHBanner(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.sendall(b"SSH-2.0-reverse-fixture\r\n")
+        for data in iter(lambda: self.request.recv(1024), b""):
+            self.request.sendall(data)
+
+
+def write(path, value):
+    path.write_text(json.dumps(value))
+    return path
+
+
+def config(stack, belt, rows, directory):
+    base = belt.make_server_xray_config(rows, listen_host="127.0.0.1", listen_port=TCP_PORT)
+    cert, key = directory / "cert.pem", directory / "key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+                    "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                    "-keyout", key, "-out", cert], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    wss = next(item for item in base["inbounds"] if item["tag"] == "owrt-remote-wss")
+    wss["port"] = WSS_PORT
+    # The fixture terminates WSS at Xray on loopback. Belt terminates at the
+    # existing nginx. The candidate has no dependency on that private detail.
+    wss["streamSettings"].update(security="tls", tlsSettings={
+        "certificates": [{"certificateFile": str(cert), "keyFile": str(key)}],
+    })
+    path = write(directory / "server.json", base)
+    children = [process(stack, "xray-server", XRAY, "run", "-config", path)]
+    for row in rows:
+        client = belt.make_router_xray_config(row)
+        for out in client["outbounds"]:
+            stream = out.get("streamSettings", {})
+            if stream.get("security") == "tls":
+                stream["tlsSettings"].update(
+                    serverName="localhost",
+                    certificates=[{"certificateFile": str(cert), "usage": "verify"}],
+                )
+        client_path = write(directory / (row["id"] + ".json"), client)
+        binary = LEGACY_XRAY if row["vps_transport"] == "tcp" else XRAY
+        children.append(process(stack, row["id"], binary, "run", "-config", client_path))
+    return base, path, children
+
+
+def direct_reverse(row):
+    with socket.create_connection(("127.0.0.1", row["ssh_entry_port"]), timeout=2) as channel:
+        with channel.makefile("rb") as stream:
+            assert stream.readline(256).startswith(b"SSH-2.0-reverse-fixture")
+    with urllib.request.urlopen(f"http://127.0.0.1:{row['entry_port']}/cgi-bin/luci", timeout=2) as response:
+        return b"OWRT reverse LuCI fixture" in response.read()
+
+
+def health(source):
+    raw = request("/health?panel-update=1")
+    return json.loads(raw)["revision"] == hashlib.sha256(source.read_bytes()).hexdigest()
+
+
+def app_process(stack, label, source):
+    return process(stack, label, sys.executable, source, "serve", "--host", "127.0.0.1", "--port", str(HUB_PORT))
+
+
+def archive_backup(directory, expected_log):
+    archive = directory / "state.tar.gz"
+    with tarfile.open(archive, "x:gz") as checkpoint:
+        checkpoint.add(STATE, arcname="state")
+    restored = directory / "restored"
+    with tarfile.open(archive, "r:gz") as checkpoint:
+        checkpoint.extractall(restored, filter="data")
+    restored = restored / "state"
+    before = {item.relative_to(STATE): hashlib.sha256(item.read_bytes()).digest()
+              for item in STATE.rglob("*") if item.is_file()}
+    after = {item.relative_to(restored): hashlib.sha256(item.read_bytes()).digest()
+             for item in restored.rglob("*") if item.is_file()}
+    assert before == after
+    with closing(sqlite3.connect(restored / "hub.db")) as db:
+        assert db.execute("pragma integrity_check").fetchone() == ("ok",)
+        assert db.execute("select content from router_logs where router_id='wss'").fetchone() == (expected_log,)
+    return archive
+
+
+def main():
+    directory = Path("/tmp/owrt-fixture")
+    directory.mkdir(mode=0o700)
+    sys.path.insert(0, str(HUB.parent))
+    belt = load("belt_reference", BELT)
+    hub = load("v126_docker", HUB)
+    adapter_source = load("belt_adapter_reference", Path("/fixture/host_adapter.py"))
+    belt.save_auth("fixture-owner", PASSWORD)
+    auth = belt.load_auth()
+    auth["delegated_users"] = [{"username": "fixture-delegate", "enabled": True,
+                                "password": belt.password_digest(PASSWORD)}]
+    belt.save_auth_state(auth)
+    credentials = belt.agent_token()
+    cookie = belt.make_hub_session("fixture-owner", "127.0.0.1", "")[0]
+    delegated = belt.make_hub_session("fixture-delegate", "127.0.0.1", "")[0]
+    with ExitStack() as resources:
+        luci = server(resources, ThreadingHTTPServer(("127.0.0.1", 0), LuCI))
+        ssh = server(resources, socketserver.ThreadingTCPServer(("127.0.0.1", 0), SSHBanner))
+        with belt.connect() as db:
+            belt.init_db(db)
+            rows = []
+            for name, kind, ingress in (("wss", "ws", WSS_PORT), ("tcp", "tcp", TCP_PORT)):
+                row = belt.upsert_router(db, {
+                    "id": name, "name": name, "vps_host": "127.0.0.1", "vps_transport": kind, "vless_port": ingress,
+                    "entry_port": port(), "ssh_entry_port": port(),
+                    "admin_port": luci.server_port, "ssh_port": ssh.server_address[1],
+                    "reverse_tag": f"reverse-{name}", "ssh_reverse_tag": f"reverse-{name}-ssh",
+                })
+                rows.append(dict(row))
+            db.execute("insert into router_logs(router_id,content) values (?,?)", ("wss", ARCHIVE))
+        (STATE / "unknown-archive").mkdir()
+        (STATE / "unknown-archive" / "old.log").write_bytes(ARCHIVE)
+        (STATE / ".xray-maintenance-hold").touch()
+        _, config_path, children = config(resources, belt, rows, directory)
+        before_xray = config_path.read_bytes()
+        for row in rows:
+            await_test(lambda: direct_reverse(row))
+        sessions = []
+        for row in rows:
+            channel = resources.enter_context(socket.create_connection(("127.0.0.1", row["ssh_entry_port"]), timeout=5))
+            stream = resources.enter_context(channel.makefile("rb"))
+            assert stream.readline(256).startswith(b"SSH-2.0-reverse-fixture")
+            sessions.append((channel, stream))
+
+        adapter_source.CONFIG = config_path
+        adapter_source.HOLD = STATE / ".xray-maintenance-hold"
+        adapter_source.LIFECYCLE_LOCK = directory / "xray.lock"
+
+        class Adapter(adapter_source.Adapter):
+            def handle(self, request):
+                OPERATIONS.append(request.get("op"))
+                return super().handle(request)
+
+        adapter = Adapter(uid=os.getuid(), allow_restart=True)
+
+        class AdapterHandler(socketserver.BaseRequestHandler):
+            def handle(self):
+                adapter.serve_peer(self.request)
+
+        server(resources, socketserver.UnixStreamServer(ENV["OWRT_REMOTE_HOST_ADAPTER_SOCKET"], AdapterHandler))
+        with ExitStack() as old:
+            app_process(old, "old-hub", BELT)
+            await_test(lambda: health(BELT))
+            for row in rows:
+                assert json.loads(request("/api/heartbeat", {"id": row["id"], "name": row["name"]},
+                                          bearer=credentials))["ok"]
+                assert direct_reverse(row)
+        with closing(sqlite3.connect(STATE / "hub.db")) as db:
+            expected_log, = db.execute("select content from router_logs where router_id='wss'").fetchone()
+        assert expected_log.startswith(ARCHIVE)
+        archive = archive_backup(directory, expected_log)
+        with ExitStack() as candidate:
+            app_process(candidate, "candidate-hub", HUB)
+            await_test(lambda: health(HUB))
+            for channel, stream in sessions:
+                channel.sendall(b"same connection across HUB upgrade\n")
+                assert stream.readline(256) == b"same connection across HUB upgrade\n"
+            assert hub.HUB_LOADED_VERSION == "v126" and hub.HUB_LOADED_RELEASE == 10
+            assert hub.verify_password_login("fixture-owner", PASSWORD)[0]
+            assert b"Global Logs" in request("/", cookie=cookie)
+            terminal = request("/vps-terminal/", cookie=cookie)
+            assert b"sudo docker logs" in terminal and b"systemctl" not in terminal
+            request("/api/ssh/__vps__/session", cookie=delegated, status=403)
+            request("/api/ssh/__vps__/session", status=403)
+            handler = hub.Handler.__new__(hub.Handler)
+            assert handler.vps_shell_args()[1][-1] == "roterm@127.0.0.1"
+            env = dict(os.environ)
+            assert handler.prepare_ssh_askpass(env, PASSWORD) is None
+            assert subprocess.check_output([env["SSH_ASKPASS"]], text=True, env=env).strip() == PASSWORD
+            for row in rows:
+                request("/api/heartbeat", {"id": row["id"]}, bearer=credentials, status=401)
+                token = hub.router_agent_token(row)
+                reply = json.loads(request("/api/heartbeat", {"id": row["id"], "xray": "running",
+                                                               "event": "wan-reconnect"}, bearer=token))
+                assert reply["ok"] and not reply["hub_update"] and not reply["heartbeat_ignored"]
+                other = "tcp" if row["id"] == "wss" else "wss"
+                request("/api/heartbeat", {"id": other}, bearer=token, status=401)
+                assert direct_reverse(row)
+                assert b"OWRT reverse LuCI fixture" in request("/access/" + row["id"] + "/", cookie=cookie)
+                assert json.loads(request("/api/ssh/" + row["id"] + "/check", cookie=cookie))["tcp_ok"]
+                request("/router/" + row["id"] + "/config", cookie=cookie, status=409)
+            assert request("/api/router/wss/logs/download", cookie=cookie) == expected_log
+            assert b"&lt;archived log&gt;" in request("/router/wss/logs", cookie=cookie)
+            request("/api/router/wss/logs/download", status=401)
+            request("/api/router/wss/logs/clear", {}, cookie=cookie, status=404)
+            answer = json.loads(request("/api/xray/reload", {}, cookie=cookie))
+            assert answer["ok"] and OPERATIONS == ["xray.current"]
+            request("/api/xray/restart", {}, cookie=cookie, status=500)
+            assert OPERATIONS == ["xray.current"]
+            with socket.socket(socket.AF_UNIX) as probe:
+                probe.connect(ENV["OWRT_REMOTE_HOST_ADAPTER_SOCKET"])
+                probe.sendall(b'{"op":"xray.restart"}\n')
+                with probe.makefile("rb") as stream:
+                    refusal = json.loads(stream.readline())
+            assert not refusal["ok"] and "hold" in refusal["error"]
+            assert (STATE / "unknown-archive" / "old.log").read_bytes() == ARCHIVE
+        # The previous source boots on the latest state. A backup restore is
+        # separately checked above, with no overwrite of candidate writes.
+        with ExitStack() as previous:
+            app_process(previous, "rollback-hub", BELT)
+            await_test(lambda: health(BELT))
+            for channel, stream in sessions:
+                channel.sendall(b"same connection across HUB rollback\n")
+                assert stream.readline(256) == b"same connection across HUB rollback\n"
+            for row in rows:
+                assert direct_reverse(row)
+                assert json.loads(request("/api/heartbeat", {"id": row["id"]}, bearer=credentials))["ok"]
+            assert hub.verify_password_login("fixture-owner", PASSWORD)[0]
+        with closing(sqlite3.connect(STATE / "hub.db")) as db:
+            assert db.execute("pragma integrity_check").fetchone() == ("ok",)
+            assert db.execute("select content from router_logs where router_id='wss'").fetchone()[0].startswith(expected_log)
+            for row in rows:
+                keys = ("vless_uuid", "ssh_vless_uuid", "entry_port", "ssh_entry_port", "vps_transport")
+                query = f"select {','.join(keys)} from routers where id=?"
+                assert db.execute(query, (row["id"],)).fetchone() == tuple(row[k] for k in keys)
+        assert archive.exists() and config_path.read_bytes() == before_xray
+        assert all(child.poll() is None for child in children)
+    print("Belt to v126: backup, auth, scoped heartbeat, WSS/TCP reverse, adapter/HOLD and rollback PASS")
+
+
+if __name__ == "__main__":
+    HUB_PORT, TCP_PORT, WSS_PORT = (port() for _ in range(3))
+    main()

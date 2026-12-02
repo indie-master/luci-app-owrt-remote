@@ -1,0 +1,10 @@
+**
+!vps/
+!vps/*.py
+!vps/update-public-key.pem
+!vps/router-models.json
+!vps/static/
+!vps/static/**
+!docker/
+!docker/hub/
+!docker/hub/**

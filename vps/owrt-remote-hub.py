@@ -81,6 +81,7 @@ except Exception:
 
 
 APP_NAME = "OWRT Hub"
+DOCKER_RUNTIME = os.environ.get("OWRT_REMOTE_RUNTIME") == "docker"
 HUB_SECURITY_REVISION = 1
 HUB_FLEET_MIGRATION_READY = False
 HUB_FILE_MANAGER_SHA256 = '7484c5ea9c4a514a2cda732d79041ec8e14659889d8c96bd599685ede54b893d'
@@ -3638,7 +3639,7 @@ def connect(db_path=DB_PATH):
 
 def init_db(conn):
     # Retire the old router journal once; other Hub tables are retained.
-    retired_journal = bool(conn.execute("select 1 from sqlite_master where type='table' and name='router_logs'").fetchone())
+    retired_journal = not DOCKER_RUNTIME and router_log_archive_exists(conn)
     if retired_journal:
         conn.execute('pragma secure_delete=ON')
         conn.execute('drop table router_logs')
@@ -3738,6 +3739,10 @@ def init_db(conn):
     if retired_journal:
         conn.execute('vacuum')
         conn.execute('pragma wal_checkpoint(TRUNCATE)')
+
+
+def router_log_archive_exists(conn):
+    return bool(conn.execute("select 1 from sqlite_master where type='table' and name='router_logs'").fetchone())
 
 
 def clean_router_group_id(value):
@@ -4202,6 +4207,8 @@ def router_current_hub_bundle(router, app_public_url="", request_origin="", fall
 
 
 def restore_hub_backup(archive_path, db_path=DB_PATH, vps_host="", public_url=""):
+    if DOCKER_RUNTIME:
+        raise ValueError("Docker HUB state restore requires the offline operator procedure")
     ensure_state()
     archive_path = Path(archive_path)
     restored_files = []
@@ -5257,6 +5264,11 @@ def cmd_reverse_firewall(args):
 
 
 def reload_vps_xray(db_path=DB_PATH):
+    if DOCKER_RUNTIME:
+        from belt_runtime import adapter, verify_reverse
+        with connect(db_path) as conn:
+            count = verify_reverse(adapter("xray.current")["config"], list_router_rows(conn))
+        return {"service": "router-orchestrator-xray", "routers": count, "unchanged": True, "runtime": "docker"}
     out = Path(os.environ.get("OWRT_REMOTE_XRAY_CONFIG", "/etc/xray/owrt-remote.json"))
     service = os.environ.get("OWRT_REMOTE_XRAY_SERVICE", "owrt-remote-xray")
     with connect(db_path) as conn:
@@ -5284,7 +5296,11 @@ def reload_vps_xray(db_path=DB_PATH):
     return {"config": str(out), "service": service, "routers": len(rows)}
 
 
-def restart_vps_xray():
+def restart_vps_xray(db_path=DB_PATH):
+    if DOCKER_RUNTIME:
+        from belt_runtime import restart
+        with connect(db_path) as conn:
+            return restart(list_router_rows(conn), STATE_DIR)
     config = Path(os.environ.get('OWRT_REMOTE_XRAY_CONFIG', '/etc/xray/owrt-remote.json'))
     current = json.loads(config.read_bytes())
     check_vps_xray_ports(current)
@@ -5321,6 +5337,8 @@ def active_ssh_http_sessions(router_id=None):
 
 
 def maybe_restart_vps_xray_after_wan_reconnect(router_id):
+    if DOCKER_RUNTIME:
+        return {"skipped": "explicit operator action required"}
     if str(os.environ.get("OWRT_REMOTE_RESTART_XRAY_ON_WAN_RECONNECT", "1")).lower() in {"0", "no", "false", "off"}:
         return {"skipped": "disabled"}
     active_sessions = active_ssh_http_sessions(router_id)
@@ -5348,6 +5366,8 @@ def maybe_restart_vps_xray_after_wan_reconnect(router_id):
 
 
 def build_openwrt_config_payload(row, hub_url, vps_host_override="", public_url_override=""):
+    if DOCKER_RUNTIME:
+        check_docker_router_export(row)
     reverse_tag = row_str_value(row, "reverse_tag", "reverse-in")
     ssh_reverse_tag = row_str_value(row, "ssh_reverse_tag", "") or f"{reverse_tag}-ssh"
     ssh_host = row_str_value(row, "ssh_host", "127.0.0.1")
@@ -5385,6 +5405,11 @@ def build_openwrt_config_payload(row, hub_url, vps_host_override="", public_url_
         "public_url": effective_public_url,
     }
     return payload
+
+
+def check_docker_router_export(row):
+    if row_str_value(row, "vps_transport") in {"ws", "tcp"} and row_str_value(row, "transport_security") != "tls":
+        raise ValueError("This Belt router uses a preserved reverse profile. The v126 TLS export would change it.")
 
 
 def build_openwrt_config_lines(payload, mode="manual"):
@@ -5502,6 +5527,15 @@ def vps_terminal_row():
 
 
 def vps_terminal_commands(host):
+    if DOCKER_RUNTIME:
+        return [
+            {"title": "Статус HUB", "note": "Состояние контейнера",
+             "command": "sudo docker ps --filter name=^/router-orchestrator-hub$"},
+            {"title": "Логи HUB", "note": "Последние строки журнала контейнера",
+             "command": "sudo docker logs --tail 80 router-orchestrator-hub"},
+            {"title": "Health HUB", "note": "Локальная проверка HUB",
+             "command": "curl -fsS http://127.0.0.1:8088/health?panel-update=1"},
+        ]
     host = (host or "").strip() or "YOUR_VPS_IP"
     return [
         {
@@ -11455,6 +11489,7 @@ function render(list) {{
         ${{adminButton}}
         ${{sshButton}}
         ${{wolButton}}
+        ${{permissions.manage && {str(DOCKER_RUNTIME).lower()} ? `<a class="btn" href="/router/${{encodeURIComponent(r.id)}}/logs" target="_blank" rel="noopener noreferrer">Global Logs</a>` : ''}}
         ${{permissions.manage ? `<a class="btn" href="/router/${{encodeURIComponent(r.id)}}/xray-control" target="_blank" rel="noopener noreferrer">Настройки Xray</a>` : ''}}
         ${{permissions.config ? `<a class="btn" href="${{escapeAttr(r.config_url)}}">OpenWrt config</a>` : '<span class="btn disabled">OpenWrt config</span>'}}
         ${{renderVpsHostSettings(r)}}
@@ -11709,6 +11744,7 @@ render = function(list) {{
         ${{sshButton}}
         ${{wolButton}}
         ${{notesButton}}
+        ${{permissions.manage && {str(DOCKER_RUNTIME).lower()} ? `<a class="btn" href="/router/${{encodeURIComponent(r.id)}}/logs" target="_blank" rel="noopener noreferrer">Global Logs</a>` : ''}}
         ${{permissions.manage ? `<a class="btn" href="/router/${{encodeURIComponent(r.id)}}/xray-control" target="_blank" rel="noopener noreferrer">Настройки Xray</a>` : ''}}
         ${{permissions.config ? `<a class="btn" href="${{escapeAttr(r.config_url)}}">OpenWrt config</a>` : '<span class="btn disabled">OpenWrt config</span>'}}
         ${{renderVpsHostSettings(r)}}
@@ -16726,6 +16762,8 @@ def ssh_terminal_html_v2(row, ws_token, quick_commands_html=""):
     force_http_only = str(os.environ.get("OWRT_REMOTE_TERMINAL_WS", "")).lower() not in {"1", "yes", "true", "on"}
     if is_vps_terminal:
         header_title = "VPS terminal"
+        if DOCKER_RUNTIME:
+            ready_label = "VPS terminal открыт как roterm. sudo запрашивает пароль VPS."
     page = r"""<!doctype html>
 <html lang="ru">
 <head>
@@ -16862,6 +16900,16 @@ window.addEventListener('load',()=>{initTerminal();});
 </script>
 </body>
 </html>"""
+    if DOCKER_RUNTIME and is_vps_terminal:
+        # Keep the existing transport/reconnect implementation, with Docker-specific command hints.
+        replacements = {
+            "isHubRestartCommand": "function isHubRestartCommand(){return false;}",
+            "trackRiskyTerminalCommand": "function trackRiskyTerminalCommand(){}",
+            "httpRecoveryMessage": "function httpRecoveryMessage(){return 'Переподключение к VPS terminal.';}",
+            "httpRecoveredMessage": "function httpRecoveredMessage(){return 'VPS terminal переподключён.';}",
+        }
+        for name, line in replacements.items():
+            page = re.sub(r"(?m)^function " + name + r"[(].*$", lambda _: line, page, count=1)
     return (
         page.replace("__SAFE_NAME__", safe_name)
         .replace("{branding_head_tags(include_manifest=False)}", branding_head_tags(include_manifest=False))
@@ -18883,6 +18931,8 @@ class RouterUpdateManager:
         return self.start('', password, request_id, operation='reboot', router_ids=router_ids, ssh_passwords=ssh_passwords)
 
     def start(self, command, password, request_id, operation='update', router_ids=None, ssh_passwords=None):
+        if DOCKER_RUNTIME and operation == 'update':
+            raise RuntimeError("Review the router package separately. The upstream updater retires the legacy journal.")
         if operation not in {'update', 'reboot'}:
             raise ValueError('Неизвестное действие очереди.')
         if operation == 'update' and (not isinstance(command, str) or not command.strip() or len(command.encode('utf-8')) > 8192 or '\x00' in command):
@@ -19557,6 +19607,8 @@ def hub_update_health(url, revision, attempts=30):
 
 
 def run_hub_update_worker(job_id, directory=None, target=None):
+    if DOCKER_RUNTIME:
+        raise RuntimeError("Docker HUB updates use the operator image upgrade procedure")
     directory = Path(directory or STATE_DIR / 'panel-update')
     target = Path(target or Path(__file__).resolve())
     with hub_update_lock(directory, blocking=True):
@@ -19722,7 +19774,7 @@ class HubUpdateManager:
         health confirmation until installation finishes; heartbeat stays live.
         New workers install the component beforehand and already have a receipt.
         """
-        if self.log_maintenance_status:
+        if DOCKER_RUNTIME or self.log_maintenance_status:
             return
         job = hub_update_state(self.directory)
         if (job.get('status') not in {'restarting', 'succeeded'} or job.get('revision') != HUB_LOADED_REVISION
@@ -19847,6 +19899,8 @@ class HubUpdateManager:
                     'job': job, 'csrf': self.csrf}
 
     def start(self, revision):
+        if DOCKER_RUNTIME:
+            raise RuntimeError("Docker HUB updates use the operator image upgrade procedure")
         with self.lock:
             with hub_update_lock(self.directory):
                 job = hub_update_state(self.directory)
@@ -19984,9 +20038,13 @@ class App:
 
     def xray_maintenance(self, action):
         with self.router_admin_lock:
-            return reload_vps_xray(self.db_path) if action == 'reload' else restart_vps_xray()
+            if action == 'reload':
+                return reload_vps_xray(self.db_path)
+            return restart_vps_xray(self.db_path) if DOCKER_RUNTIME else restart_vps_xray()
 
     def remove_router(self, router_id):
+        if DOCKER_RUNTIME:
+            raise ValueError("Removing an active reverse route requires a separate Belt Xray operation")
         with self.router_admin_lock:
             with self.conn() as conn:
                 deleted = delete_router(conn, router_id)
@@ -21603,6 +21661,31 @@ a{{display:inline-flex;margin-top:18px;color:#93c5fd}}
         )
 
 
+    def global_log_archive(self, router_id, download=False):
+        if not self.require_router_access(router_id, "G", json_mode=download):
+            return
+        with self.app.conn() as conn:
+            row = get_active_router(conn, router_id)
+            archive = (conn.execute("select content from router_logs where router_id=?", (router_id,)).fetchone()
+                       if row and router_log_archive_exists(conn) else None)
+        if not archive:
+            self.send_text(404, "Архив Global Logs отсутствует")
+            return
+        raw = bytes(archive["content"])
+        if download:
+            filename = f"owrt-remote-global-{clean_router_id(router_id)}.log"
+            self.send_bytes(200, raw, "text/plain; charset=utf-8",
+                            [("Content-Disposition", f'attachment; filename="{filename}"'),
+                             ("X-Content-Type-Options", "nosniff")])
+            return
+        title = html.escape(row["name"])
+        link = "/api/router/" + urllib.parse.quote(router_id, safe="") + "/logs/download"
+        preview = html.escape(raw[-65536:].decode("utf-8", errors="replace"))
+        page = (f'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
+                f'<title>Global Logs · {title}</title><h1>Global Logs · {title}</h1>'
+                f'<p><a href="/">OWRT Hub</a> · <a href="{link}">Скачать архив</a></p><pre>{preview}</pre>')
+        self.send_bytes(200, page.encode(), "text/html; charset=utf-8")
+
     def router_xray_control_page(self, router_id):
         if not self.require_router_access(router_id, 'G'):
             return
@@ -21864,6 +21947,10 @@ a{{display:inline-flex;margin-top:18px;color:#93c5fd}}
         self.send_json(200, {'ok': True, 'selection_supported': True, 'job': job, 'routers': routers})
 
     def ssh_ws(self):
+        if self.headers.get("Origin") and self.headers["Origin"] != self.request_origin():
+            self.send_response(403)
+            self.end_headers()
+            return
         try:
             self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError:
@@ -21921,7 +22008,7 @@ a{{display:inline-flex;margin-top:18px;color:#93c5fd}}
             self.send_json(403, {"ok": False, "error": "not authorized", "tcp_ok": False})
             return
         if is_vps_terminal_id(router_id):
-            self.send_json(200, {"ok": True, "router_id": router_id, "tcp_ok": True, "mode": "local-shell"})
+            self.send_json(200, {"ok": True, "router_id": router_id, "tcp_ok": True, "mode": "host-ssh" if DOCKER_RUNTIME else "local-shell"})
             return
         with self.app.conn() as conn:
             row = get_active_router(conn, router_id)
@@ -22006,6 +22093,13 @@ a{{display:inline-flex;margin-top:18px;color:#93c5fd}}
         password = str(ssh_password or "")
         if not password:
             return None
+        if DOCKER_RUNTIME:
+            helper = APP_DIR / "bin/askpass.sh"
+            if not os.access(helper, os.X_OK):
+                raise RuntimeError("SSH askpass helper is not executable")
+            env.update(SSH_ASKPASS=str(helper), SSH_ASKPASS_REQUIRE="force",
+                       DISPLAY=env.get("DISPLAY") or "owrt-remote:0", OWRT_REMOTE_SSH_PASSWORD=password)
+            return None
         askpass_dir = Path(tempfile.mkdtemp(prefix="owrt-askpass-"))
         askpass_script = askpass_dir / "askpass.sh"
         try:
@@ -22044,7 +22138,7 @@ a{{display:inline-flex;margin-top:18px;color:#93c5fd}}
         env, args = self.ssh_exec_args(port, allow_password=bool(password))
         askpass_dir = self.prepare_ssh_askpass(env, password)
         try:
-            argv = args + ["sh", "-s", "--"] + [str(item) for item in (script_args or [])]
+            argv = args + [shlex.join(["sh", "-s", "--", *(str(item) for item in (script_args or []))])]
             result = subprocess.run(
                 argv,
                 input=str(script),
@@ -22777,6 +22871,9 @@ exit 127
     def vps_shell_args(self):
         env = os.environ.copy()
         env["TERM"] = "xterm-256color"
+        if DOCKER_RUNTIME:
+            from belt_runtime import terminal_argv
+            return env, terminal_argv()
         shell = env.get("SHELL", "")
         if not shell:
             shell = "/bin/bash" if Path("/bin/bash").exists() else "/bin/sh"
@@ -22906,7 +23003,7 @@ exit 127
                 session = self.start_vps_http_session()
                 query = self.query()
                 set_pty_size(session["fd"], query.get("rows", ["24"])[0], query.get("cols", ["80"])[0])
-                self.send_json(200, {"ok": True, "sid": session["id"], "router_id": router_id, "mode": "local-shell"})
+                self.send_json(200, {"ok": True, "sid": session["id"], "router_id": router_id, "mode": "host-ssh" if DOCKER_RUNTIME else "local-shell"})
             except Exception as exc:
                 self.send_json(500, {"ok": False, "error": str(exc)})
             return
@@ -22987,12 +23084,20 @@ exit 127
         self.send_json(200, {"ok": bool(ok)})
 
     def ssh_http_write_short(self):
+        if self.headers.get("Origin") and self.headers["Origin"] != self.request_origin():
+            self.send_json(403, {"ok": False, "error": "not authorized"})
+            return
         payload = self.read_payload()
         sid = payload.get("sid", "")
         if not sid:
             sid = self.query().get("sid", [""])[0]
         if not sid:
             self.send_json(400, {"ok": False, "error": "terminal sid is empty"})
+            return
+        with SSH_HTTP_LOCK:
+            session = SSH_HTTP_SESSIONS.get(sid)
+        if session and not self.ssh_session_allowed(session):
+            self.send_json(403, {"ok": False, "error": "not authorized"})
             return
         self.ssh_http_write(sid, payload)
 
@@ -23006,7 +23111,14 @@ exit 127
             session["alive"] = False
         self.send_json(200, {"ok": True})
 
+    def ssh_session_allowed(self, session):
+        router_id = str(session.get("router_id") or "")
+        return self.owner_ok() if is_vps_terminal_id(router_id) else self.router_access_allowed(router_id, "B")
+
     def ssh_session_action(self, path):
+        if self.headers.get("Origin") and self.headers["Origin"] != self.request_origin():
+            self.send_json(403, {"ok": False, "error": "not authorized"})
+            return
         parts = path.strip("/").split("/")
         if len(parts) != 4 or parts[0] != "api" or parts[1] != "ssh-session":
             self.send_json(404, {"ok": False, "error": "terminal route not found"})
@@ -23018,12 +23130,7 @@ exit 127
         if not session:
             self.send_json(404, {"ok": False, "error": "terminal session not found"})
             return
-        router_id = str(session.get("router_id") or "")
-        if is_vps_terminal_id(router_id):
-            allowed = self.owner_ok()
-        else:
-            allowed = self.router_access_allowed(router_id, "B")
-        if not allowed:
+        if not self.ssh_session_allowed(session):
             self.send_json(403, {"ok": False, "error": "not authorized"})
             return
         if action == "read":
@@ -23140,6 +23247,9 @@ exit 127
             self.send_json(400, {"ok": False, "error": str(exc)})
 
     def router_endpoints_rewrite(self):
+        if DOCKER_RUNTIME:
+            self.send_json(409, {"ok": False, "error": "Belt endpoints require the offline operator procedure"})
+            return
         try:
             payload = self.read_payload()
             vps_host = str(payload.get("vps_host") or "").strip()
@@ -23223,6 +23333,11 @@ exit 127
 
     def do_GET(self):
         path = self.parsed().path
+        if DOCKER_RUNTIME:
+            archive = re.fullmatch(r"/router/([^/]+)/logs|/api/router/([^/]+)/logs/download", path)
+            if archive:
+                self.global_log_archive(urllib.parse.unquote(archive[1] or archive[2]), download=bool(archive[2]))
+                return
         if hub_language_module().dispatch(self):
             return
         if hub_file_manager_module().dispatch(self, sys.modules[__name__]):
@@ -23649,7 +23764,7 @@ exit 127
                     {
                         "ok": True,
                         "router": router,
-                        "hub_update": {} if heartbeat_ignored else canonical_router_hub_update(router, self.app.public_url, self.request_origin()),
+                        "hub_update": {} if heartbeat_ignored or DOCKER_RUNTIME else canonical_router_hub_update(router, self.app.public_url, self.request_origin()),
                         "heartbeat_ignored": heartbeat_ignored,
                         "xray_command": xray_command,
                         "xray_reload": xray_reload,
@@ -24257,6 +24372,12 @@ exit 127
         if not row:
             self.send_text(404, "router not found")
             return
+        if DOCKER_RUNTIME:
+            try:
+                check_docker_router_export(row)
+            except ValueError as exc:
+                self.send_text(409, str(exc))
+                return
         hub_update, hub_url, config_vps_host = router_current_hub_bundle(
             row,
             self.app.public_url,

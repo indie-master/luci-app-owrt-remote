@@ -1,0 +1,66 @@
+name: v126-r10 Belt Docker HUB
+on:
+  push:
+    branches: [feature/upstream-v126-r10-docker]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  rehearsal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      BELT_SOURCE: 7ff2cf43e2b400f1858d33a497110e2e161b4294
+      XRAY: ghcr.io/xtls/xray-core@sha256:447ffc750a0b87d6e4f2c38425f68105bfc8c789e59c22d83b94eb7e1e648c50
+      LEGACY_XRAY: ghcr.io/xtls/xray-core@sha256:592ec4d11f656db95598d01e76dbcc6e002d67360b96a5436500a938230f52c7
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Verify the upstream security mechanisms and signed release tooling
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+          PYTHONPATH: tests:vps
+        run: |
+          python3 scripts/embed-mobile-api.py --check
+          python3 scripts/embed-file-manager.py --check
+          python3 scripts/embed-hub-language.py --check
+          python3 -m unittest tests.test_v126_tls_default tests.test_security_revision tests.test_reverse_firewall tests.test_xray_port_ownership tests.test_hub_update tests.test_hub_update_components tests.test_file_manager tests.test_mobile_api.MobileApiTests
+      - name: Build the reviewed source as a non-root HUB image
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse HEAD)
+          source=$(sha256sum vps/owrt-remote-hub.py | cut -d' ' -f1)
+          docker build -f docker/hub/Dockerfile --build-arg HUB_SOURCE_SHA256="$source" \
+            --build-arg HUB_GIT_SHA="$commit" --tag owrt-v126-ci:"$commit" .
+          test "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' owrt-v126-ci:"$commit")" = "$commit"
+          test "$(docker image inspect -f '{{index .Config.Labels "org.router-orchestrator.hub-source-sha256"}}' owrt-v126-ci:"$commit")" = "$source"
+      - name: Rehearse replacing only HUB while real WSS and TCP reverse channels stay up
+        run: |
+          set -euo pipefail
+          fixture=$(mktemp -d)
+          trap 'rm -rf -- "$fixture"' EXIT
+          chmod 755 "$fixture"
+          git fetch --no-tags --depth=1 origin "$BELT_SOURCE"
+          test "$(git rev-parse FETCH_HEAD)" = "$BELT_SOURCE"
+          git show "$BELT_SOURCE:vps/owrt-remote-hub.py" > "$fixture/belt.py"
+          git show "$BELT_SOURCE:docker/transport_profiles.py" > "$fixture/transport_profiles.py"
+          git show "$BELT_SOURCE:docker/xray_releases.py" > "$fixture/xray_releases.py"
+          git show "$BELT_SOURCE:docker/host_adapter.py" > "$fixture/host_adapter.py"
+          chmod 644 "$fixture"/*.py
+          install -m 0644 tests/docker_belt_rehearsal.py "$fixture/rehearsal.py"
+          extract_xray() {
+            docker pull --platform linux/amd64 "$1"
+            obj=$(docker create --network=none "$1" version)
+            docker cp "$obj:/usr/local/bin/xray" "$fixture/$2"
+            docker rm -v "$obj"
+            chmod 755 "$fixture/$2"
+            "$fixture/$2" version | sed -n '1p' | grep -F "Xray $3 "
+          }
+          extract_xray "$XRAY" xray 26.10.21
+          extract_xray "$LEGACY_XRAY" xray-legacy 26.3.27
+          docker run --rm --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+            --tmpfs /tmp:rw,nosuid,nodev,size=96m \
+            --tmpfs /var/lib/owrt-remote:rw,nosuid,nodev,uid=23088,gid=23088,mode=0700 \
+            --mount "type=bind,source=$fixture,target=/fixture,readonly" \
+            owrt-v126-ci:"$(git rev-parse HEAD)" python /fixture/rehearsal.py
