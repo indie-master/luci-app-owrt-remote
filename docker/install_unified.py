@@ -27,7 +27,7 @@ import time
 import manager as m
 from stack_runtime import Ingress, Stack, open_settings, protected, verify_certificate, websocket
 from install_nginx import Config, Transaction, capture, plan_changes, verify_probes
-from orchestrator_stack_config import MODES, STREAM_MODULE, VERIFIER_PATH, nginx_host, stack_plan
+from orchestrator_stack_config import MODES, VERIFIER_PATH, nginx_host, stack_plan
 from orchestrator_setup_profiles import InvalidPlan
 from secure_publication_transaction import atomic
 from stack_host_install import ADAPTER, TIMER, UNIT_DIRECTORY, WATCHDOG
@@ -109,9 +109,9 @@ def yes(args, flag, question):
 
 
 def ask(label, default=None):
-    with open("/dev/tty", "r+", buffering=1) as tty:
-        tty.write(label + (f" [{default}]" if default else "") + ": ")
-        value = tty.readline()
+    with open("/dev/tty", "w") as prompt, open("/dev/tty") as answers:
+        print(label + (f" [{default}]" if default else ""), end=": ", file=prompt, flush=True)
+        value = answers.readline()
     m.require(bool(value), "Interactive input closed")
     return value.strip() or default or ""
 
@@ -253,8 +253,6 @@ def config_for(args, reserve):
     }
     if args.mode != "external-only":
         config.update(RO_TLS_PORT=str(reserve()), RO_NGINX_HEALTH_PORT=str(reserve()))
-    if args.mode == "standalone":
-        config["RO_NGINX_STREAM_MODULE"] = STREAM_MODULE
     if args.acme_email:
         config.update(RO_ACME_EMAIL=args.acme_email, RO_ACME_DNS_CLOUDFLARE_INI=str(PRIVATE / "cloudflare.ini"))
     return config
@@ -405,7 +403,11 @@ def build(sha, config, *, source=SOURCE):
 
 def material(args, config):
     for folder in ("xray", "assets", "tls"):
-        (PRIVATE / folder).mkdir(mode=0o755, exist_ok=True)
+        path = PRIVATE / folder
+        path.mkdir(mode=0o755, exist_ok=True)
+        # Container bind mounts expose these directories to the fixed service UID
+        # without exposing the private parent on the host.
+        protected(path).chmod(0o755)
     plan = stack_plan(config)
     if args.cert:
         cert, key = protected(args.cert.resolve(strict=True)), private_input(args.key)
@@ -470,6 +472,7 @@ def prepare_terminal():
     auth = TERMINAL_HOME / ".ssh"
     m.require(not auth.is_symlink() and not TERMINAL_HOME.is_symlink(), "Unexpected terminal SSH files")
     auth.mkdir(mode=0o755, exist_ok=True)
+    auth.chmod(0o755)
     authorized = auth / "authorized_keys"
     payload = f'from="127.0.0.1",restrict,pty {public}\n'
     if exists(authorized):
@@ -651,6 +654,7 @@ def install(args, record, tx):
         if not record:
             BASE.mkdir(mode=0o755, exist_ok=True)
             clear_default_acl(BASE)
+            BASE.chmod(0o755)
             PRIVATE.mkdir(mode=0o700, exist_ok=True)
             clear_default_acl(PRIVATE)
             record = {"phase": "preparing", "sha": args.sha, "host": args.host, "mode": args.mode}
