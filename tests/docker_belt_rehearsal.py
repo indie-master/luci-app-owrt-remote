@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import socket
 import ssl
@@ -49,7 +50,7 @@ def port():
         return sock.getsockname()[1]
 
 
-def request(path, payload=None, *, cookie="", bearer="", status=200):
+def request(path, payload=None, *, cookie="", bearer="", status=200, csrf=""):
     headers = {"User-Agent": "Mozilla/5.0 (iPhone) AppleWebKit/605.1.15 Version/26.0 Mobile Safari/604.1"}
     if cookie:
         headers["Cookie"] = "owrt_remote_session=" + cookie + "; owrt_remote_ios_app=standalone"
@@ -57,12 +58,14 @@ def request(path, payload=None, *, cookie="", bearer="", status=200):
         headers["Authorization"] = "Bearer " + bearer
         # Belt's loopback backend receives this from the TLS-terminating nginx.
         headers["X-Forwarded-Proto"] = "https"
+    if csrf:
+        headers["X-Xray-Control-CSRF"] = csrf
     if payload is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(f"http://127.0.0.1:{HUB_PORT}" + path, headers=headers,
                                  data=json.dumps(payload).encode() if payload is not None else None)
     try:
-        response = urllib.request.urlopen(req, timeout=3)
+        response = urllib.request.urlopen(req, timeout=30 if "/belt-xray/" in path else 3)
     except urllib.error.HTTPError as error:
         response = error
     with closing(response):
@@ -276,8 +279,7 @@ def main():
             assert args == ("exec", adapter_source.XRAY_CONTAINER, "xray", "version")
             return subprocess.run([XRAY, "version"], capture_output=True, text=True, timeout=timeout)
 
-        def fixture_restart(*, recovering):
-            assert recovering
+        def fixture_restart(*, recovering=False):
             children[0].terminate()
             children[0].wait(timeout=5)
             children[0] = process(resources, "xray-server-restarted", XRAY, "run", "-config", config_path)
@@ -292,6 +294,9 @@ def main():
         adapter_source.docker = fixture_docker
         adapter_source.restart_docker_xray = fixture_restart
         adapter_source.wait_xray = fixture_wait_xray
+        adapter_source.validate_candidate_with_container = lambda path: subprocess.run(
+            [XRAY, "run", "-test", "-config", path], capture_output=True, check=True, timeout=10)
+        adapter_source.SERVICE = adapter_source.XRAY_CONTAINER
 
         class Adapter(adapter_source.Adapter):
             def handle(self, request):
@@ -301,7 +306,7 @@ def main():
                     response["config"]["inbounds"].append({"tag": "existing-listener", "port": used_port})
                 return response
 
-        adapter = Adapter(uid=os.getuid(), allow_restart=True)
+        adapter = Adapter(uid=os.getuid(), allow_restart=True, allow_apply=True)
 
         class AdapterHandler(socketserver.BaseRequestHandler):
             def handle(self):
@@ -461,8 +466,15 @@ def main():
         with ExitStack() as restored:
             app_process(restored, "restart-test-hub", HUB)
             await_test(lambda: health(HUB))
-            pending = {"id": "pending-restart", "entry_port": 18141, "ssh_entry_port": 19141}
+            pending = {"id": "pending-restart", "entry_port": port(), "ssh_entry_port": port(),
+                       "admin_port": luci.server_port, "ssh_port": ssh.server_address[1]}
             assert json.loads(request("/api/router", pending, cookie=cookie))["ok"]
+            card = request("/router/pending-restart/belt-xray", cookie=cookie)
+            csrf = re.search(rb'csrf = "([^"]+)"', card)[1].decode()
+            enroll = "/api/router/pending-restart/belt-xray/"
+            preview = json.loads(request(enroll + "preview", {}, cookie=cookie, csrf=csrf))
+            assert preview["validated"] and config_path.read_bytes() == before_xray
+            request(enroll + "apply", {"confirm": True}, cookie=cookie, csrf=csrf, status=409)
             request("/api/xray/restart", {"confirm": True}, cookie=cookie, status=409)
             fixture_hold = adapter_source.HOLD.with_suffix(".fixture")
             adapter_source.HOLD.rename(fixture_hold)
@@ -473,6 +485,33 @@ def main():
                 assert json.loads(request("/api/xray/restart", {"confirm": True}, cookie=cookie))["ok"]
                 assert children[0].pid != pid and config_path.read_bytes() == before_xray
                 assert all(direct_reverse(row) for row in rows)
+                adapter.last_restart = 0  # Isolated fixture separates the two maintenance operations.
+                assert json.loads(request(enroll + "apply", {
+                    "confirm": True, "sha256": preview["sha256"],
+                    "candidate_sha256": preview["candidate_sha256"],
+                }, cookie=cookie, csrf=csrf))["ok"]
+                with closing(sqlite3.connect(STATE / "hub.db")) as db:
+                    db.row_factory = sqlite3.Row
+                    enrolled = dict(db.execute("select * from routers where id=?", (pending["id"],)).fetchone())
+                assert enrolled["vps_transport"] == "ws" and enrolled["transport_security"] == "tls"
+                assert enrolled["vless_uuid"] != enrolled["ssh_vless_uuid"]
+                request("/api/heartbeat", {"id": enrolled["id"]}, bearer=credentials, status=401)
+                token = hub.router_agent_token(enrolled)
+                assert not json.loads(request("/api/heartbeat", {
+                    "id": enrolled["id"], "agent_identity": hub.router_agent_identity(enrolled),
+                }, bearer=token))["heartbeat_ignored"]
+                # DNS is external in production. Keep the fixture TLS name
+                # while routing the connection through the local TLS edge.
+                new_file = json.loads(request("/router/pending-restart/xray-client.json", cookie=cookie))
+                for outbound in new_file["outbounds"]:
+                    if outbound["protocol"] == "vless":
+                        outbound["settings"]["address"] = "127.0.0.1"
+                        outbound["streamSettings"]["tlsSettings"]["certificates"] = [
+                            {"certificateFile": str(directory / "cert.pem"), "usage": "verify"}]
+                process(restored, "new-wss-client", XRAY, "run", "-config", write(directory / "enrolled.json", new_file))
+                await_test(lambda: direct_reverse(enrolled))
+                assert all(direct_reverse(row) for row in rows)
+                print("Owner preview and apply, HOLD rejection, scoped WSS registration: PASS", flush=True)
             finally:
                 fixture_hold.rename(adapter_source.HOLD)
         assert all(child.poll() is None for child in children)

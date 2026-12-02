@@ -7,8 +7,8 @@ import socket
 MAX_MESSAGE = 2 * 1024 * 1024
 
 
-def adapter(operation):
-    if operation not in {"health", "xray.status", "xray.current", "xray.restart"}:
+def adapter(operation, **arguments):
+    if operation not in {"health", "xray.status", "xray.current", "xray.restart", "xray.preview", "xray.apply"}:
         raise ValueError("Unsupported host operation")
     if os.environ.get("OWRT_REMOTE_XRAY_CONTROL_BACKEND") != "host_adapter":
         raise RuntimeError("The Belt Host Adapter is required for server Xray operations")
@@ -16,7 +16,7 @@ def adapter(operation):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
         channel.settimeout(90)
         channel.connect(endpoint)
-        channel.sendall(json.dumps({"op": operation}).encode() + b"\n")
+        channel.sendall(json.dumps({"op": operation, **arguments}).encode() + b"\n")
         with channel.makefile("rb") as stream:
             response = stream.readline(MAX_MESSAGE + 1)
     if not response.endswith(b"\n") or len(response) > MAX_MESSAGE:
@@ -213,3 +213,39 @@ def export_profile(config, row, public_url):
         raise ValueError("Транспорт экспорта не подтверждён")
     return {"vps_transport": assigned, "vps_sni": sni, "vps_ws_path": path, "stream": stream,
             "public": f"WSS · {sni}:{port}{path}" if sni else f"TCP · {port}"}
+
+
+def prepare_wss_registration(config, row, public_url):
+    """Add exactly one unassigned router to the existing WSS listener."""
+    from copy import deepcopy
+    from urllib.parse import urlsplit
+
+    origin = urlsplit(public_url)
+    if (origin.scheme != "https" or not origin.hostname or origin.username or origin.password
+            or row["vps_host"] != origin.hostname or row["vless_port"] != (origin.port or 443)
+            or row["vps_transport"] != "ws" or row["transport_security"] != "tls"):
+        raise ValueError("Карточка не соответствует публичному WSS Belt")
+    verify_unassigned_reverse(config, row)
+    candidate = deepcopy(config)
+    wss, = [item for item in candidate["inbounds"] if item.get("tag") == INGRESS_TAGS["ws"]]
+    stream = wss.get("streamSettings", {})
+    if (wss.get("protocol"), wss.get("listen"), wss.get("port"), stream.get("network"),
+        stream.get("security", "none"), stream.get("wsSettings", {}).get("path")) != (
+            "vless", "127.0.0.1", 18444, "ws", "none", "/owrt-ws/"):
+        raise ValueError("Xray не подтвердил действующий listener WSS Belt")
+    router_id = row["id"]
+    for prefix, suffix, uuid, port, host, target in (
+        ("entry", "", row["vless_uuid"], row["entry_port"], row["admin_host"], row["admin_port"]),
+        ("ssh", "-ssh", row["ssh_vless_uuid"], row["ssh_entry_port"], row["ssh_host"], row["ssh_port"]),
+    ):
+        tag, reverse = f"{prefix}-{router_id}", f"reverse-{router_id}{suffix}"
+        wss["settings"]["clients"].append({"id": uuid, "email": f"{router_id}{suffix}@owrt-remote",
+                                           "reverse": {"tag": reverse}})
+        candidate["inbounds"].append({
+            "tag": tag, "listen": "127.0.0.1", "port": port, "protocol": "tunnel",
+            "settings": {"allowedNetwork": "tcp", "rewriteAddress": host, "rewritePort": target,
+                         "network": "tcp", "address": host, "port": target},
+        })
+        candidate["routing"]["rules"].insert(0, {"type": "field", "inboundTag": [tag], "outboundTag": reverse})
+    verify_reverse(candidate, [row])
+    return candidate

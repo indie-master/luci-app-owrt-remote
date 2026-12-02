@@ -3722,6 +3722,8 @@ def init_db(conn):
     ensure_column(conn, 'routers', 'vps_host_update_json', "text not null default '{}'")
     ensure_column(conn, 'routers', 'heartbeat_requires_identity', 'integer not null default 0')
     ensure_column(conn, 'routers', 'transport_security', "text not null default ''")
+    if DOCKER_RUNTIME:
+        ensure_column(conn, 'routers', 'vps_transport', "text not null default 'tcp'")
     ensure_column(conn, "routers", "custom_name", "text not null default ''")
     ensure_column(conn, "routers", "group_id", "text not null default ''")
     ensure_column(conn, "routers", "deleted_at", "integer not null default 0")
@@ -8558,8 +8560,6 @@ def hub_sidebar_html(username, is_owner):
       </div>
     </details>
     <div class="hubNavCaption">Сообщество</div>
-    <a class="hubNavItem" href="https://t.me/+LZDsQJhUfcNhYWEy" target="_blank" rel="noopener noreferrer">{icon('chat')}<span>NetHaven · чат</span></a>
-    <a class="hubNavItem hubNavDonate" href="/donate/" target="_blank" rel="noopener noreferrer">{icon('heart')}<span>Поддержать разработку</span></a>
   </nav>
   <div class="hubSidebarFooter"><div id="hubSidebarConnection" role="status"><i class="hubStateDot"></i>Подключение к Hub</div><button class="hubSidebarAccount" type="button" data-hub-action="access"><span class="hubAvatar">{html.escape((username or 'U')[:2].upper())}</span><span data-hub-username>{safe_username}</span></button><a class="hubSidebarAccount" href="/logout">Выйти из Hub</a></div>
 </aside>'''
@@ -9233,7 +9233,7 @@ function initHubSidebar() {
 '''
 
 
-def dashboard_html(routers, username, sessions=None, notifications=None, auth_bootstrap=None, vps_resources=None, availability=None):
+def dashboard_html(routers, username, sessions=None, notifications=None, auth_bootstrap=None, vps_resources=None, availability=None, belt_public_url=""):
     routers_json = json.dumps(routers, ensure_ascii=False)
     spark_resources = {}
     for key in ('cpu', 'memory'):
@@ -9468,14 +9468,11 @@ input,select{{min-width:0;border:1px solid var(--line);border-radius:8px;padding
         </div>
         <div class="desktopHeaderBottom">
           <div class="links">
-            <a class="appBanner donateLink" href="/donate/" target="_blank" rel="noopener noreferrer"><span>Поддержать разработку</span></a>
-            <a class="nethavenTop" href="https://t.me/+LZDsQJhUfcNhYWEy" target="_blank" rel="noopener noreferrer">NetHaven VPN</a>
           </div>
           <div class="headerActions">
             <a class="badge" id="vpsTerminalLink" href="/vps-terminal/" target="_blank" rel="noopener noreferrer" {'hidden' if not is_owner else ''}>Терминал VPS</a>
             <button class="badge" id="xrayReload" type="button" {'hidden' if not is_owner else ''}>Обновить Xray CFG</button>
             <button class="badge" id="xrayRestart" type="button" {'hidden' if not is_owner else ''}>Рестарт Xray VPS</button>
-            <a class="badge donateLinkMobile" href="/donate/" target="_blank" rel="noopener noreferrer">Поддержать разработку</a>
             <button class="badge authToggle" id="authToggle" type="button">{safe_username}</button>
             <a class="btn" href="/logout">Выйти</a>
             <div class="authMenu" id="authMenu" role="dialog" aria-modal="true" aria-labelledby="authMenuTitle" hidden>
@@ -9825,7 +9822,8 @@ input,select{{min-width:0;border:1px solid var(--line);border-radius:8px;padding
     <select name="role"><option value="node">node</option><option value="main">main</option></select>
     <select name="group_id" id="routerGroupInput"><option value="">Без группы</option></select>
     <input name="entry_port" placeholder="18080" inputmode="numeric" required>
-    <input name="vps_host" placeholder="VPS IP/domain" required>
+    {f'<p>Профиль Belt · WSS/TLS · {html.escape(belt_public_url)}/owrt-ws/ · SNI {html.escape(vps_host_name(belt_public_url))}. Отдельная регистрация в Xray после создания карточки.</p>' if belt_public_url else ''}
+    <input name="vps_host" placeholder="VPS IP/domain" value="{html.escape(vps_host_name(belt_public_url), quote=True)}" {'readonly' if belt_public_url else ''} required>
     <button class="primary" type="submit">Добавить</button>
   </form>
   <div id="routerMsg" class="formMsg" hidden></div>
@@ -21917,6 +21915,11 @@ a{{display:inline-flex;margin-top:18px;color:#93c5fd}}
                                       "security": reported_status.get("transport_security"),
                                       "sni": reported_status.get("tls_server_name") or reported_status.get("vps_sni"),
                                       "transport": reported_status.get("vps_transport")}
+                applied = reported_status.get("belt_applied_profile")
+                if isinstance(applied, dict) and re.fullmatch(r"[a-f0-9]{64}", str(applied.get("sha256", ""))) and (
+                        applied.get("network"), applied.get("security")) in (("ws", "tls"), ("tcp", "tls"), ("tcp", "none")):
+                    result["reported"]["applied_profile"] = {key: str(applied.get(key, ""))[:255]
+                                                               for key in ("network", "security", "sni", "ws_path", "sha256")}
                 result["server"] = None
                 if row["entry_port"] or row["ssh_entry_port"]:
                     config = adapter("xray.current")["config"]
@@ -21935,6 +21938,7 @@ a{{display:inline-flex;margin-top:18px;color:#93c5fd}}
             if page:
                 assigned, server, reported = result["assigned"], result["server"], result["reported"]
                 unknown = "Не подтверждено"
+                applied = reported.get("applied_profile", {})
                 details = {
                     "Назначено HUB · транспорт": assigned["transport"],
                     "Назначено HUB · адрес VPS": assigned["host"],
@@ -21953,24 +21957,96 @@ a{{display:inline-flex;margin-top:18px;color:#93c5fd}}
                     "Агент сообщил · адрес VPS": reported["host"],
                     "Агент сообщил · защита транспорта": reported["security"],
                     "Агент сообщил · SNI": reported["sni"],
-                    "Агент · применённый профиль": unknown,
+                    "Агент · профиль активного Xray": " · ".join(applied.get(key, "") for key in ("network", "security", "sni", "ws_path") if applied.get(key)),
                     "Heartbeat": iso_time(reported["last_seen"]) if reported["last_seen"] else None,
                     "Xray на роутере": reported["xray"] if reported["online"] else None,
                 }
                 items = "".join(f"<dt>{html.escape(label)}</dt><dd>{html.escape(str(value or unknown))}</dd>"
                                 for label, value in details.items())
+                account = self.current_account_profile(touch=False) or {}
+                enrollment = ""
+                if (account.get("is_owner") and assigned["transport"] == "ws"
+                        and not row["last_seen"] and not (server or {}).get("vless_identities_match")):
+                    endpoint = "/api/router/" + urllib.parse.quote(router_id, safe="") + "/belt-xray/"
+                    enrollment = f"""
+<p>Карточка ожидает регистрации в Xray. Оба канала станут доступны после применения конфигурации и подключения агента.</p>
+<div class="actions"><button type="button" class="btn" id="wssPreview">Проверить конфигурацию WSS</button>
+<button type="button" class="btn" id="wssApply" disabled>Зарегистрировать в Xray</button></div>
+<p id="wssResult" role="status"></p>
+<script>
+(() => {{
+  const endpoint = {json.dumps(endpoint)}, csrf = {json.dumps(self.app.xray_control_csrf)};
+  const hold = {json.dumps(result["hold"])};
+  const preview = document.getElementById('wssPreview'), apply = document.getElementById('wssApply');
+  const status = document.getElementById('wssResult');
+  let checked;
+  async function send(operation, data) {{
+    preview.disabled = true; apply.disabled = true;
+    try {{
+      const response = await fetch(endpoint + operation, {{method:'POST',
+        headers:{{'Content-Type':'application/json','X-Xray-Control-CSRF':csrf}}, body:JSON.stringify(data)}});
+      const result = await response.json();
+      if (!response.ok) throw Error(result.error);
+      if (operation === 'apply') {{ location.reload(); return; }}
+      checked = result;
+      status.textContent = hold ? 'Конфигурация проверена. Применение заблокировано HOLD.' : 'Конфигурация проверена. Применение перезапустит серверный Xray.';
+      apply.disabled = hold;
+    }} catch (error) {{ checked = null; status.textContent = error.message; }}
+    finally {{ preview.disabled = false; }}
+  }}
+  preview.onclick = () => send('preview', {{}});
+  apply.onclick = () => {{
+    if (checked && confirm('Зарегистрировать роутер и перезапустить серверный Xray?')) {{
+      send('apply', {{confirm:true, sha256:checked.sha256, candidate_sha256:checked.candidate_sha256}});
+    }}
+  }};
+}})();
+</script>"""
                 title = html.escape(row["name"])
                 message = html.escape(result.get("server_error", ""))
                 self.send_bytes(200, (f'<!doctype html><html lang="ru"><head><meta charset="utf-8">'
                                       f'<meta name="viewport" content="width=device-width">'
                                       f'<title>Профиль Xray</title>{BELT_PANEL_STYLE}</head><body class="beltTool"><main><section class="panel">'
                                       f'<a class="btn" href="/">← OWRT Hub</a><h1>{title} · Профиль Xray</h1>'
-                                      f'<p role="status">{message}</p><dl>{items}</dl></section></main></body></html>').encode(),
+                                      f'<p role="status">{message}</p>{enrollment}<dl>{items}</dl></section></main></body></html>').encode(),
                                 "text/html; charset=utf-8")
             else:
                 self.send_json(200, result)
         except (OSError, KeyError, TypeError, RuntimeError, ValueError):
             self.send_json(503, {"ok": False, "error": "Host Adapter не подтвердил состояние Xray"})
+
+    def belt_wss_enrollment(self, router_id, operation):
+        from belt_runtime import adapter, prepare_wss_registration
+        if not self.require_owner(json_mode=True):
+            return
+        if (not secrets.compare_digest(self.headers.get("X-Xray-Control-CSRF", ""), self.app.xray_control_csrf)
+                or self.headers.get("Origin") and self.headers["Origin"] != self.request_origin()):
+            self.send_json(403, {"ok": False, "error": "Обновите профиль Xray и повторите запрос"})
+            return
+        if operation == "apply" and os.path.lexists(STATE_DIR / ".xray-maintenance-hold"):
+            self.send_json(409, {"ok": False, "error": "Production HOLD"})
+            return
+        try:
+            if self.headers.get("Transfer-Encoding") or not 0 < int(self.headers.get("Content-Length", 0)) <= 1024:
+                raise ValueError("Ожидается небольшой JSON запрос")
+            payload = self.read_payload()
+            with self.app.router_admin_lock, self.app.conn() as conn:
+                row = get_active_router(conn, router_id)
+                if row is None or router_id not in belt_pending_ids(conn):
+                    raise ValueError("Требуется новая незарегистрированная карточка")
+                active = adapter("xray.current")
+                candidate = prepare_wss_registration(active["config"], row, self.app.public_url)
+                if operation == "apply":
+                    if (payload.get("confirm") is not True or payload.get("sha256") != active["sha256"]
+                            or not isinstance(payload.get("candidate_sha256"), str)):
+                        raise ValueError("Требуется подтверждение актуального предварительного просмотра")
+                    preview = adapter("xray.preview", expected_sha256=active["sha256"], config=candidate)
+                    if payload["candidate_sha256"] != preview["candidate_sha256"]:
+                        raise ValueError("Параметры карточки изменились после предварительного просмотра")
+                result = adapter("xray." + operation, expected_sha256=active["sha256"], config=candidate)
+            self.send_json(200, {"ok": True, "sha256": active["sha256"], **result})
+        except (OSError, KeyError, TypeError, AttributeError, RuntimeError, ValueError) as error:
+            self.send_json(409, {"ok": False, "error": str(error)})
 
     def global_log_archive(self, router_id, mode="page"):
         if not self.require_router_access(router_id, "G", json_mode=mode != "page"):
@@ -23869,6 +23945,7 @@ exit 127
                     },
                     vps_resources=self.app.vps_resources.snapshot(),
                     availability=availability,
+                    belt_public_url=self.app.public_url if DOCKER_RUNTIME else "",
                 ).encode("utf-8"),
                 "text/html; charset=utf-8",
                 extra_headers,
@@ -24421,6 +24498,10 @@ exit 127
             except Exception as exc:
                 self.send_json(400, {"ok": False, "error": str(exc)})
             return
+        enrollment = re.fullmatch(r"/api/router/([^/]+)/belt-xray/(preview|apply)", path) if DOCKER_RUNTIME else None
+        if enrollment:
+            self.belt_wss_enrollment(urllib.parse.unquote(enrollment[1]), enrollment[2])
+            return
         if path == "/api/xray/reload":
             if not self.require_owner(json_mode=True):
                 return
@@ -24598,7 +24679,22 @@ exit 127
                         self.send_text(400, "Группа роутера не найдена")
                         return
                     payload["ssh_entry_port"] = ssh_entry_port
-                    row = upsert_router(conn, payload)
+                    if DOCKER_RUNTIME:
+                        origin = urllib.parse.urlsplit(self.app.public_url)
+                        if origin.scheme != "https" or not origin.hostname:
+                            raise ValueError("Для новой карточки Belt необходим настроенный HTTPS URL")
+                        if not (1024 <= entry_port <= 65535 and 1024 <= ssh_entry_port <= 65535
+                                and entry_port != ssh_entry_port):
+                            raise ValueError("Задайте два разных reverse-порта в диапазоне 1024–65535")
+                        # Allocate fresh identities through the original HUB generator.
+                        for field in ("vless_uuid", "ssh_vless_uuid", "vless_flow", "vless_encryption", "vless_decryption"):
+                            payload.pop(field, None)
+                        payload.update(vps_host=origin.hostname, vless_port=origin.port or 443,
+                                       reverse_tag="reverse-in", ssh_reverse_tag="reverse-in-ssh")
+                    row = upsert_router(conn, payload, commit=not DOCKER_RUNTIME)
+                    if DOCKER_RUNTIME:
+                        conn.execute("update routers set vps_transport='ws', transport_security='tls' where id=?", (router_id,))
+                        row = get_router(conn, router_id)
                     router = row_to_router(row)
                 if current and not current.get("is_owner"):
                     grant_delegated_router_flag(load_auth(), current.get("username", ""), router_id, "G")
