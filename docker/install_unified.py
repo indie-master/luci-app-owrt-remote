@@ -132,6 +132,8 @@ def preflight(args, *, managed):
     m.require(shutil.disk_usage(BASE.parent).free >= 8 * 1024**3, "At least 8 GiB free under /opt is required")
     required = {"git": "git", "openssl": "openssl", "curl": "curl", "ss": "iproute2",
                 "ssh": "openssh-client", "ssh-keygen": "openssh-client"}
+    if args.mode != "standalone":
+        required.update(unshare="util-linux", mount="mount")
     if args.acme_email:
         required["certbot"] = "certbot"
     missing = {package for cmd, package in required.items() if not shutil.which(cmd)}
@@ -181,12 +183,12 @@ def fill_args(args, record):
             value = record[field]
             m.require(getattr(args, field) in (None, value), f"Cannot change installed {field}")
             setattr(args, field, value)
-    elif not args.non_interactive:
+    if not args.non_interactive and (not record or record["phase"] == "preparing"):
         if not args.mode:
             args.mode = ask("Mode (external-stream, external-only, standalone)", "external-stream")
         if not args.host:
             args.host = ask("DNS name for the HTTPS panel")
-        if not args.preflight and not (args.cert or args.key or args.acme_email):
+        if not (args.preflight or exists(PRIVATE / "material-ready") or args.cert or args.key or args.acme_email):
             if ask("TLS (existing, acme)", "existing") == "acme":
                 args.acme_email = ask("ACME account email")
                 args.acme_credentials = Path(ask("Path to a root-private Cloudflare DNS API ini"))
@@ -583,7 +585,9 @@ def open_and_start():
 def existing_install():
     record = record_on_disk()
     if exists(BASE):
-        m.require(record or (protected(BASE).is_dir() and not any(BASE.iterdir())),
+        path = protected(BASE)
+        tolerated = {PRIVATE} if exists(PRIVATE) and protected(PRIVATE).is_dir() and not any(PRIVATE.iterdir()) else set()
+        m.require(record or (path.is_dir() and set(path.iterdir()) <= tolerated),
                   "Existing deployment directory is not owned by this installer")
     return record
 
@@ -656,7 +660,7 @@ def install(args, record, tx):
             previous = legacy_probes(args, discovered)
             tx.stage(files, previous, Path("/etc/nginx"), source.source)
             yes(args, "approve_nginx_reload", "nginx -t succeeded. Reload and verify existing services? yes/no")
-            tx.activate(lambda: ready(config, ca))
+            tx.activate(lambda: ready(config, ca), root_guard)
         else:
             ready(config, ca)
         save(dict(record, phase="active", ca=str(ca) if ca else None))

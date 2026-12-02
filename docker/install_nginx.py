@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import socket
 import ssl
+from tempfile import TemporaryDirectory
 import time
 
 from manager import Blocked, durable_write, require, sync_directory
@@ -408,24 +409,46 @@ class Transaction:
                      for path, body in read_config.items() if path not in files}
         self.save({"phase": "pending", "files": changes, "legacy": legacy, "unchanged": unchanged,
                    "boot": Path("/proc/sys/kernel/random/boot_id").read_text()})
-        for path, (previous, target) in changes.items():
-            require(snapshot(Path(path)) == previous, f"nginx file changed before staging {path}")
-            write_snapshot(Path(path), target)
-        self.run("nginx", "-t")
+        # Inspect the complete candidate using nginx itself. Existing host
+        # configuration is visible only in its original form outside this
+        # private mount namespace while the operator reviews the plan.
+        with TemporaryDirectory(prefix="nginx-preview-", dir=self.journal.parent) as directory:
+            mounts = []
+            for index, (path, (previous, target)) in enumerate(changes.items()):
+                require(snapshot(Path(path)) == previous, f"nginx file changed before staging {path}")
+                if previous is None:
+                    write_snapshot(Path(path), target)
+                    continue
+                candidate = Path(directory) / str(index)
+                write_snapshot(candidate, target)
+                mounts.extend((candidate, path))
+            self.run("unshare", "--mount", "--propagation", "private", "--", "sh", "-ec",
+                     'while [ "$#" -gt 0 ]; do mount --bind "$1" "$2"; shift 2; done; exec nginx -t',
+                     "router-orchestrator-nginx-preview", *mounts)
 
     def check_installed(self, contents):
         for path, (_, target) in contents["files"].items():
             require(snapshot(Path(path)) == target, f"Managed nginx configuration changed {path}")
 
-    def activate(self, panel_check):
+    def activate(self, panel_check, guard):
         contents = self.load()
+        guard()
+        for path, (previous, target) in contents["files"].items():
+            require(snapshot(Path(path)) == (target if previous is None else previous),
+                    f"Managed nginx configuration changed {path}")
+        # Mark intent first. Recovery will reload the original configuration
+        # even if a different nginx reload raced this installation's writes.
+        self.save(dict(contents, phase="reloading"))
+        for path, (previous, target) in contents["files"].items():
+            if previous is not None:
+                write_snapshot(Path(path), target)
         self.check_installed(contents)
         current = Config(self.run("nginx", "-T").stdout)
         observed = {str(path): hashlib.sha256(body.encode()).hexdigest()
                     for path, body in current.source.items() if str(path) not in contents["files"]}
         require(observed == contents["unchanged"], "External nginx includes changed after staging")
         self.run("nginx", "-t")
-        self.save(dict(contents, phase="reloading"))
+        guard()
         self.run("systemctl", "reload", "nginx")
         verify_probes(contents["legacy"])
         panel_check()

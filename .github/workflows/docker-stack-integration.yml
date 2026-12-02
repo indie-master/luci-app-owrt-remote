@@ -46,6 +46,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends nginx libnginx-mod-stream openssh-server
           sudo docker info >/dev/null
+      - name: Verify the reviewed Compose version for the root operator
+        run: |
+          cd "$(mktemp -d)"
+          asset=docker-compose-linux-x86_64
+          release="https://github.com/docker/compose/releases/download/v2.39.4"
+          curl --retry 3 --proto '=https' -fsSL "$release/$asset" -o "$asset"
+          curl --retry 3 --proto '=https' -fsSL "$release/checksums.txt" -o checksums.txt
+          awk -v asset="$asset" '$2 == asset || $2 == "*" asset {print $1 "  " asset; found++} END {exit found != 1}' checksums.txt > compose.sha256
+          sha256sum --strict --check compose.sha256
+          sudo install -D -m 0755 "$asset" /root/.docker/cli-plugins/docker-compose
+          version="$(sudo docker compose version --short)"
+          test "${version#v}" = 2.39.4
       - name: Install from the exact GitHub SHA and exercise ingress lifecycle
         env:
           RO_CI_SCENARIO: ${{ matrix.scenario }}
