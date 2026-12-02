@@ -51,8 +51,10 @@ class BeltUpgradeTests(unittest.TestCase):
         self.real_run = belt.run
         self.running = True
         self.image = PREVIOUS
+        self.live_tag = belt.OLD_TAG
         self.reject = None
         self.actions = []
+        self.rehearsed = []
         patch.multiple(belt, ROOT=self.root, SOURCE=source, run=self.run_fake,
                        invariants=lambda: snapshot, compose_snapshot=lambda: (compose_file, compose_sha, None),
                        wait_health=self.health_fake).start()
@@ -63,7 +65,7 @@ class BeltUpgradeTests(unittest.TestCase):
             return REVISION + "\n" if "rev-parse" in args else ""
         if args[:2] == ("docker", "inspect"):
             return json.dumps([{"State": {"Running": self.running}, "Id": self.image, "Image": self.image,
-                "Config": {"Image": belt.OLD_TAG, "Labels": {"com.docker.compose.config-hash": "live-config"},
+                "Config": {"Image": self.live_tag, "Labels": {"com.docker.compose.config-hash": "live-config"},
                     "Env": ["OWRT_REMOTE_PUBLIC_URL=https://belt.example.test",
                     "OWRT_REMOTE_BIND=127.0.0.1", "OWRT_REMOTE_PORT=8088"]},
                 "Mounts": [{"Destination": "/var/lib/owrt-remote", "Type": "bind", "RW": True,
@@ -72,8 +74,8 @@ class BeltUpgradeTests(unittest.TestCase):
             reference = args[-1]
             if reference == belt.BRIDGE_TAG:
                 target, rev, source = BRIDGE, belt.BRIDGE_REV, belt.BRIDGE_SOURCE
-            elif reference in (belt.OLD_TAG, PREVIOUS):
-                target, rev, source = PREVIOUS, "", ""
+            elif reference in (self.live_tag, PREVIOUS):
+                target, rev, source = PREVIOUS, "b" * 40, "4" * 64
             else:
                 target, rev, source = CANDIDATE, REVISION, belt.contents_hash(belt.SOURCE / "vps/owrt-remote-hub.py")
             return json.dumps([{"Id": target, "Size": 1000, "Architecture": "amd64",
@@ -83,6 +85,11 @@ class BeltUpgradeTests(unittest.TestCase):
             return ""
         if args[:2] == ("docker", "build"):
             return ""
+        if args[:2] == ("docker", "run"):
+            self.assertIn("none", args)
+            self.rehearsed.append(args[-5])
+            return json.dumps([{"id": router, "legacy_allowed": 1, "confirmed_at": 0}
+                               for router in ("online", "offline")])
         if args[:2] == ("docker", "exec"):
             return json.dumps([{"id": router, "legacy_allowed": 1, "confirmed_at": 0}
                                for router in ("online", "offline")])
@@ -101,7 +108,7 @@ class BeltUpgradeTests(unittest.TestCase):
                 return ""
             self.assertEqual(task, ("up", "-d", "--no-deps", "--no-build", "--pull", "never",
                                     "--force-recreate", "hub"))
-            self.image = PREVIOUS if image == belt.OLD_TAG else image
+            self.image = PREVIOUS if image == self.live_tag else image
             self.running = True
             self.actions.append(("up", self.image))
             return ""
@@ -148,6 +155,17 @@ class BeltUpgradeTests(unittest.TestCase):
                 belt.upgrade(self.args)
         self.assertEqual(self.actions, [("stop", "hub"), ("up", PREVIOUS)])
         self.assertIn(belt.OLD_TAG, self.config.read_text())
+
+    def test_running_v126_is_its_own_rollback_image(self):
+        self.live_tag = "router-orchestrator-hub:v126-r10-reviewed"
+        self.config.write_text("RO_HUB_IMAGE=" + self.live_tag + "\nRO_PORT=8088\n")
+        self.reject = CANDIDATE
+        with self.assertRaisesRegex(belt.Stop, "failed health"):
+            belt.upgrade(self.args)
+        self.assertEqual(self.actions, [("stop", "hub"), ("up", CANDIDATE), ("up", PREVIOUS)])
+        self.assertEqual(self.rehearsed, [CANDIDATE, PREVIOUS])
+        self.assertIn(PREVIOUS, self.config.read_text())
+        self.assertTrue((self.state / "candidate-state").exists())
 
 
 class BeltPreflightTests(unittest.TestCase):

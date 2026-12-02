@@ -39,7 +39,15 @@ fm_missing() {
 }
 fm_need=$(fm_missing)
 if [ -n "$fm_need" ] && [ "${prepare:-0}" = 1 ]; then
-    command -v timeout >/dev/null 2>&1 || fm_fail dependency_timeout
+    if command -v timeout >/dev/null 2>&1 && timeout 2 true >/dev/null 2>&1; then
+        fm_timeout() { timeout "$@"; }
+    elif command -v busybox >/dev/null 2>&1 && busybox timeout 2 true >/dev/null 2>&1; then
+        fm_timeout() { busybox timeout "$@"; }
+    elif command -v busybox >/dev/null 2>&1 && busybox timeout -t 2 true >/dev/null 2>&1; then
+        fm_timeout() { fm_seconds=$1; shift; busybox timeout -t "$fm_seconds" "$@"; }
+    else
+        fm_fail dependency_timeout
+    fi
     set --
     for fm_tool in $fm_need; do
         case "$fm_tool" in
@@ -48,11 +56,11 @@ if [ -n "$fm_need" ] && [ "${prepare:-0}" = 1 ]; then
         esac
     done
     if command -v apk >/dev/null 2>&1; then
-        timeout 40 apk update >/dev/null 2>&1 || fm_fail dependency_index
-        timeout 65 apk add "$@" >/dev/null 2>&1 || fm_fail dependency_install
+        fm_timeout 40 apk update >/dev/null 2>&1 || fm_fail dependency_index
+        fm_timeout 65 apk add "$@" >/dev/null 2>&1 || fm_fail dependency_install
     elif command -v opkg >/dev/null 2>&1; then
-        timeout 40 opkg update >/dev/null 2>&1 || fm_fail dependency_index
-        timeout 65 opkg install "$@" >/dev/null 2>&1 || fm_fail dependency_install
+        fm_timeout 40 opkg update >/dev/null 2>&1 || fm_fail dependency_index
+        fm_timeout 65 opkg install "$@" >/dev/null 2>&1 || fm_fail dependency_install
     else fm_fail dependency_manager; fi
     hash -r
     fm_need=$(fm_missing)

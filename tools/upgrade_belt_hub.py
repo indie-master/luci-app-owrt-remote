@@ -235,7 +235,47 @@ def verify_roster(expected):
     require(proven == expected, "Running HUB did not verify the Belt credential roster")
 
 
-def verified_backup(checkpoint, state, images):
+def rehearse_images(state, versions, roster):
+    # Both processes see the same disposable copy. The rollback image must boot
+    # on the schema left by the candidate, with the original credential epoch.
+    program = """import json, subprocess, sys, time, urllib.request
+process = subprocess.Popen([sys.executable, '/opt/owrt-remote/owrt-remote-hub.py',
+                            'serve', '--host', '127.0.0.1', '--port', '18088'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    deadline = time.monotonic() + 70
+    while process.poll() is None and time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen('http://127.0.0.1:18088/health?panel-update=1', timeout=2) as reply:
+                status = json.load(reply)
+            if status.get('ok') and status.get('revision') == sys.argv[1]:
+                break
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.5)
+    else:
+        sys.exit('HUB rehearsal health failed')
+    print(subprocess.check_output([sys.executable, '/opt/owrt-remote/belt_token_bridge.py', 'status'], text=True))
+finally:
+    process.terminate()
+    process.wait(timeout=10)
+"""
+    epoch = None
+    for target, source in versions:
+        status = json.loads(run("docker", "run", "--rm", "--network", "none", "--read-only",
+                                "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                                "--env", "OWRT_REMOTE_RUNTIME=docker",
+                                "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m",
+                                "--mount", f"type=bind,source={state},target=/var/lib/owrt-remote",
+                                target, "python", "-c", program, source))
+        require(db_snapshot(state) == roster, "HUB rehearsal changed the router identities")
+        status = sorted(status, key=lambda row: row["id"])
+        require({row["id"] for row in status} == {router_id for router_id, _ in roster}
+                and (epoch is None or status == epoch), "Rollback rehearsal differs from the candidate credential roster")
+        epoch = status
+
+
+def verified_backup(checkpoint, state, images, versions=()):
     archive = checkpoint / "state.tar"
     flags = ("--acls", "--xattrs", "--numeric-owner")
     run("tar", *flags, "--one-file-system", "-C", str(state), "-cpf", str(archive), ".")
@@ -243,6 +283,8 @@ def verified_backup(checkpoint, state, images):
         run("tar", *flags, "-C", restore, "-xpf", str(archive))
         run("diff", "-qr", "--no-dereference", str(state), restore)
         roster = db_snapshot(Path(restore))
+        if versions:
+            rehearse_images(Path(restore), versions, roster)
     archive_paths = [archive]
     for name, tag in images.items():
         path = checkpoint / (name + "-image.tar")
@@ -286,8 +328,9 @@ def rollback(checkpoint, record, *, previous=False):
     require(invariants() == record["invariants"], "HOLD, Xray, nginx or Compose changed during the operation")
     settings = checkpoint / (name + ".env")
     recreate(settings, record["invariants"])
-    wait_health(record["port"], target, OLD_SOURCE if previous else BRIDGE_SOURCE, record["origin"])
-    if not previous:
+    fallback = OLD_SOURCE if previous else BRIDGE_SOURCE
+    wait_health(record["port"], target, record.get(name + "_source", fallback), record["origin"])
+    if not previous or record.get("previous_source", OLD_SOURCE) != OLD_SOURCE:
         # The same SQLite and key epoch remain live, including any later confirmations.
         status = json.loads(run("docker", "exec", HUB, "python", BRIDGE_TOOL, "status"))
         require(isinstance(status, list), "Rollback credential epoch could not be verified")
@@ -296,21 +339,32 @@ def rollback(checkpoint, record, *, previous=False):
 
 
 def upgrade(args):
-    require(re.fullmatch(r"[a-f0-9]{40}", args.revision or "") and args.accept_read_only_logs,
-            "Supply the reviewed --revision and acknowledge the Global Logs intake pause")
+    require(re.fullmatch(r"[a-f0-9]{40}", args.revision or ""), "Supply the reviewed --revision")
     require(run("git", "-C", str(SOURCE), "rev-parse", "HEAD").strip() == args.revision
             and not run("git", "-C", str(SOURCE), "status", "--porcelain").strip(),
             "Use a clean checkout at the exact reviewed revision")
     current, = docker_json("inspect", HUB)
-    require(current["State"]["Running"] and current["Config"]["Image"] == OLD_TAG, "Expected the original running Belt HUB")
+    require(current["State"]["Running"], "Expected a running Belt HUB")
     port, state, variables = port_and_mount(current)
     baseline = invariants()
     require(bool(variables.get("OWRT_REMOTE_AGENT_TOKEN")) or (state / "agent.token").is_file(),
             "Original Belt credential is unavailable")
     origin = variables["OWRT_REMOTE_PUBLIC_URL"]
-    wait_health(port, current["Image"], OLD_SOURCE, origin)
-    db_snapshot(state)
-    bridge = image(args.bridge_image, BRIDGE_REV, BRIDGE_SOURCE)
+    previous = image(current["Image"])
+    legacy = current["Config"]["Image"] == OLD_TAG
+    labels = previous["Config"]["Labels"] or {}
+    previous_source = OLD_SOURCE if legacy else labels.get(IMAGE_LABEL, "")
+    require(re.fullmatch(r"[a-f0-9]{64}", previous_source) and
+            (legacy or re.fullmatch(r"[a-f0-9]{40}", labels.get(REV_LABEL, ""))),
+            "Running Belt HUB does not identify a reviewed Docker build")
+    wait_health(port, current["Image"], previous_source, origin)
+    roster = db_snapshot(state)
+    if not legacy:
+        require((state / "agent.token").is_file() and not variables.get("OWRT_REMOTE_AGENT_TOKEN"),
+                "The isolated upgrade rehearsal requires the original Belt agent.token file")
+        verify_roster({router_id for router_id, _ in roster})
+    recovery = image(args.bridge_image, BRIDGE_REV, BRIDGE_SOURCE) if legacy else previous
+    recovery_source = BRIDGE_SOURCE if legacy else previous_source
     settings = ROOT / ".env"
     require(settings.is_file() and not settings.is_symlink(), "Expected the original Belt .env")
     old = settings.read_bytes()
@@ -327,27 +381,34 @@ def upgrade(args):
         "-t", tag, str(SOURCE), show=True)
     candidate = image(tag, args.revision, source_hash)["Id"]
     state_size = int(run("du", "-sb", str(state)).split()[0])
-    require(shutil.disk_usage(ROOT).free > state_size * 2 + bridge["Size"] + image(current["Image"])["Size"] + 32 * 1024**2,
+    require(shutil.disk_usage(ROOT).free > state_size * 2 + recovery["Size"] + previous["Size"] + 32 * 1024**2,
             "Not enough space for the backup and verification copy")
 
     checkpoint = Path(tempfile.mkdtemp(prefix="v126-checkpoint.", dir=ROOT))
     print(f"Checkpoint {checkpoint}", flush=True)
     record = {"port": port, "origin": origin, "invariants": baseline, "previous": current["Image"],
-              "candidate": candidate, "rollback": bridge["Id"]}
+              "candidate": candidate, "rollback": recovery["Id"], "previous_source": previous_source,
+              "rollback_source": recovery_source}
     # Keep the original tagged Compose setting for a pre-cutover recovery.
     atomically(checkpoint / "previous.env", old)
     next_settings = settings_for(checkpoint, "candidate", old, candidate, model, baseline)
-    settings_for(checkpoint, "rollback", old, bridge["Id"], model, baseline)
+    settings_for(checkpoint, "rollback", old, recovery["Id"], model, baseline)
     save_json(checkpoint / "upgrade.json", record)
     require(settings.read_bytes() == old and invariants() == baseline
             and docker_json("inspect", HUB)[0]["Id"] == current["Id"], "Belt changed during preflight")
+    print(f"Preflight passed: running {current['Image']}; candidate {candidate}; rollback {recovery['Id']}. "
+          "HOLD, Compose, Host Adapter, Xray and nginx checked.", flush=True)
 
     candidate_attempted = False
     try:
         atomically(checkpoint / "phase", b"stopping\n")
         compose(checkpoint / "previous.env", "stop", "hub", baseline=baseline, show=True)
         require(not docker_json("inspect", HUB)[0]["State"]["Running"], "Failed to stop the SQLite writer")
-        roster = verified_backup(checkpoint, state, {"previous": current["Image"], "bridge": bridge["Id"]})
+        images = {"previous": current["Image"]}
+        if legacy:
+            images["bridge"] = recovery["Id"]
+        versions = () if legacy else ((candidate, source_hash), (recovery["Id"], recovery_source))
+        roster = verified_backup(checkpoint, state, images, versions)
         atomically(checkpoint / "phase", b"candidate\n")
         candidate_attempted = True
         recreate(next_settings, baseline)

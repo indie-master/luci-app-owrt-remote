@@ -8,7 +8,7 @@ MAX_MESSAGE = 2 * 1024 * 1024
 
 
 def adapter(operation):
-    if operation not in {"xray.current", "xray.restart"}:
+    if operation not in {"health", "xray.status", "xray.current", "xray.restart"}:
         raise ValueError("Unsupported host operation")
     if os.environ.get("OWRT_REMOTE_XRAY_CONTROL_BACKEND") != "host_adapter":
         raise RuntimeError("The Belt Host Adapter is required for server Xray operations")
@@ -82,6 +82,23 @@ def restart(rows, state):
     verify_reverse(adapter("xray.current")["config"], rows)
     # The host service verifies the HOLD and its approved restart policy again.
     return adapter("xray.restart")
+
+
+def reverse_status(config, row):
+    """Expose the verified mapping without returning client IDs or server keys."""
+    verify_reverse(config, [row])
+    inbounds = {item["tag"]: item for item in config["inbounds"]}
+    transport = row["vps_transport"]
+    ingress = inbounds["owrt-remote-wss" if transport == "ws" else "owrt-remote-vless"]
+    stream = ingress.get("streamSettings", {})
+    return {
+        "transport": stream.get("network") or ("ws" if transport == "ws" else "tcp"),
+        "listener_port": ingress["port"],
+        "listener_security": stream.get("security") or "none",
+        "ws_path": stream.get("wsSettings", {}).get("path") if transport == "ws" else None,
+        "luci_reverse_port": row["entry_port"],
+        "ssh_reverse_port": row["ssh_entry_port"],
+    }
 
 
 def terminal_argv():

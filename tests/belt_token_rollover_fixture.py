@@ -322,6 +322,7 @@ def v126_phase():
     first, offline = IDS
     assert roster()[offline]["legacy_allowed"] and router(offline)["last_seen"] == 1
     heartbeat(first, SHARED)
+    assert post_log(first, SHARED, b"legacy on v126\n", len(ARCHIVE)) == 200
     assert request("/api/heartbeat", {"id": "unregistered"}, SHARED)[0] == 401
     token = credential(first)
     assert request("/api/heartbeat", {"id": offline}, token)[0] == 401
@@ -346,8 +347,13 @@ def v126_phase():
     assert not roster()[NEW]["confirmed_at"]
     heartbeat(NEW, token, new=True)
     assert roster()[NEW]["confirmed_at"] and operator.report(roster())
-    assert post_log(first, credential(first), b"paused\n", len(ARCHIVE)) in (401, 404)
-    assert log_bytes() == Path("/tmp/archive").read_bytes()
+    cursor = len(ARCHIVE + b"legacy on v126\n")
+    assert post_log(first, SHARED, b"denied\n", cursor) == 401
+    assert post_log(first, credential(offline), b"denied\n", cursor) == 401
+    assert post_log(first, credential(first), b"scoped on v126\n", cursor) == 200
+    assert log_bytes().startswith(Path("/tmp/archive").read_bytes())
+    assert log_bytes().endswith(b"legacy on v126\nscoped on v126\n")
+    Path("/tmp/archive").write_bytes(log_bytes())
 
 
 def rollback_phase():
@@ -356,7 +362,8 @@ def rollback_phase():
         assert roster()[identifier]["confirmed_at"] and not roster()[identifier]["legacy_allowed"]
         assert request("/api/heartbeat", {"id": identifier}, SHARED)[0] == 401
     assert log_bytes() == Path("/tmp/archive").read_bytes()
-    assert post_log(IDS[0], credential(IDS[0]), b"resumed\n", len(ARCHIVE)) == 200
+    assert post_log(IDS[0], credential(IDS[0]), b"resumed\n",
+                    len(ARCHIVE + b"legacy on v126\nscoped on v126\n")) == 200
     assert log_bytes().endswith(b"resumed\n")
 
 

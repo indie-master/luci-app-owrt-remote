@@ -255,6 +255,8 @@ def main():
         class Adapter(adapter_source.Adapter):
             def handle(self, request):
                 OPERATIONS.append(request.get("op"))
+                if request.get("op") == "xray.status":
+                    return {"ok": True, "active": all(child.poll() is None for child in children)}
                 return super().handle(request)
 
         adapter = Adapter(uid=os.getuid(), allow_restart=True)
@@ -313,9 +315,17 @@ def main():
             assert b"&lt;archived log&gt;" in request("/router/wss/logs", cookie=cookie)
             request("/api/router/wss/logs/download", status=401)
             request("/api/router/wss/logs/clear", {}, cookie=cookie, status=404)
+            status = request("/api/router/wss/belt-xray", cookie=cookie)
+            mapping = json.loads(status)
+            assert mapping["active"] and mapping["hold"] and mapping["version"] is None
+            assert mapping["assigned"]["transport"] == "ws"
+            assert mapping["server"]["ssh_reverse_port"] == rows[0]["ssh_entry_port"]
+            assert rows[0]["vless_uuid"].encode() not in status
+            assert OPERATIONS == ["health", "xray.status", "xray.current"]
+            OPERATIONS.clear()
             answer = json.loads(request("/api/xray/reload", {}, cookie=cookie))
             assert answer["ok"] and OPERATIONS == ["xray.current"]
-            request("/api/xray/restart", {}, cookie=cookie, status=500)
+            request("/api/xray/restart", {"confirm": True}, cookie=cookie, status=409)
             assert OPERATIONS == ["xray.current"]
             with socket.socket(socket.AF_UNIX) as probe:
                 probe.connect(ENV["OWRT_REMOTE_HOST_ADAPTER_SOCKET"])
