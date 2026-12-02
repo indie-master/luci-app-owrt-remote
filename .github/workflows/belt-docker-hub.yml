@@ -6,6 +6,19 @@ on:
 permissions:
   contents: read
 jobs:
+  operator-python310:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Test the operator command on Ubuntu 22.04 with root-owned Compose fixtures
+        run: |
+          /usr/bin/python3 --version
+          /usr/bin/python3 -c 'import sys; assert sys.version_info[:2] == (3, 10)'
+          sudo /usr/bin/python3 -B -m unittest -v tests.test_belt_upgrade_command
+
   rehearsal:
     runs-on: ubuntu-24.04
     timeout-minutes: 18

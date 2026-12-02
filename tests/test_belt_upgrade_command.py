@@ -1,9 +1,13 @@
 """Rehearse the operator transaction with real tar/SQLite and a local Docker stub."""
 import argparse
+import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
+import socket
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -29,7 +33,10 @@ class BeltUpgradeTests(unittest.TestCase):
         (self.state / ".xray-maintenance-hold").touch()
         self.config = self.root / ".env"
         self.config.write_text("RO_HUB_IMAGE=" + belt.OLD_TAG + "\nRO_PORT=8088\n")
-        (self.root / "docker-compose.yml").touch()
+        compose_file = self.root / "docker-compose.yml"
+        compose_file.touch()
+        compose_sha = belt.contents_hash(compose_file)
+        snapshot = {"files": {str(compose_file): compose_sha}, "peers": ["unchanged"]}
         source = self.root / "candidate"
         (source / "vps").mkdir(parents=True)
         (source / "vps/owrt-remote-hub.py").touch()
@@ -47,7 +54,7 @@ class BeltUpgradeTests(unittest.TestCase):
         self.reject = None
         self.actions = []
         patch.multiple(belt, ROOT=self.root, SOURCE=source, run=self.run_fake,
-                       invariants=lambda: {"hold": "pinned", "peers": ["unchanged"]},
+                       invariants=lambda: snapshot, compose_snapshot=lambda: (compose_file, compose_sha, None),
                        wait_health=self.health_fake).start()
         self.args = argparse.Namespace(revision=REVISION, accept_read_only_logs=True, bridge_image=belt.BRIDGE_TAG)
 
@@ -141,3 +148,95 @@ class BeltUpgradeTests(unittest.TestCase):
                 belt.upgrade(self.args)
         self.assertEqual(self.actions, [("stop", "hub"), ("up", PREVIOUS)])
         self.assertIn(belt.OLD_TAG, self.config.read_text())
+
+
+class BeltPreflightTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def test_hash_streams_multiple_chunks_on_python310(self):
+        payload = bytes(range(256)) * 8193
+        path = self.root / "archive"
+        path.write_bytes(payload)
+        self.assertEqual(belt.contents_hash(path), hashlib.sha256(payload).hexdigest())
+
+    def test_missing_adapter_reports_inactive_disabled_unit(self):
+        endpoint = self.root / "control.sock"
+        result = subprocess.CompletedProcess([], 0, "LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n")
+        with patch.object(belt, "ADAPTER", endpoint), patch.object(belt.subprocess, "run", return_value=result) as systemctl:
+            with self.assertRaisesRegex(belt.Stop, r"Host Adapter control socket is missing: .*control.sock.*"
+                                                   r"ActiveState=inactive.*UnitFileState=disabled"):
+                belt.invariants()
+            self.assertEqual(systemctl.call_args.args[0],
+                             ["systemctl", "show", "--property=LoadState", "--property=ActiveState",
+                              "--property=UnitFileState", "router-orchestrator-host-adapter.service"])
+
+    @unittest.skipUnless(os.geteuid() == 0, "requires actual root-owned Compose fixtures")
+    def test_trusted_compose_symlink_and_substitutions(self):
+        entry = self.root / "docker-compose.yml"
+        target = self.root / "src/deploy/docker-compose.yml"
+        target.parent.mkdir(parents=True)
+        target.write_text("services: {}\n")
+        destination = target.relative_to(self.root)
+        entry.symlink_to(destination)
+        state = self.root / "data"
+        state.mkdir()
+        (state / ".xray-maintenance-hold").touch()
+        xray = self.root / "xray.json"
+        xray.write_text("{}")
+        endpoint = self.root / "control.sock"
+        peers = [{"Id": "peer", "Image": "image", "State": {"Running": True, "Pid": 1}}]
+        with socket.socket(socket.AF_UNIX) as adapter:
+            adapter.bind(str(endpoint))
+            with patch.multiple(belt, ROOT=self.root, ADAPTER=endpoint, XCONFIG=xray), \
+                    patch.object(belt, "docker_json", return_value=peers), patch.object(belt, "run") as compose:
+                # The saved metadata survives serialization into the rollback checkpoint.
+                snapshot = json.loads(json.dumps(belt.invariants()))
+                self.assertEqual(snapshot["compose_link"]["destination"], str(destination))
+                self.assertEqual(snapshot["compose_link"]["target"], str(target))
+                self.assertEqual(snapshot["files"][str(entry)], hashlib.sha256(target.read_bytes()).hexdigest())
+                belt.compose(self.root / ".env", "config", baseline=snapshot)
+                self.assertEqual(compose.call_args.args[5], str(target))
+                compose.reset_mock()
+
+                with self.subTest("different link destination with identical bytes"):
+                    other = self.root / "other.yml"
+                    other.write_bytes(target.read_bytes())
+                    entry.unlink()
+                    entry.symlink_to(other)
+                    with self.assertRaisesRegex(belt.Stop, "symlink must point to the installed"):
+                        belt.compose(self.root / ".env", "config", baseline=snapshot)
+
+                with self.subTest("recreated link with the same destination"):
+                    entry.unlink()
+                    entry.symlink_to(destination)
+                    with self.assertRaisesRegex(belt.Stop, "Compose file or symlink changed"):
+                        belt.compose(self.root / ".env", "config", baseline=snapshot)
+
+                snapshot = belt.invariants()
+                with self.subTest("replacement of target file with identical bytes"):
+                    replacement = target.with_suffix(".new")
+                    replacement.write_bytes(target.read_bytes())
+                    replacement.replace(target)
+                    with self.assertRaisesRegex(belt.Stop, "Compose file or symlink changed"):
+                        belt.compose(self.root / ".env", "config", baseline=snapshot)
+
+                snapshot = belt.invariants()
+                with self.subTest("changed target bytes"):
+                    target.write_text("services: {hub: {image: another}}\n")
+                    with self.assertRaisesRegex(belt.Stop, "Compose file or symlink changed"):
+                        belt.compose(self.root / ".env", "config", baseline=snapshot)
+
+                with self.subTest("target writable by the group"):
+                    target.chmod(0o664)
+                    with self.assertRaisesRegex(belt.Stop, "target must be a root-owned regular file"):
+                        belt.invariants()
+
+                with self.subTest("target owned by another user"):
+                    target.chmod(0o644)
+                    os.chown(target, 65534, 65534)
+                    with self.assertRaisesRegex(belt.Stop, "target must be a root-owned regular file"):
+                        belt.invariants()
+                compose.assert_not_called()

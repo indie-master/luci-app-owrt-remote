@@ -11,6 +11,7 @@ import re
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,7 @@ HUB = "router-orchestrator-hub"
 PEERS = ("router-orchestrator-xray", "router-orchestrator-nginx")
 XCONFIG = Path("/etc/xray/owrt-remote.json")
 ADAPTER = Path("/run/router-orchestrator/control.sock")
+ADAPTER_UNIT = "router-orchestrator-host-adapter.service"
 LOCK = "/run/lock/belt-agent-token-migration.lock"
 OLD_TAG = "router-orchestrator-hub:unified-7ff2cf43e2b4"
 OLD_SOURCE = "7518228147dd54164bdbbdd5266ee2158429c7d0ad3585467a5e97fd7c04d4b2"
@@ -66,24 +68,94 @@ def image(reference, revision=None, source=None):
     return item
 
 
-def compose(settings, *argv, show=False):
+def compose(settings, *argv, baseline, show=False):
+    target, checksum, link = compose_snapshot()
+    require(checksum == baseline["files"][str(ROOT / "docker-compose.yml")]
+            and link == baseline.get("compose_link"), "Belt Compose file or symlink changed")
     return run("docker", "compose", "--project-directory", str(ROOT), "-f",
-               str(ROOT / "docker-compose.yml"), "--env-file", str(settings), *argv, show=show)
+               str(target), "--env-file", str(settings), *argv, show=show)
+
+
+def stream_hash(stream):
+    checksum = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        checksum.update(chunk)
+    return checksum.hexdigest()
 
 
 def contents_hash(path):
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        return stream_hash(stream)
+
+
+def file_identity(info):
+    return [info.st_dev, info.st_ino, info.st_ctime_ns]
+
+
+def compose_snapshot():
+    entry = ROOT / "docker-compose.yml"
+    info = entry.lstat()
+    link = None
+    target = entry
+    if stat.S_ISLNK(info.st_mode):
+        require(info.st_uid == 0, "Belt Compose symlink must be owned by root")
+        destination = os.readlink(entry)
+        target = entry.parent / destination
+        # This is the live entry point installed by Belt's deploy/apply_belt.py.
+        require(target == ROOT / "src/deploy/docker-compose.yml",
+                "Belt Compose symlink must point to the installed src/deploy/docker-compose.yml")
+        link = {"destination": destination, "entry": file_identity(info), "target": str(target)}
+    for directory in reversed(target.parents):
+        parent = directory.lstat()
+        protected = not parent.st_mode & 0o022 or (directory in ROOT.parents and parent.st_mode & stat.S_ISVTX)
+        require(stat.S_ISDIR(parent.st_mode) and parent.st_uid == 0 and protected,
+                f"Untrusted Belt Compose directory: {directory}")
+    expected = target.lstat()
+    require(stat.S_ISREG(expected.st_mode) and expected.st_uid == 0 and not expected.st_mode & 0o022,
+            f"Belt Compose target must be a root-owned regular file writable only by root: {target}")
+    with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        identity = file_identity(expected)
+        require(file_identity(os.fstat(stream.fileno())) == identity, "Belt Compose target changed before reading")
+        checksum = stream_hash(stream)
+        require(file_identity(os.fstat(stream.fileno())) == identity, "Belt Compose target changed while reading")
+    require(file_identity(target.lstat()) == identity and file_identity(entry.lstat()) == file_identity(info),
+            "Belt Compose file or symlink changed while reading")
+    if link is not None:
+        link["target_identity"] = identity
+    return target, checksum, link
+
+
+def check_adapter_socket():
+    if ADAPTER.is_socket():
+        return
+    require(not ADAPTER.exists() and not ADAPTER.is_symlink(),
+            f"Host Adapter control path is not a Unix socket: {ADAPTER}")
+    properties = ("LoadState", "ActiveState", "UnitFileState")
+    try:
+        result = subprocess.run(["systemctl", "show", *(f"--property={key}" for key in properties), ADAPTER_UNIT],
+                                capture_output=True, text=True, timeout=5, check=False)
+        states = [line for line in result.stdout.splitlines()
+                  if line.partition("=")[0] in properties and line.partition("=")[2]]
+    except (OSError, subprocess.TimeoutExpired):
+        states = []
+    detail = ", ".join(states) if states else f"check systemctl status {ADAPTER_UNIT}"
+    raise Stop(f"Host Adapter control socket is missing: {ADAPTER} ({ADAPTER_UNIT}: {detail})")
 
 
 def invariants():
-    files = [ROOT / "data/.xray-maintenance-hold", XCONFIG, ROOT / "docker-compose.yml"]
-    require(all(p.is_file() and not p.is_symlink() for p in files) and ADAPTER.is_socket(),
-            "HOLD, Xray configuration, Compose and Host Adapter must be intact")
+    check_adapter_socket()
+    files = [ROOT / "data/.xray-maintenance-hold", XCONFIG]
+    for path in files:
+        require(path.is_file() and not path.is_symlink(), f"Required Belt file must be intact: {path}")
+    _, checksum, link = compose_snapshot()
     peers = docker_json("inspect", *PEERS)
     require(all(item["State"]["Running"] for item in peers), "Existing Xray and nginx must be running")
-    return {"files": {str(p): contents_hash(p) for p in files},
-            "peers": [[p["Id"], p["Image"], p["State"]["Pid"]] for p in peers]}
+    checksums = {str(p): contents_hash(p) for p in files}
+    checksums[str(ROOT / "docker-compose.yml")] = checksum
+    snapshot = {"files": checksums, "peers": [[p["Id"], p["Image"], p["State"]["Pid"]] for p in peers]}
+    if link is not None:
+        snapshot["compose_link"] = link
+    return snapshot
 
 
 def db_snapshot(state):
@@ -119,12 +191,12 @@ def save_json(path, value):
     atomically(path, json.dumps(value).encode() + b"\n")
 
 
-def settings_for(checkpoint, name, old, target, model):
+def settings_for(checkpoint, name, old, target, model, baseline):
     updated, count = re.subn(rb"(?m)^RO_HUB_IMAGE=[^\r\n]*$", b"RO_HUB_IMAGE=" + target.encode(), old)
     require(count == 1, "Exactly one RO_HUB_IMAGE assignment is required")
     settings = checkpoint / (name + ".env")
     atomically(settings, updated)
-    result = json.loads(compose(settings, "config", "--format", "json"))
+    result = json.loads(compose(settings, "config", "--format", "json", baseline=baseline))
     require(result["services"]["hub"]["image"] == target, "Compose image override failed")
     result["services"]["hub"]["image"] = model["services"]["hub"]["image"]
     require(model == result, "The resolved Compose model must change only the HUB image")
@@ -152,9 +224,9 @@ def wait_health(port, expected_image, expected_source, origin):
     raise Stop("HUB health or running image did not match the reviewed build")
 
 
-def recreate(settings):
+def recreate(settings, baseline):
     compose(settings, "up", "-d", "--no-deps", "--no-build", "--pull", "never",
-            "--force-recreate", "hub", show=True)
+            "--force-recreate", "hub", baseline=baseline, show=True)
 
 
 def verify_roster(expected):
@@ -213,7 +285,7 @@ def rollback(checkpoint, record, *, previous=False):
     target = record[name]
     require(invariants() == record["invariants"], "HOLD, Xray, nginx or Compose changed during the operation")
     settings = checkpoint / (name + ".env")
-    recreate(settings)
+    recreate(settings, record["invariants"])
     wait_health(record["port"], target, OLD_SOURCE if previous else BRIDGE_SOURCE, record["origin"])
     if not previous:
         # The same SQLite and key epoch remain live, including any later confirmations.
@@ -242,11 +314,11 @@ def upgrade(args):
     settings = ROOT / ".env"
     require(settings.is_file() and not settings.is_symlink(), "Expected the original Belt .env")
     old = settings.read_bytes()
-    model = json.loads(compose(settings, "config", "--format", "json"))
+    model = json.loads(compose(settings, "config", "--format", "json", baseline=baseline))
     require(image(model["services"]["hub"]["image"])["Id"] == current["Image"],
             "Live HUB image differs from the resolved Compose model")
     current_hash = current["Config"]["Labels"].get("com.docker.compose.config-hash")
-    require(bool(current_hash) and compose(settings, "config", "--hash", "hub").split() == ["hub", current_hash],
+    require(bool(current_hash) and compose(settings, "config", "--hash", "hub", baseline=baseline).split() == ["hub", current_hash],
             "Live HUB configuration differs from the existing Compose settings")
     source_hash = contents_hash(SOURCE / "vps/owrt-remote-hub.py")
     tag = "router-orchestrator-hub:v126-r10-" + args.revision[:12]
@@ -264,8 +336,8 @@ def upgrade(args):
               "candidate": candidate, "rollback": bridge["Id"]}
     # Keep the original tagged Compose setting for a pre-cutover recovery.
     atomically(checkpoint / "previous.env", old)
-    next_settings = settings_for(checkpoint, "candidate", old, candidate, model)
-    settings_for(checkpoint, "rollback", old, bridge["Id"], model)
+    next_settings = settings_for(checkpoint, "candidate", old, candidate, model, baseline)
+    settings_for(checkpoint, "rollback", old, bridge["Id"], model, baseline)
     save_json(checkpoint / "upgrade.json", record)
     require(settings.read_bytes() == old and invariants() == baseline
             and docker_json("inspect", HUB)[0]["Id"] == current["Id"], "Belt changed during preflight")
@@ -273,12 +345,12 @@ def upgrade(args):
     candidate_attempted = False
     try:
         atomically(checkpoint / "phase", b"stopping\n")
-        compose(checkpoint / "previous.env", "stop", "hub", show=True)
+        compose(checkpoint / "previous.env", "stop", "hub", baseline=baseline, show=True)
         require(not docker_json("inspect", HUB)[0]["State"]["Running"], "Failed to stop the SQLite writer")
         roster = verified_backup(checkpoint, state, {"previous": current["Image"], "bridge": bridge["Id"]})
         atomically(checkpoint / "phase", b"candidate\n")
         candidate_attempted = True
-        recreate(next_settings)
+        recreate(next_settings, baseline)
         wait_health(port, candidate, source_hash, origin)
         verify_roster({router_id for router_id, _ in roster})
         require(invariants() == baseline, "HOLD, Xray, nginx or Compose changed during the operation")
