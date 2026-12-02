@@ -18,6 +18,16 @@ jobs:
           /usr/bin/python3 --version
           /usr/bin/python3 -c 'import sys; assert sys.version_info[:2] == (3, 10)'
           sudo /usr/bin/python3 -B -m unittest -v tests.test_belt_upgrade_command
+      - name: Check early-boot Host Adapter directory permissions and stable inode
+        run: |
+          root=$(mktemp -d)
+          mkdir -p "$root/etc/tmpfiles.d" "$root/run"
+          cp deploy/belt/router-orchestrator.conf "$root/etc/tmpfiles.d/"
+          sudo systemd-tmpfiles --create --root="$root" router-orchestrator.conf
+          test "$(stat -c '%a:%u:%g' "$root/run/router-orchestrator")" = 750:0:23088
+          before=$(stat -c '%d:%i' "$root/run/router-orchestrator")
+          sudo systemd-tmpfiles --create --root="$root" router-orchestrator.conf
+          test "$(stat -c '%d:%i' "$root/run/router-orchestrator")" = "$before"
 
   rehearsal:
     runs-on: ubuntu-24.04
