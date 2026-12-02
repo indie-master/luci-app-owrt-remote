@@ -195,9 +195,16 @@ jobs:
           ARCH: ${{ matrix.arch.name }}
         run: |
           set -euo pipefail
-          docker run --rm --platform "linux/$ARCH" -v "$GITHUB_WORKSPACE:/src:ro" "$IMAGE" \
-            bash -ec 'apt-get -o Acquire::Retries=3 -qq update; apt-get -o Acquire::Retries=3 -qq install --no-install-recommends -y python3 ca-certificates >/dev/null; python3 /src/tools/belt_host_preflight.py --identify-only' > "$RUNNER_TEMP/host.json"
-          jq -e --arg version "$VERSION" --arg arch "$ARCH"             '.os == $version and .architecture == $arch and .actions_applied == [] and (.dependencies.python.observed | length > 0)'             "$RUNNER_TEMP/host.json"
+          if [[ "$VERSION" == 24.04 ]]; then
+            # The runner is already the requested Ubuntu and architecture.
+            python3 tools/belt_host_preflight.py --identify-only > "$RUNNER_TEMP/host.json"
+          else
+            docker run --rm --platform "linux/$ARCH" -v "$GITHUB_WORKSPACE:/src:ro" "$IMAGE" \
+              bash -ec 'apt-get -o Acquire::Retries=3 -qq update; apt-get -o Acquire::Retries=3 -qq install --no-install-recommends -y python3 ca-certificates >/dev/null; python3 /src/tools/belt_host_preflight.py --identify-only' > "$RUNNER_TEMP/host.json"
+          fi
+          jq -e --arg version "$VERSION" --arg arch "$ARCH" \
+            '.os == $version and .architecture == $arch and .actions_applied == [] and (.dependencies.python.observed | length > 0)' \
+            "$RUNNER_TEMP/host.json"
 
       - name: Exercise the Belt upgrade runtime with Focal system Python and OpenSSL
         if: matrix.os.version == '20.04' && matrix.arch.name == 'amd64'
