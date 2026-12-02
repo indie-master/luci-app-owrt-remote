@@ -65,7 +65,7 @@ class UpdatesTests(unittest.TestCase):
         self.app.belt_legacy_token = 'fixture'
         poll = 0
 
-        def ssh(row, script, password, *, belt):
+        def ssh(row, script, password, *, belt, timeout=10):
             nonlocal poll
             self.assertTrue(belt)
             self.assertEqual('never-persist-this', password)

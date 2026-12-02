@@ -16487,9 +16487,10 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
       row.className='router';row.dataset.router=item.id;title.textContent=(item.state==='success'?'Успешно — ':item.state==='error'?'Ошибка — ':item.state==='unknown'?'Не подтверждено — ':item.state==='cancelled'?'Остановлено — ':'')+(item.name||'Имя роутера не получено');title.className=item.state==='success'?'ok':item.state==='error'?'error':['unknown','cancelled'].includes(item.state)?'warn':'';detail.textContent=item.message||'Готов к постановке в очередь';id.textContent='ID: '+item.id;row.append(title,id,detail);
       const current=routers.find(router=>router.id===item.id),live=document.createElement('div'),badge=document.createElement('span'),last=document.createElement('span');live.className='router-live';badge.className='live-badge'+(current?(current.online?' online':' offline'):'');badge.textContent=current?(current.online?'● Онлайн':'● Офлайн'):'Статус не получен';last.textContent=current&&current.last_seen?'Heartbeat: '+new Date(current.last_seen*1000).toLocaleString(window.HubLanguage?.locale || 'ru-RU'):'Heartbeat ещё не получен';live.append(badge,last);if(current&&current.xray){const xray=document.createElement('span');xray.textContent=(current.online?'Xray: ':'Последний статус Xray: ')+(current.xray==='running'?'запущен':current.xray==='stopped'?'остановлен':'нет данных');live.append(xray);}row.insertBefore(live,detail);
       if(item.output){const details=document.createElement('details'), summary=document.createElement('summary'), output=document.createElement('pre');summary.textContent='Вывод команды';output.textContent=item.output;details.open=!!open.get(item.id)?.open||job.operation==='belt-audit';details.append(summary,output);row.append(details);}
-      if(job.operation==='belt-audit'&&item.message.includes('Отсутствуют команды')){
-        const link=document.createElement('a');link.className='btn';link.href='/file-manager/'+encodeURIComponent(item.id)+'/';
-        link.textContent='Открыть File Manager для подготовки пакетов';row.append(link);
+      if(job.operation==='belt-audit'&&item.packages?.length){
+        const prepare=document.createElement('button');prepare.type='button';
+        prepare.textContent='Подготовить '+item.packages.join(', ');
+        prepare.addEventListener('click',()=>prepareRouter(item));row.append(prepare);
       }
       fragment.append(row);
     });results.replaceChildren(fragment);results.querySelectorAll('article').forEach(row=>{const output=row.querySelector('pre');if(output)output.scrollTop=open.get(row.dataset.router)?.top||0;});
@@ -16504,6 +16505,18 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
     if(missing){status.className='error';status.textContent='Укажи SSH-пароль для '+(missing.name||missing.id)+'.';const row=Array.from(selection.children).find(row=>row.dataset.router===missing.id);row?.querySelector('.router-password').focus();return;}
     generation++;pending=true;controls();if(timer!==null)clearTimeout(timer);
     try{const body={ssh_password:password.value,router_ids:selected.map(router=>router.id),ssh_passwords:{},request_id:requestToken(action)};selected.forEach(router=>{const state=selectionState.get(router.id);if(state.mode!=='common')Object.defineProperty(body.ssh_passwords,router.id,{value:state.mode==='key'?'':state.password,enumerable:true});});if(action==='update'){body.command=command.value;if(dockerFleet)body.release_revision=verifiedOffer?.revision;}const data=await api(action==='reboot'?'/reboot':action==='audit'?'/audit':'/start',body);clearPasswords();render(data);status.className='';status.textContent=summary();}catch(error){clearPasswords();status.className='error';status.textContent='Запуск не подтверждён: '+error.message+'. Проверяю состояние очереди.';}finally{pending=false;controls();if(!stopped)timer=setTimeout(refresh,1000);}
+  }
+  async function prepareRouter(item){
+    if(pending||job?.state!=='finished'||!window.confirm('Установить на '+item.id+' только '+item.packages.join(', ')+'?'))return;
+    const auth=selectionState.get(item.id);
+    const secret=auth?.mode==='key'?'':auth?.mode==='individual'?auth.password:password.value;
+    if(auth?.mode==='individual'&&!secret){status.textContent='Введите SSH-пароль в строке '+item.id;return;}
+    generation++;pending=true;controls();if(timer!==null)clearTimeout(timer);
+    try{
+      render(await api('/prepare',{router_id:item.id,packages:item.packages,ssh_password:secret,request_id:requestToken('prepare')}));
+      status.textContent='Подготовка пакетов выполняется';
+    }catch(error){status.textContent=error.message;}
+    finally{clearPasswords();pending=false;controls();if(!stopped)timer=setTimeout(refresh,1000);}
   }
   form.addEventListener('submit',event=>{event.preventDefault();startQueue('update');});
   rebootAll.addEventListener('click',()=>startQueue('reboot'));
@@ -19119,7 +19132,7 @@ class RouterUpdateManager:
         finally:
             Path(name).unlink(missing_ok=True)
 
-    def _ssh(self, row, script, password, *, belt=False):
+    def _ssh(self, row, script, password, *, belt=False, timeout=10):
         # Keep this transport interruptible without changing other SSH features.
         helper = Handler.__new__(Handler)
         env, args = helper.ssh_exec_args(int(row['ssh_entry_port']), allow_password=bool(password))
@@ -19137,10 +19150,10 @@ class RouterUpdateManager:
             with self.transport_lock:
                 self.transport = process
             try:
-                stdout, stderr = process.communicate(str(script), timeout=10)
+                stdout, stderr = process.communicate(str(script), timeout=timeout)
                 received = True
             except subprocess.TimeoutExpired as exc:
-                raise RuntimeError('SSH: нет ответа за 10 секунд') from exc
+                raise RuntimeError(f'SSH: нет ответа за {timeout} секунд') from exc
             if process.returncode:
                 raise RuntimeError((stderr or stdout or '').strip() or 'SSH-соединение прервано')
             return stdout
@@ -19196,7 +19209,7 @@ class RouterUpdateManager:
             if release_revision != command[0]["revision"]:
                 raise RuntimeError("Каталог изменился. Обновите список перед запуском.")
             operation = 'belt-update'
-        if operation not in {'update', 'reboot', 'belt-update', 'belt-audit'}:
+        if operation not in {'update', 'reboot', 'belt-update', 'belt-audit', 'belt-prepare'}:
             raise ValueError('Неизвестное действие очереди.')
         if operation == 'update' and (not isinstance(command, str) or not command.strip() or len(command.encode('utf-8')) > 8192 or '\x00' in command):
             raise ValueError('Укажи команду обновления размером до 8 КиБ без нулевых символов.')
@@ -19235,6 +19248,8 @@ class RouterUpdateManager:
                 rows = [row for row in rows if row['id'] in selected]
             if not rows:
                 raise ValueError('Нет роутеров для запуска очереди.')
+            if operation == 'belt-prepare' and len(rows) != 1:
+                raise ValueError('Подготовка пакетов выполняется для одного проверенного роутера.')
             if len(rows) > 512:
                 raise ValueError('В одной очереди поддерживается до 512 роутеров.')
             if set(ssh_passwords or {}) - {row['id'] for row in rows}:
@@ -19341,6 +19356,10 @@ class RouterUpdateManager:
                         self._belt_update_one(index, current, command, password, job_id)
                     elif operation == 'belt-audit':
                         self._belt_audit_one(index, current, password)
+                    elif operation == 'belt-prepare':
+                        self._set(index, state='running', message='Подготавливаю подтверждённые пакеты')
+                        self._belt_file_dependencies(current, password, command)
+                        self._set(index, state='success', message='Пакеты проверены. Повторите проверку готовности.')
                     else:
                         self._update_one(index, current, command, password, job_id)
                 except Exception as exc:
@@ -19360,6 +19379,20 @@ class RouterUpdateManager:
                 self.job['state'] = 'finished'
                 self.job['finished_at'] = time.time()
                 self._save_locked()
+
+    def _belt_file_dependencies(self, row, password, packages=()):
+        from belt_fleet_update import identity_guard
+
+        files = hub_file_manager_module()
+        script = files.script_for("info", "/", prepare=bool(packages), packages=packages).decode()
+        if packages:
+            idle = ('[ ! -e /etc/owrt-remote/belt-pending-stage ] && '
+                    '[ ! -d /tmp/owrt-remote-panel-update/lock ] || '
+                    "{ echo 'Belt update or recovery is active'; exit 1; }\n")
+            output = self._ssh(row, identity_guard(row) + idle + script, password, belt=True, timeout=125)
+        else:
+            output = self._ssh(row, identity_guard(row) + script, password, belt=True)
+        return files.parse_output("info", output.encode())
 
     def _belt_audit_one(self, index, row, password):
         from belt_fleet_update import audit_script, bundle_flash_kib, offer, reverse_ready
@@ -19408,6 +19441,19 @@ class RouterUpdateManager:
             blockers.append("Активное обновление, команда Xray или требуется восстановление")
         if not reverse_ready(row):
             blockers.append("Не подтверждены оба reverse-канала")
+        packages = []
+        if values.get("identity") == "matched" and values.get("busy") != "yes":
+            files = hub_file_manager_module()
+            try:
+                self._belt_file_dependencies(row, password)
+            except files.FileError as exc:
+                if exc.code == "dependencies":
+                    packages = exc.packages
+                    blockers.append("Требуется подтверждение пакетов File Manager")
+                else:
+                    blockers.append(self._safe(exc, password))
+            except RuntimeError as exc:
+                blockers.append(self._ssh_error(exc, password))
         fields = {"OpenWrt": "release", "Архитектура": "machine", "ABI": "abi", "Агент": "agent", "Xray": "xray",
                   "Транспорт": "transport", "Flash (КиБ)": "flash", "RAM (КиБ)": "ram"}
         diagnostics = [f"{label} · {values.get(key) or 'нет данных'}" for label, key in fields.items()]
@@ -19415,7 +19461,7 @@ class RouterUpdateManager:
                             "Индивидуальный токен · " + ("подтверждён" if token else "не подтверждён")])
         self._set(index, state="error" if blockers else "success",
                   message=". ".join(blockers) if blockers else "Предварительная проверка пройдена",
-                  output=self._safe("\n".join(diagnostics), password))
+                  output=self._safe("\n".join(diagnostics), password), packages=packages)
 
     def _belt_update_one(self, index, row, release, password, job_id):
         from belt_fleet_update import prepare_script, reverse_ready
@@ -19461,7 +19507,7 @@ class RouterUpdateManager:
                 raise RuntimeError("До обновления не отвечают оба reverse-канала")
             stage, prepare = prepare_script(row, task, data, package)
             self._set(index, state="connecting", message="Проверяю устройство и подпись комплекта")
-            preflight = self._ssh(row, prepare, password, belt=True)
+            preflight = self._ssh(row, prepare, password, belt=True, timeout=35)
             match = re.search(r"(?m)^BELT_PROFILE=([a-f0-9]{64}) (tcp|ws) (none|tls)$", preflight)
             if not match:
                 raise RuntimeError("Устройство не подтвердило совместимость и хеш профиля")
@@ -22662,6 +22708,16 @@ byId('refresh').addEventListener('click',refresh);render();refresh();setInterval
                 elif action == 'audit' and DOCKER_RUNTIME:
                     manager.start('', payload.get('ssh_password', ''), payload.get('request_id'), operation='belt-audit',
                                   router_ids=payload.get('router_ids'), ssh_passwords=payload.get('ssh_passwords'))
+                elif action == 'prepare' and DOCKER_RUNTIME:
+                    router = payload.get('router_id')
+                    packages = payload.get('packages')
+                    previous = manager.snapshot()
+                    if (not previous or previous["operation"] != "belt-audit"
+                            or previous["state"] != "finished" or not packages
+                            or not any(item["id"] == router and item.get("packages") == packages for item in previous["items"])):
+                        raise ValueError('Сначала проверьте готовность и подтвердите показанный список пакетов.')
+                    manager.start(tuple(packages), payload.get('ssh_password', ''), payload.get('request_id'),
+                                  operation='belt-prepare', router_ids=[router])
                 elif action == 'cancel':
                     manager.cancel(payload.get('id'))
                 elif action == 'refresh':
@@ -24443,7 +24499,7 @@ exit 127
             self.hub_update_api(path.rsplit('/', 1)[-1])
             return
         if path in {'/api/router-updates/start', '/api/router-updates/reboot', '/api/router-updates/cancel', '/api/router-updates/refresh',
-                    '/api/router-updates/audit'}:
+                    '/api/router-updates/audit', '/api/router-updates/prepare'}:
             self.router_updates_api(path.rsplit('/', 1)[-1])
             return
         if path == "/login":
@@ -24520,6 +24576,7 @@ exit 127
                     return
                 with self.app.conn() as conn:
                     scoped = True
+                    reverse_probe = None
                     if bridge:
                         from belt_token_bridge import confirm
                         credential_row, scoped = self.authorize_belt_agent(conn, payload)
@@ -24537,7 +24594,18 @@ exit 127
                         # tunnel credentials in the heartbeat response.
                         router = {'id': router['id'], 'deleted': bool(router.get('deleted_at')), 'online': False}
                     else:
-                        router.update(row_to_router(get_router(conn, router['id'])))
+                        current = get_router(conn, router['id'])
+                        router.update(row_to_router(current))
+                        if DOCKER_RUNTIME and bridge and scoped and payload.get("event") == "host-control-check":
+                            command = conn.execute("""select parameters from router_xray_commands
+                                where router_id=? and action='set-host' and status in ('delivered','running')""",
+                                                   (router["id"],)).fetchone()
+                            if command and all(payload.get(key) == value for key, value in json.loads(command[0]).items()):
+                                reverse_probe = dict(current)
+                probe_result = {}
+                if reverse_probe is not None:
+                    from belt_fleet_update import reverse_ready
+                    probe_result["belt_reverse_ready"] = reverse_ready(reverse_probe)
                 if router and router.pop("_became_online", False):
                     notify_router_online(router)
                 xray_reload = None
@@ -24564,6 +24632,7 @@ exit 127
                         "xray_command": xray_command,
                         "xray_reload": xray_reload,
                         "xray_restart": xray_restart,
+                        **probe_result,
                     },
                 )
             except Exception as exc:

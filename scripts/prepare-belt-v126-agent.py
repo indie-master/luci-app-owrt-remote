@@ -74,7 +74,9 @@ def control_source(source):
     return replace(source,
         "    timeout 12 /usr/sbin/owrt-remote heartbeat host-control-check >/dev/null 2>&1",
         """    (
-        /usr/sbin/owrt-remote heartbeat host-control-check >/dev/null 2>&1 &
+        receipt="$(mktemp /tmp/belt-host-proof.XXXXXX)" || exit 1
+        trap 'rm -f "$receipt"' EXIT
+        /usr/sbin/owrt-remote heartbeat host-control-check >"$receipt" 2>/dev/null &
         child=$!
         ( sleep 12 &
           timer=$!
@@ -88,8 +90,10 @@ def control_source(source):
         wait "$child" || rc=$?
         kill "$guard" 2>/dev/null || true
         wait "$guard" 2>/dev/null || true
-        exit "$rc"
-    )""")
+        [ "$rc" = 0 ] && [ "$(jsonfilter -i "$receipt" -e '@.belt_reverse_ready')" = true ]
+    )""").replace(
+        'Heartbeat с новым адресом не подтверждён; возвращаю прежний адрес.',
+        'HUB не подтвердил LuCI и SSH с новым адресом; возвращаю прежний адрес.')
 
 
 def inventory():
@@ -142,12 +146,24 @@ def prepare_bundle(stage, sequence=None, revision=None):
             data = f"{sequence} {revision}\n".encode()
         elif name == "usr/lib/owrt-remote/panel-update.sh":
             data = (ASSETS / "panel-update.sh").read_bytes()
+        elif name == "usr/lib/owrt-remote/upgrade.sh":
+            data = b'#!/bin/sh\nexec sh /usr/lib/owrt-remote/panel-update.sh check\n'
         else:
             data = (ROOT / "files" / name).read_bytes()
         if name == "usr/sbin/owrt-remote":
             data = agent_source(data.decode()).encode()
         if name == "usr/lib/owrt-remote/control.sh":
             data = control_source(data.decode()).encode()
+        if name == "etc/init.d/owrt-remote":
+            data = replace(data.decode(), "start_service() {\n", """start_service() {
+    if [ -e /etc/owrt-remote/belt-pending-stage ] && [ "${OWRT_BELT_TRANSACTION_START:-0}" != 1 ]; then
+        logger -t owrt-remote 'Belt recovery must finish before starting the agent'
+        return 1
+    fi
+""").encode()
+        if name == "etc/hotplug.d/iface/99-owrt-remote":
+            data = replace(data.decode(), 'if /etc/init.d/owrt-remote restart',
+                           '[ ! -e /etc/owrt-remote/belt-pending-stage ] || exit 0\n\tif /etc/init.d/owrt-remote restart').encode()
         if name == "www/cgi-bin/owrt-remote":
             data = b"\n".join(line for line in data.split(b"\n")
                               if b'class="routerNavItem routerDonate"' not in line
@@ -202,17 +218,25 @@ def install_source(sequence=None, version=126):
                      '            pilot_preflight')
     source = replace(source, '    sync\n    [ "$was_running" = 0 ] || "$service" restart',
                      '''    previous_matches || return 1
-    [ -n "$ROOT" ] || pilot_restore || return 1
     sync || return 1
     if [ "$was_running" = 1 ]; then
-        "$service" restart && "$service" running || return 1
+        OWRT_BELT_TRANSACTION_START=1 "$service" restart && "$service" running || return 1
     fi''')
+    source = replace(source, '    for path in $paths;do\n        if [ -f "$backup/files/$path.missing" ];then rm',
+                     '''    [ -n "$ROOT" ] || pilot_restore || return 1
+    for path in $(printf '%s\n' $paths | grep -Fxv etc/init.d/owrt-remote) etc/init.d/owrt-remote; do
+        if [ -f "$backup/files/$path.missing" ];then rm''')
     source = replace(source, 'then rm -f "$ROOT/$path"\n',
                      'then rm -f "$ROOT/$path" || return 1\n')
     source = replace(source, '    rm -f "$backup/pending"\n', '    rm -f "$backup/pending" || return 1\n')
     source = replace(source, '        printf \'%s\\n\' "$was_running" >"$backup/running"',
                      '        [ -n "$ROOT" ] || pilot_backup\n        printf \'%s\\n\' "$was_running" >"$backup/running"')
     source = replace(source, "        changed=1\n", '        changed=1\n        printf \'%s\\n\' "$stage" >"$lock/belt-trial"\n')
+    source = replace(source, '        for path in $paths;do\n            mode=',
+                     '''        for path in etc/init.d/owrt-remote $(printf '%s\n' $paths | grep -Fxv etc/init.d/owrt-remote); do
+            mode=''')
+    source = replace(source, '        [ "$was_running" = 0 ] || "$service" restart',
+                     '        [ "$was_running" = 0 ] || OWRT_BELT_TRANSACTION_START=1 "$service" restart')
     source = replace(source, '    status)\n', '    check)\n        [ -n "$ROOT" ] || pilot_preflight\n        ;;\n    status)\n')
     if sequence is not None:
         source = replace(source, 'belt-v126-r${candidate_release}-backup', f'belt-fork-{sequence}-backup')
@@ -229,7 +253,7 @@ fi""")
     recover)
         if [ -z "$ROOT" ]; then
             if [ -L /etc/rc.d/.belt-S99owrt-remote ] && ! "$service" running; then
-                "$service" start || die 'boot recovery could not start the agent'
+                OWRT_BELT_TRANSACTION_START=1 "$service" start || die 'boot recovery could not start the agent'
             fi
             pilot_finish_recovery || die 'could not restore the agent boot entry'
         fi

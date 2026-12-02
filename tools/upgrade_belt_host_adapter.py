@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import signal
+import subprocess
 from pathlib import Path
 import tempfile
 import time
@@ -61,9 +62,25 @@ def same_runtime(before, directory):
     belt.require(belt.invariants() == before["invariants"], "HOLD, Xray, nginx or Compose changed")
 
 
+def enablement():
+    result = subprocess.run(["systemctl", "is-enabled", belt.ADAPTER_UNIT], capture_output=True, text=True, timeout=10)
+    state = result.stdout.strip()
+    belt.require(state in {"enabled", "disabled"}, f"Unsupported Host Adapter enablement: {state or 'unknown'}")
+    return state
+
+
+def set_enablement(expected):
+    if expected is not None and enablement() != expected:
+        belt.run("systemctl", "enable" if expected == "enabled" else "disable", belt.ADAPTER_UNIT)
+        belt.require(enablement() == expected, "Host Adapter enablement did not match the checkpoint")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rollback", type=Path)
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--rollback", type=Path)
+    operation.add_argument("--enable-autostart", action="store_true",
+                           help="After a verified update, enable the adapter for the next boot")
     args = parser.parse_args()
     belt.require(os.geteuid() == 0, "Run from an approved Belt root session")
     os.umask(0o077)
@@ -72,10 +89,10 @@ def main():
     fd = os.open(belt.LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        update(args.rollback)
+        update(args.rollback, args.enable_autostart)
 
 
-def update(rollback):
+def update(rollback, enable_autostart=False):
     source = belt.ROOT / "src/docker/host_adapter.py"
     directory = belt.ADAPTER.parent
     dropin = Path("/etc/systemd/system") / (belt.ADAPTER_UNIT + ".d") / "10-preserve-runtime.conf"
@@ -95,13 +112,24 @@ def update(rollback):
         belt.require(checkpoint.parent == belt.ROOT and checkpoint.name.startswith("adapter-checkpoint.")
                      and not checkpoint.is_symlink(), "Use the printed Host Adapter checkpoint")
         original = (checkpoint / "host_adapter.py").read_bytes()
-        belt.require(source.read_bytes() == prepare(original), "Installed adapter differs from this update")
+        installed = source.read_bytes()
+        belt.require(installed == prepare(original), "Installed adapter differs from this update")
         expected = json.loads((checkpoint / "invariants.json").read_text())
         same_runtime(expected, directory)
-        belt.atomically(source, original)
-        belt.run("systemctl", "restart", belt.ADAPTER_UNIT)
-        confirm_ipc()
-        same_runtime(expected, directory)
+        before_enablement = enablement() if "enablement" in expected else None
+        try:
+            belt.atomically(source, original)
+            belt.run("systemctl", "restart", belt.ADAPTER_UNIT)
+            confirm_ipc()
+            set_enablement(expected.get("enablement"))
+            same_runtime(expected, directory)
+        except (Exception, KeyboardInterrupt):
+            belt.atomically(source, installed)
+            belt.run("systemctl", "restart", belt.ADAPTER_UNIT)
+            confirm_ipc()
+            set_enablement(before_enablement)
+            same_runtime(expected, directory)
+            raise
         print("Previous Host Adapter source restored. Verified runtime preservation settings remain installed.")
         return
     original = source.read_bytes()
@@ -111,6 +139,8 @@ def update(rollback):
     confirm_ipc()
     stat = directory.stat()
     before = {"runtime_inode": [stat.st_dev, stat.st_ino], "invariants": belt.invariants()}
+    if enable_autostart:
+        before["enablement"] = enablement()
     checkpoint = Path(tempfile.mkdtemp(prefix="adapter-checkpoint.", dir=belt.ROOT))
     belt.atomically(checkpoint / "host_adapter.py", original)
     belt.save_json(checkpoint / "invariants.json", before)
@@ -127,13 +157,17 @@ def update(rollback):
         result = confirm_ipc()
         belt.require(result.get("container_running") is True and result.get("version"), "Xray version not verified")
         same_runtime(before, directory)
+        if enable_autostart:
+            set_enablement("enabled")
     except (Exception, KeyboardInterrupt):
         belt.atomically(source, original)
         belt.run("systemctl", "restart", belt.ADAPTER_UNIT)
         confirm_ipc()
+        set_enablement(before.get("enablement"))
         same_runtime(before, directory)
         raise
-    print("Host Adapter IPC and Xray version verified. Service enablement unchanged.")
+    print("Host Adapter IPC and Xray version verified. " +
+          ("Autostart enabled." if enable_autostart else "Service enablement unchanged."))
 
 
 if __name__ == "__main__":

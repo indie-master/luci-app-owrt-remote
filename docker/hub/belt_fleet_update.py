@@ -93,11 +93,19 @@ def bundle_flash_kib(package):
     return (len(package) + extracted * 2 + 1023) // 1024 + 4096
 
 
+def identity_guard(row):
+    identity = hashlib.sha256("\0".join(str(row[key]) for key in ("id", "vless_uuid", "ssh_vless_uuid")).encode()).hexdigest()
+    return rf"""
+actual=$(printf '%s\000%s\000%s' "$(uci -q get owrtremote.main.router_id)" \
+    "$(uci -q get owrtremote.main.vless_uuid)" "$(uci -q get owrtremote.main.ssh_vless_uuid)" | sha256sum)
+[ "${{actual%% *}}" = {identity} ] || {{ echo 'Wrong device on pinned reverse SSH port'; exit 1; }}
+"""
+
+
 def prepare_script(row, task_id, data, package):
     if any(ch not in "0123456789abcdef-" for ch in task_id):
         raise ValueError("Invalid task identity")
     stage = "/root/.belt-update-" + task_id
-    identity = hashlib.sha256("\0".join(str(row[key]) for key in ("id", "vless_uuid", "ssh_vless_uuid")).encode()).hexdigest()
     digest = data["assets"]["belt-agent.tar.gz"]["sha256"]
     required = bundle_flash_kib(package)
     encoded = base64.b64encode(package).decode("ascii")
@@ -109,9 +117,7 @@ for tool in {ROUTER_TOOLS}; do
 done
 key=/etc/owrt-remote/belt-agent-public-key.pem
 [ -f "$key" ] && [ ! -L "$key" ] || {{ echo 'Belt public key needs trusted enrollment'; exit 1; }}
-actual=$(printf '%s\\000%s\\000%s' "$(uci -q get owrtremote.main.router_id)" \\
-    "$(uci -q get owrtremote.main.vless_uuid)" "$(uci -q get owrtremote.main.ssh_vless_uuid)" | sha256sum)
-[ "${{actual%% *}}" = {identity} ] || {{ echo 'Wrong device on pinned reverse SSH port'; exit 1; }}
+{identity_guard(row)}
 stage={shlex.quote(stage)}
 flash="$(df -Pk /root | awk 'END {{print $4}}')"
 case "$flash" in ''|*[!0-9]*) echo 'Cannot determine persistent Flash capacity'; exit 1 ;; esac

@@ -148,6 +148,21 @@ jobs:
 
       - name: Prepare unsigned candidate from the tested image and source
         run: python3 scripts/belt-release.py stage --image "owrt-v126-ci:$(git rev-parse HEAD)" --output "$RUNNER_TEMP/belt-candidate"
+      - name: Build and stage the same adaptation against a synthetic next upstream revision
+        run: |
+          set -euo pipefail
+          tree="$RUNNER_TEMP/synthetic-upstream"
+          git worktree add --detach "$tree" HEAD
+          trap 'git worktree remove --force "$tree"' EXIT
+          python3 tests/prepare_belt_synthetic_release.py "$tree"
+          git -C "$tree" add deploy/belt files/usr/share/owrt-remote/panel-version
+          git -C "$tree" -c user.name='Belt test' -c user.email='actions@users.noreply.github.com' commit -qm 'Synthetic next release fixture'
+          sha=$(git -C "$tree" rev-parse HEAD)
+          source=$(sha256sum "$tree/vps/owrt-remote-hub.py" | cut -d' ' -f1)
+          docker build -f "$tree/docker/hub/Dockerfile" --build-arg HUB_SOURCE_SHA256="$source" \
+            --build-arg HUB_GIT_SHA="$sha" --tag "belt-synthetic:$sha" "$tree"
+          python3 "$tree/scripts/belt-release.py" stage --image "belt-synthetic:$sha" --output "$RUNNER_TEMP/synthetic-candidate"
+          jq -e --arg sha "$sha" '.revision == $sha and .sequence > 1' "$RUNNER_TEMP/synthetic-candidate/candidate.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: belt-candidate-${{ github.sha }}
@@ -180,7 +195,8 @@ jobs:
           ARCH: ${{ matrix.arch.name }}
         run: |
           set -euo pipefail
-          docker run --rm --platform "linux/$ARCH" -v "$GITHUB_WORKSPACE:/src:ro" "$IMAGE"             bash -ec 'apt-get -qq update; apt-get -qq install --no-install-recommends -y python3 ca-certificates >/dev/null; python3 /src/tools/belt_host_preflight.py --identify-only' > "$RUNNER_TEMP/host.json"
+          docker run --rm --platform "linux/$ARCH" -v "$GITHUB_WORKSPACE:/src:ro" "$IMAGE" \
+            bash -ec 'apt-get -o Acquire::Retries=3 -qq update; apt-get -o Acquire::Retries=3 -qq install --no-install-recommends -y python3 ca-certificates >/dev/null; python3 /src/tools/belt_host_preflight.py --identify-only' > "$RUNNER_TEMP/host.json"
           jq -e --arg version "$VERSION" --arg arch "$ARCH"             '.os == $version and .architecture == $arch and .actions_applied == [] and (.dependencies.python.observed | length > 0)'             "$RUNNER_TEMP/host.json"
 
   hub-arm64:
