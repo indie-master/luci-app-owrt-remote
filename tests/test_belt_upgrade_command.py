@@ -96,7 +96,9 @@ class BeltUpgradeTests(unittest.TestCase):
             if args[1] == "run":
                 self.assertIn("none", args)
                 self.rehearsed.append(args[-5])
-                directory = Path(args[args.index("--mount") + 1].split(",")[1].removeprefix("source="))
+                source_mount = args[args.index("--mount") + 1].split(",")[1]
+                self.assertTrue(source_mount.startswith("source="))
+                directory = Path(source_mount[len("source="):])
             return json.dumps([
                 {"id": router, **{key: row[key] for key in ("ssh_entry_port", "legacy_allowed", "confirmed_at")}}
                 for router, row in belt.db_snapshot(directory)["routers"].items()

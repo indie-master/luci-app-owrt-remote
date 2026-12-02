@@ -199,6 +199,20 @@ jobs:
             bash -ec 'apt-get -o Acquire::Retries=3 -qq update; apt-get -o Acquire::Retries=3 -qq install --no-install-recommends -y python3 ca-certificates >/dev/null; python3 /src/tools/belt_host_preflight.py --identify-only' > "$RUNNER_TEMP/host.json"
           jq -e --arg version "$VERSION" --arg arch "$ARCH"             '.os == $version and .architecture == $arch and .actions_applied == [] and (.dependencies.python.observed | length > 0)'             "$RUNNER_TEMP/host.json"
 
+      - name: Exercise the Belt upgrade runtime with Focal system Python and OpenSSL
+        if: matrix.os.version == '20.04' && matrix.arch.name == 'amd64'
+        env:
+          IMAGE: ${{ matrix.os.image }}
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" -w /src "$IMAGE" bash -ec '
+            apt-get -o Acquire::Retries=3 -qq update
+            apt-get -o Acquire::Retries=3 -qq install --no-install-recommends -y python3 python3-cryptography openssl ca-certificates >/dev/null
+            python3 --version
+            openssl version
+            python3 -c "from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey; k=Ed25519PrivateKey.generate(); k.public_key().verify(k.sign(b\"focal\"), b\"focal\")"
+            python3 -B -m unittest -q tests.test_belt_upgrade_command
+          '
+
   hub-arm64:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 12
