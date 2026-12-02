@@ -2,7 +2,7 @@
   "schema": 1,
   "ubuntu": {"20.04": "focal", "22.04": "jammy", "24.04": "noble", "26.04": "resolute"},
   "probe_architectures": ["amd64", "arm64"],
-  "runtime": {"python": "3.10", "docker": "24.0", "compose": "2.20", "containerd": "1.6", "systemd": "245", "openssl": "1.1.1", "ssh": "8.2"},
+  "runtime": {"python": "3.10", "docker": "24.0", "compose": "2.20", "containerd": "1.6", "systemd": "245", "openssl": "3.0", "ssh": "8.2"},
   "commands": ["git", "ss", "tar", "sha256sum", "apt-cache", "systemctl"],
   "ca_bundle": "/etc/ssl/certs/ca-certificates.crt",
   "adapter_socket": "/run/router-orchestrator/control.sock"

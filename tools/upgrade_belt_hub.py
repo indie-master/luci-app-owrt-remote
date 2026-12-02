@@ -474,6 +474,7 @@ def upgrade(args):
     source_hash = contents_hash(SOURCE / "vps/owrt-remote-hub.py")
     release_marker = None
     if getattr(args, "release", None):
+        run(sys.executable, str(SOURCE / "tools/belt_host_preflight.py"), show=True)
         candidate, release_marker = signed_image(args.release.absolute(), state, args.revision, source_hash)
     else:
         tag = "router-orchestrator-hub:v126-r10-" + args.revision[:12]

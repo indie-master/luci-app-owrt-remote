@@ -168,3 +168,4 @@ class SyncAndHostTests(unittest.TestCase):
         self.assertTrue(host.version_ok("3.10.12", "3.10"))
         self.assertTrue(host.version_ok("containerd github.com/containerd/containerd v2.1.5", "1.6"))
         self.assertTrue(host.version_ok("OpenSSH_8.2p1 Ubuntu", "8.2"))
+        self.assertFalse(host.version_ok("OpenSSL 1.1.1f", "3.0"))

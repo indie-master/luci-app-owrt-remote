@@ -68,7 +68,7 @@ def stage(destination, image):
     destination.mkdir(mode=0o700)
     builder.prepare_bundle(destination / "agent", data["sequence"], revision)
     with subprocess.Popen(["docker", "image", "save", identity], stdout=subprocess.PIPE) as saved:
-        with (destination / "belt-hub.tar.gz").open("wb") as file, gzip.GzipFile(fileobj=file, filename="", mtime=0) as zipped:
+        with (destination / "belt-hub.tar.gz").open("wb") as file, gzip.GzipFile(fileobj=file, filename="", mode="wb", mtime=0) as zipped:
             shutil.copyfileobj(saved.stdout, zipped)
         if saved.wait():
             raise ValueError("Docker save failed")
