@@ -10,9 +10,8 @@ scenario=$2
 BASE=/opt/router-orchestrator
 SRC=$BASE/src
 PRIVATE=$BASE/installation
-! test -e "$BASE"
-! test -e /var/lib/owrt-remote
-! getent passwd roterm
+[[ ! -e "$BASE" && ! -e /var/lib/owrt-remote ]]
+[[ -z $(getent passwd roterm) ]]
 lab=$(mktemp -d)
 trap 'rm -rf -- "$lab"' EXIT
 repo=https://raw.githubusercontent.com/indie-master/luci-app-owrt-remote
@@ -105,7 +104,7 @@ if [[ $scenario == http-migration ]]; then
 fi
 
 boot --preflight --mode "$mode" --host panel.ro.test
-! test -e "$BASE"
+[[ ! -e "$BASE" ]]
 if [[ $scenario != standalone ]]; then
   nginx_old
   if boot --preflight --mode "$mode" --host one.ro.test >"$lab/conflict" 2>&1; then
@@ -114,7 +113,7 @@ if [[ $scenario != standalone ]]; then
   fi
   grep -F 'SNI conflict' "$lab/conflict"
   sha256sum -c "$lab/legacy.sha256"
-  ! test -e "$BASE"
+  [[ ! -e "$BASE" ]]
 fi
 
 if [[ $scenario == http-migration ]]; then
@@ -133,8 +132,7 @@ if [[ $scenario == external-stream ]]; then
   fi
   cat "$lab/rollback"
   grep -F 'Public HTTPS, Verifier or WSS readiness failed' "$lab/rollback"
-  ! test -e "$PRIVATE/nginx-journal.json"
-  ! test -e "$PRIVATE/nginx-stream.conf"
+  [[ ! -e "$PRIVATE/nginx-journal.json" && ! -e "$PRIVATE/nginx-stream.conf" ]]
   sha256sum -c "$lab/legacy.sha256"
   nginx_old
 fi
@@ -170,10 +168,27 @@ docker restart router-orchestrator-managed-hub
 systemctl start router-orchestrator-terminal.service
 boot
 [[ $before == "$(sha256sum "$record")" ]]
+if [[ $scenario == standalone ]]; then
+  # Exercise the real update with a source-exact second image. Its local
+  # fixture commit never leaves this runner.
+  git clone --quiet --no-hardlinks "$SRC" "$lab/update"
+  printf '\n# Isolated installer lifecycle fixture.\n' >> "$lab/update/vps/owrt-remote-hub.py"
+  git -C "$lab/update" -c user.name='Installer CI' -c user.email=installer-ci@example.invalid \
+    commit --quiet -am 'Change the test HUB image identity'
+  candidate=$(git -C "$lab/update" rev-parse HEAD)
+  PYTHONDONTWRITEBYTECODE=1 python3 "$lab/update/docker/install_unified.py" "$candidate" \
+    --non-interactive --action update --approve-update
+  [[ $(git -C "$SRC" rev-parse HEAD) == "$candidate" ]]
+  boot --action rollback
+  [[ $(git -C "$SRC" rev-parse HEAD) == "$sha" ]]
+fi
 boot --action uninstall --approve-remove --approve-nginx-reload
 [[ -z $(docker ps -aq --filter label=com.docker.compose.project=router-orchestrator-managed) ]]
-! getent passwd roterm
-! systemctl is-active router-orchestrator-host-adapter.service
+[[ -z $(getent passwd roterm) && ! -e "$BASE/terminal-home" ]]
+if systemctl is-active --quiet router-orchestrator-host-adapter.service; then
+  echo "Host Adapter is still active after uninstall"
+  exit 1
+fi
 ls "$PRIVATE"/backups/*.tar.gz
 if [[ $scenario != standalone ]]; then
   sha256sum -c "$lab/legacy.sha256"
