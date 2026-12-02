@@ -9,11 +9,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
 WORKDIR /opt/owrt-remote
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       openssh-client openssl ca-certificates procps iproute2 curl \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade apt libapt-pkg7.0 libzstd1 zlib1g \
     && rm -rf /var/lib/apt/lists/*
 COPY docker/hub/requirements.lock /tmp/requirements.lock
 RUN --mount=type=secret,id=pip_ca \
     if test -f /run/secrets/pip_ca; then export PIP_CERT=/run/secrets/pip_ca; fi; \
-    pip install --no-cache-dir -r /tmp/requirements.lock
+    pip --disable-pip-version-check install --no-cache-dir -r /tmp/requirements.lock \
+    && pip --disable-pip-version-check check \
+    && pip --disable-pip-version-check uninstall -y setuptools wheel pip
 COPY --chmod=644 vps/owrt-remote-hub.py vps/mobile_api.py vps/hub_release.py vps/hub_extensions.py \
      vps/hub_import.py vps/hub_fleet_migration.py vps/hub_fleet_api.py vps/hub_fleet_driver.py \
      vps/hub_fleet_bootstrap.py vps/log-maintenance.py vps/update-public-key.pem vps/router-models.json ./

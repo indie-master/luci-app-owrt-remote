@@ -148,6 +148,18 @@ jobs:
 
       - name: Prepare unsigned candidate from the tested image and source
         run: python3 scripts/belt-release.py stage --image "owrt-v126-ci:$(git rev-parse HEAD)" --output "$RUNNER_TEMP/belt-candidate"
+      - name: Report security advisories for the exact unsigned amd64 image
+        run: |
+          docker run --rm --mount "type=bind,source=$RUNNER_TEMP/belt-candidate,target=/input,readonly" \
+            aquasec/trivy@sha256:086971aaf400beebd94e8300fd8ea623774419597169156cec56eec5b00dfb1e \
+            image --db-repository ghcr.io/aquasecurity/trivy-db:2 --timeout 3m \
+            --scanners vuln --no-progress --format json --input /input/belt-hub.tar.gz \
+            > "$RUNNER_TEMP/belt-security-scan.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: belt-security-scan-${{ github.sha }}
+          path: ${{ runner.temp }}/belt-security-scan.json
+          if-no-files-found: error
       - name: Build and stage the same adaptation against a synthetic next upstream revision
         run: |
           set -euo pipefail
