@@ -165,7 +165,8 @@ class HostPolicyTests(unittest.TestCase):
         self.assertEqual(hub.canonical_router_hub_update({"vps_host": "hub.example"})["vps_host"], "hub.example")
 
     def test_new_config_explicitly_defaults_to_manual(self):
-        payload = hub.build_openwrt_config_payload({"id": "new", "vps_host": "193.233.82.38"}, "https://hub.example")
+        payload = hub.build_openwrt_config_payload({"id": "new", "vps_host": "193.233.82.38",
+                                                     "vless_uuid": "3f5b0d7b-d52a-4f85-911c-71ff05195813"}, "https://hub.example")
         self.assertEqual(payload["vps_host_mode"], "manual")
 
     def test_auto_heartbeat_retains_central_host(self):
@@ -348,7 +349,8 @@ printf '%s' "$(uci_get hub_url '')"
         self.assertIn("host=193.233.82.38 wan=1 dns=9.9.9.9 iface=internet", result.stdout)
 
     def row(self):
-        return {"id": "test-router", "name": "test", "vps_host": "hub.example", "reverse_tag": "test-in"}
+        return {"id": "test-router", "name": "test", "vps_host": "hub.example", "reverse_tag": "test-in",
+                "vless_uuid": "3f5b0d7b-d52a-4f85-911c-71ff05195813"}
 
     def test_wan_routes_only_local_hub_and_dns_without_nft_marking(self):
         self.config(vps_host="193.233.82.38", hub_url="https://hub.example", vps_host_mode="manual")

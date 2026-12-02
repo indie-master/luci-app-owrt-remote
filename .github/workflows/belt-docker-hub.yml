@@ -54,6 +54,21 @@ jobs:
           python3 scripts/embed-hub-language.py --check
           python3 -m unittest tests.test_v126_tls_default tests.test_security_revision tests.test_reverse_firewall tests.test_xray_port_ownership tests.test_hub_update tests.test_hub_update_components tests.test_file_manager tests.test_mobile_api.MobileApiTests
           python3 -m unittest tests.test_belt_upgrade_command
+      - name: Exercise dependency preparation on BusyBox without stat or timeout
+        run: |
+          set -euo pipefail
+          busybox="$RUNNER_TEMP/minimal-busybox"
+          git init -q "$busybox"
+          git -C "$busybox" fetch --no-tags --depth=1 https://github.com/mirror/busybox.git 1a64f6a20aaf6ea4dbba68bbfa8cc1ab7e5c57c4
+          git -C "$busybox" checkout -q --detach FETCH_HEAD
+          (
+            cd "$busybox"
+            make allnoconfig >/dev/null
+            sed -i 's/^# CONFIG_ECHO is not set$/CONFIG_ECHO=y/' .config
+            make -j2 >/dev/null
+          )
+          OWRT_TEST_MINIMAL_BUSYBOX="$busybox/busybox" PYTHONPATH=tests:vps python3 -m unittest -v \
+            tests.test_file_manager.FileOperationTests.test_dependency_bootstrap_when_both_busybox_applets_are_absent
       - name: Build the reviewed source as a non-root HUB image
         run: |
           set -euo pipefail
@@ -76,6 +91,7 @@ jobs:
           git show "$BELT_SOURCE:docker/transport_profiles.py" > "$fixture/transport_profiles.py"
           git show "$BELT_SOURCE:docker/xray_releases.py" > "$fixture/xray_releases.py"
           git show "$BELT_SOURCE:docker/host_adapter.py" > "$fixture/host_adapter.py"
+          PYTHONPATH=tools python3 -c 'from pathlib import Path; import sys; from upgrade_belt_host_adapter import prepare; file = Path(sys.argv[1]); file.write_bytes(prepare(file.read_bytes()))' "$fixture/host_adapter.py"
           chmod 644 "$fixture"/*.py
           install -m 0644 tests/docker_belt_rehearsal.py "$fixture/rehearsal.py"
           extract_xray() {
@@ -120,5 +136,9 @@ jobs:
           docker cp "$busybox:/bin/busybox" "$RUNNER_TEMP/busybox"
           OWRT_TEST_BUSYBOX="$RUNNER_TEMP/busybox" PYTHONPATH=tests:vps python3 -m unittest \
             tests.test_file_manager.FileOperationTests.test_dependency_install_uses_busybox_without_a_timeout_command
+          mkdir "$RUNNER_TEMP/ash"
+          ln -s "$RUNNER_TEMP/busybox" "$RUNNER_TEMP/ash/sh"
+          PATH="$RUNNER_TEMP/ash:$PATH" PYTHONPATH=tests:vps python3 -m unittest \
+            tests.test_vps_host_heartbeat tests.test_xray_control tests.test_host_policy
           tests/run_belt_token_rollover.sh belt-bridge:ci owrt-v126-ci:"$(git rev-parse HEAD)" \
             "$RUNNER_TEMP/uci/uci" "$RUNNER_TEMP/busybox" belt-baseline:ci

@@ -59,6 +59,9 @@ class HubHttpFixture(unittest.TestCase):
             with self.app.conn() as conn:
                 row = hub.get_router(conn, (payload or {}).get('id', ''))
             headers['Authorization'] = 'Bearer ' + (hub.router_agent_token(row, self.app.agent_token) if row else 'invalid-test-router')
+            if row and path == '/api/heartbeat':
+                payload = dict(payload)
+                payload.setdefault('agent_identity', hub.router_agent_identity(row))
         raw = None
         if payload is not None:
             raw = json.dumps(payload).encode('utf-8')

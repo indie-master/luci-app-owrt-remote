@@ -52,7 +52,12 @@ if [ -n "$fm_need" ]; then
         fm_timeout() (
             fm_seconds=$1; shift
             setsid "$@" & fm_child=$!
-            ( sleep "$fm_seconds"; kill -TERM -- "-$fm_child" 2>/dev/null || true ) & fm_watch=$!
+            (
+                sleep "$fm_seconds" & fm_sleep=$!
+                trap 'kill "$fm_sleep" 2>/dev/null || true; wait "$fm_sleep" 2>/dev/null || true; exit 0' TERM
+                wait "$fm_sleep"
+                kill -TERM -- "-$fm_child" 2>/dev/null || true
+            ) & fm_watch=$!
             trap 'kill -TERM -- "-$fm_child" 2>/dev/null || true; wait "$fm_child" 2>/dev/null; exit 124' HUP INT TERM
             trap 'kill "$fm_watch" 2>/dev/null || true; wait "$fm_watch" 2>/dev/null || true' EXIT
             wait "$fm_child"

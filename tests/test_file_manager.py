@@ -175,6 +175,66 @@ busybox() { "$OWRT_TEST_BUSYBOX" "$@"; }
         self.assertEqual(fm.parse_output("info", result.stdout)["kind"], "directory")
         self.assertTrue((self.root / "ready").is_file())
 
+    @unittest.skipUnless(os.environ.get("OWRT_TEST_MINIMAL_BUSYBOX"), "uses a BusyBox built without stat and timeout")
+    def test_dependency_bootstrap_when_both_busybox_applets_are_absent(self):
+        busybox = os.environ["OWRT_TEST_MINIMAL_BUSYBOX"]
+        for applet in ("stat", "timeout"):
+            probe = subprocess.run([busybox, applet], capture_output=True)
+            self.assertEqual(probe.returncode, 127)
+            self.assertIn(b"applet not found", probe.stderr)
+        manager = self.root / "apk"
+        manager.write_text("""#!/bin/sh
+printf '%s\\n' "$*" >>"$FM_TEST_TRACE"
+case "$1" in
+update) [ "$FM_TEST_REPO" != down ] ;;
+add) [ "$*" = 'add coreutils-stat coreutils-timeout' ] && touch "$FM_TEST_READY" ;;
+*) exit 1 ;;
+esac
+""")
+        manager.chmod(0o755)
+        trace = self.root / "trace"
+        env = dict(self.env, OWRT_TEST_MINIMAL_BUSYBOX=busybox,
+                   FM_TEST_APK=str(manager), FM_TEST_TRACE=str(trace), FM_TEST_READY=str(self.root / "ready"))
+        prologue = b"""
+export PATH="$(dirname "$FM_TEST_APK"):$PATH"
+command() {
+  case "$1:$2" in
+    -v:timeout) return 1 ;;
+    -v:stat) [ -f "$FM_TEST_READY" ]; return $? ;;
+    -v:busybox|-v:apk) return 0 ;;
+    -v:*) /bin/sh -c 'command -v "$1"' -- "$2"; return $? ;;
+  esac
+  return 1
+}
+busybox() { "$OWRT_TEST_MINIMAL_BUSYBOX" "$@"; }
+df() { printf 'overlay 1 1 %s 0 /\\n' "$FM_TEST_FLASH"; }
+"""
+        packages = ("coreutils-stat", "coreutils-timeout")
+
+        def run(approved=False, expected=(), flash="40960", repo="up"):
+            result = subprocess.run([SH, "-s"], input=prologue + fm.script_for(
+                "info", remote_path(self.root), prepare=approved, packages=expected),
+                env=dict(env, FM_TEST_FLASH=flash, FM_TEST_REPO=repo), capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return fm.parse_output("info", result.stdout)
+
+        for approved, expected, flash, error in (
+                (False, (), "40960", "dependencies"),
+                (True, packages[:1], "40960", "dependencies"),
+                (True, packages, "1024", "dependency_resources")):
+            with self.assertRaises(fm.FileError) as rejected:
+                run(approved, expected, flash)
+            self.assertEqual(rejected.exception.code, error)
+            if error == "dependencies":
+                self.assertEqual(tuple(rejected.exception.packages), packages)
+            self.assertFalse(trace.exists())
+        with self.assertRaises(fm.FileError) as rejected:
+            run(True, packages, repo="down")
+        self.assertEqual(rejected.exception.code, "dependency_index")
+        self.assertEqual(trace.read_text().splitlines(), ["update"])
+        self.assertEqual(run(True, packages)["kind"], "directory")
+        self.assertEqual(trace.read_text().splitlines(), ["update", "update", "add coreutils-stat coreutils-timeout"])
+
     @unittest.skipIf(os.name=='nt','native Unix symlinks required')
     def test_symlink_read_resolves_target_and_delete_does_not_follow_it(self):
         target=self.root/'actual';target.mkdir();file=target/'config';file.write_bytes(b'text')

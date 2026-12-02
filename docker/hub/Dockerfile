@@ -5,7 +5,7 @@ LABEL org.router-orchestrator.hub-source-sha256=$HUB_SOURCE_SHA256 \
       org.opencontainers.image.revision=$HUB_GIT_SHA
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
     OWRT_REMOTE_STATE_DIR=/var/lib/owrt-remote OWRT_REMOTE_RUNTIME=docker \
-    OWRT_REMOTE_RESTART_XRAY_ON_WAN_RECONNECT=0
+    OWRT_REMOTE_RESTART_XRAY_ON_WAN_RECONNECT=0 OWRT_REMOTE_DOCKER_REVISION=$HUB_GIT_SHA
 WORKDIR /opt/owrt-remote
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       openssh-client openssl ca-certificates procps iproute2 curl \

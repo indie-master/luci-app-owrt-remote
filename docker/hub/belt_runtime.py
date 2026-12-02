@@ -155,6 +155,7 @@ def reverse_status(config, row):
     stream = ingress.get("streamSettings", {})
     return {
         "transport": transport,
+        "listener_host": ingress.get("listen"),
         "listener_port": ingress.get("port"),
         "listener_security": stream.get("security") or "none",
         "ws_path": stream.get("wsSettings", {}).get("path") if transport == "ws" else None,
@@ -202,7 +203,7 @@ def export_profile(config, row, public_url):
         if (origin.scheme != "https" or not origin.hostname or origin.username or origin.password
                 or (origin.port or 443) != port or status["ws_path"] != "/owrt-ws/"
                 or status["listener_security"] != "none"
-                or status["listener_port"] != 18444):
+                or status["listener_host"] != "127.0.0.1" or status["listener_port"] != 18444):
             raise ValueError("Публичный WSS не соответствует профилю Belt /owrt-ws/")
         sni, path = origin.hostname, status["ws_path"]
         stream = {"network": "ws", "security": "tls",

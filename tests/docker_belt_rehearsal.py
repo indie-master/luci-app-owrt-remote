@@ -272,11 +272,30 @@ def main():
         adapter_source.LIFECYCLE_LOCK = directory / "xray.lock"
         used_port = None
 
+        def fixture_docker(*args, timeout):
+            assert args == ("exec", adapter_source.XRAY_CONTAINER, "xray", "version")
+            return subprocess.run([XRAY, "version"], capture_output=True, text=True, timeout=timeout)
+
+        def fixture_restart(*, recovering):
+            assert recovering
+            children[0].terminate()
+            children[0].wait(timeout=5)
+            children[0] = process(resources, "xray-server-restarted", XRAY, "run", "-config", config_path)
+            return subprocess.CompletedProcess(args=[], returncode=0)
+
+        def fixture_wait_xray():
+            await_test(lambda: all(direct_reverse(row) for row in rows))
+            return True
+
+        adapter_source._container_state = lambda: children[0].poll() is None
+        adapter_source.active_xray = lambda: children[0].poll() is None
+        adapter_source.docker = fixture_docker
+        adapter_source.restart_docker_xray = fixture_restart
+        adapter_source.wait_xray = fixture_wait_xray
+
         class Adapter(adapter_source.Adapter):
             def handle(self, request):
                 OPERATIONS.append(request.get("op"))
-                if request.get("op") == "xray.status":
-                    return {"ok": True, "active": all(child.poll() is None for child in children)}
                 response = super().handle(request)
                 if request.get("op") == "xray.current" and used_port is not None:
                     response["config"]["inbounds"].append({"tag": "existing-listener", "port": used_port})
@@ -348,7 +367,8 @@ def main():
             OPERATIONS.clear()
             status = request("/api/router/wss/belt-xray", cookie=cookie)
             mapping = json.loads(status)
-            assert mapping["active"] and mapping["hold"] and mapping["version"] is None
+            assert mapping["active"] and mapping["hold"] and mapping["version"] == "26.10.21"
+            assert mapping["container_running"] is True
             assert mapping["assigned"]["transport"] == "ws"
             assert mapping["server"]["ssh_reverse_port"] == rows[0]["ssh_entry_port"]
             assert set(mapping["server"]["allowed_transports"]) == {"tcp", "ws"}
@@ -416,8 +436,25 @@ def main():
                 query = f"select {','.join(keys)} from routers where id=?"
                 assert db.execute(query, (row["id"],)).fetchone() == tuple(row[k] for k in keys)
         assert archive.exists() and config_path.read_bytes() == before_xray
+        with ExitStack() as restored:
+            app_process(restored, "restart-test-hub", HUB)
+            await_test(lambda: health(HUB))
+            pending = {"id": "pending-restart", "entry_port": 18141, "ssh_entry_port": 19141}
+            assert json.loads(request("/api/router", pending, cookie=cookie))["ok"]
+            request("/api/xray/restart", {"confirm": True}, cookie=cookie, status=409)
+            fixture_hold = adapter_source.HOLD.with_suffix(".fixture")
+            adapter_source.HOLD.rename(fixture_hold)
+            try:
+                request("/api/xray/restart", {"confirm": True}, cookie=delegated, status=403)
+                request("/api/xray/restart", {}, cookie=cookie, status=400)
+                pid = children[0].pid
+                assert json.loads(request("/api/xray/restart", {"confirm": True}, cookie=cookie))["ok"]
+                assert children[0].pid != pid and config_path.read_bytes() == before_xray
+                assert all(direct_reverse(row) for row in rows)
+            finally:
+                fixture_hold.rename(adapter_source.HOLD)
         assert all(child.poll() is None for child in children)
-    print("Belt to v126: backup, auth, scoped heartbeat, WSS/TCP reverse, adapter/HOLD and rollback PASS")
+    print("Belt to v126: backup, auth, scoped heartbeat, WSS/TCP reverse, adapter/version, restart recovery, HOLD and rollback PASS")
 
 
 if __name__ == "__main__":
