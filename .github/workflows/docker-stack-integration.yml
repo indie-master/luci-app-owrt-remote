@@ -73,7 +73,7 @@ jobs:
         run: |
           sudo systemctl status nginx router-orchestrator-host-adapter.service router-orchestrator-terminal.service --no-pager || true
           sudo docker ps -a || true
-          sudo namei -l /opt/router-orchestrator/installation/terminal/key /etc/ssh/ssh_host_ed25519_key.pub || true
+          sudo namei -l /opt/router-orchestrator/installation/terminal/key /opt/router-orchestrator/src/docker/host_adapter.py /etc/ssh/ssh_host_ed25519_key.pub || true
           sudo journalctl -u nginx -u router-orchestrator-terminal.service -n 40 --no-pager || true
   stack:
     runs-on: ubuntu-24.04

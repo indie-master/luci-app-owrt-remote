@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack, closing
+import errno
 import fcntl
 import getpass
 import http.client
@@ -343,11 +344,22 @@ def write_env(config, path=ENV):
     m.durable_write(path, "".join(f"{key}={value}\n" for key, value in config.items()))
 
 
+def clear_default_acl(path):
+    protected(path)
+    try:
+        os.removexattr(path, "system.posix_acl_default", follow_symlinks=False)
+    except OSError as exc:
+        if exc.errno not in (errno.ENODATA, errno.ENOTSUP):
+            raise
+
+
 def configure_sources(args, record):
     if not exists(SOURCE):
         pending = BASE / ".src-pending"
         if exists(pending):
             shutil.rmtree(protected(pending))
+        pending.mkdir(mode=0o700)
+        clear_default_acl(pending)
         run("git", "clone", "--no-hardlinks", "--no-checkout", m.ROOT, pending, timeout=180)
         run("git", "-C", pending, "checkout", "--detach", args.sha)
         run("git", "-C", pending, "remote", "set-url", "origin", SOURCE_URL)
@@ -356,6 +368,8 @@ def configure_sources(args, record):
     actual = run("git", "-C", SOURCE, "rev-parse", "HEAD").stdout.strip()
     m.require(actual == record["sha"], "Installed source differs from the installer record")
     m.require(not run("git", "-C", SOURCE, "status", "--porcelain").stdout.strip(), "Installed source has local edits")
+    for path in ("docker/manager.py", "docker/host_adapter.py", "docker/xray_watchdog.py"):
+        protected(SOURCE / path)
 
 
 def inspect_image(ref):
@@ -636,7 +650,9 @@ def install(args, record, tx):
         discovered = plan_ingress(args, config, reserve, prepare=True)
         if not record:
             BASE.mkdir(mode=0o755, exist_ok=True)
+            clear_default_acl(BASE)
             PRIVATE.mkdir(mode=0o700, exist_ok=True)
+            clear_default_acl(PRIVATE)
             record = {"phase": "preparing", "sha": args.sha, "host": args.host, "mode": args.mode}
             save(record)
         if discovered and discovered[-1]:
@@ -804,6 +820,18 @@ def update(args, record, tx):
     report(args)
 
 
+def recover_interrupted_ingress():
+    fd = os.open(LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        record = record_on_disk()
+        if record and record["phase"] == "preparing":
+            Transaction(PRIVATE / "nginx-journal.json", run).restore(uninstall=True)
+
+
 def main():
     m.require_root()
     os.umask(0o077)
@@ -811,6 +839,7 @@ def main():
         os.environ.pop(variable, None)
     os.environ["DEBIAN_FRONTEND"] = "noninteractive"
     if sys.argv[1:] == ["--terminal-sync"]:
+        recover_interrupted_ingress()
         terminal_sync()
         return
     parser = argparse.ArgumentParser(description=__doc__)

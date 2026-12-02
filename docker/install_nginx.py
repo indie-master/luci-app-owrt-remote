@@ -472,7 +472,11 @@ class Transaction:
             write_snapshot(Path(path), previous)
         self.run("nginx", "-t")
         if reload_needed:
-            self.run("systemctl", "reload", "nginx")
+            action = "reload"
+            rebooted = Path("/proc/sys/kernel/random/boot_id").read_text() != contents["boot"]
+            if rebooted and self.run("systemctl", "is-active", "nginx", check=False).returncode:
+                action = "start"
+            self.run("systemctl", action, "nginx")
         verify_probes(contents["legacy"])
         self.journal.unlink()
         sync_directory(self.journal.parent)
