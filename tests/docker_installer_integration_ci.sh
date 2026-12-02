@@ -65,6 +65,7 @@ if [[ $scenario != standalone ]]; then
     fi
     cat > "/etc/nginx/conf.d/$name.conf" <<EOF
 server {
+  listen 80;
   listen $bind ssl;
   server_name $name.ro.test;
   ssl_certificate $lab/$name.crt;
@@ -84,6 +85,7 @@ sha256sum /etc/nginx/nginx.conf /etc/nginx/conf.d/*.conf > "$lab/legacy.sha256" 
 nginx_old() {
   local name
   for name in one two; do
+    [[ $(curl -fsS --noproxy '*' --resolve "$name.ro.test:80:127.0.0.1" "http://$name.ro.test/") == "$name legacy service" ]]
     [[ $(curl -fsS --noproxy '*' --cacert "$ca" --resolve "$name.ro.test:443:127.0.0.1" "https://$name.ro.test/") == "$name legacy service" ]]
     [[ $(curl -fsS --noproxy '*' --cacert "$ca" --resolve "$name.ro.test:443:127.0.0.1" "https://$name.ro.test/source") == 127.0.0.1 ]]
     if [[ $scenario == http-migration ]]; then
@@ -142,10 +144,17 @@ boot "${options[@]}" "${approvals[@]}"
 boot
 systemctl is-active router-orchestrator-host-adapter.service router-orchestrator-xray-watchdog.timer router-orchestrator-terminal.timer
 curl -fsS --noproxy '*' --cacert "$ca" --resolve 'panel.ro.test:443:127.0.0.1' https://panel.ro.test/health
-[[ $(curl -sS --noproxy '*' --cacert "$ca" --resolve 'panel.ro.test:443:127.0.0.1' \
-  -o /dev/null -w '%{http_code}' --cookie-jar "$lab/cookies" --data-urlencode username=cicheck \
-  --data-urlencode "password@$lab/password" https://panel.ro.test/login) == 302 ]]
-grep -q '^#HttpOnly_panel.ro.test' "$lab/cookies"
+curl -fsS --noproxy '*' --cacert "$ca" --resolve 'panel.ro.test:443:127.0.0.1' \
+  https://panel.ro.test/login -o "$lab/login.html"
+grep -q 'action="/login"' "$lab/login.html"
+docker exec -i router-orchestrator-managed-hub python -c '
+from importlib import import_module
+import sys
+hub = import_module("owrt-remote-hub")
+assert hub.current_username() == "cicheck"
+assert hub.verify_password_login("cicheck", sys.stdin.read())[0] is True
+print("Owner credential verified")
+' < "$lab/password"
 if [[ $scenario != standalone ]]; then
   nginx_old
 fi

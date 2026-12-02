@@ -462,7 +462,7 @@ def prepare_terminal():
     if not user:
         m.require(not exists(TERMINAL_HOME), "Unexpected terminal home")
         run("useradd", "--create-home", "--home-dir", TERMINAL_HOME, "--shell", "/bin/bash",
-            "--comment", TERMINAL_MARK, TERMINAL_USER)
+            "--comment", TERMINAL_MARK, "-K", "CREATE_MAIL_SPOOL=no", TERMINAL_USER)
         user = account()
     m.require(user.pw_gecos == TERMINAL_MARK and user.pw_dir == str(TERMINAL_HOME)
               and user.pw_uid != 0, "Foreign terminal user")
@@ -701,10 +701,22 @@ def install(args, record, tx):
 def remove_terminal():
     user = account()
     if user:
-        observed = (TERMINAL / "ready").read_text().strip() if exists(TERMINAL / "ready") else str(user.pw_uid)
+        marker = TERMINAL / "ready"
+        observed = protected(marker).read_text().strip() if exists(marker) else str(user.pw_uid)
         m.require(user.pw_gecos == TERMINAL_MARK and user.pw_dir == str(TERMINAL_HOME) and
                   observed == str(user.pw_uid), "Foreign terminal user")
-        run("userdel", "--remove", TERMINAL_USER)
+        if not exists(marker):
+            protected(BASE)
+            if exists(TERMINAL_HOME):
+                m.require(TERMINAL_HOME.is_dir() and not TERMINAL_HOME.is_symlink() and
+                          TERMINAL_HOME.stat().st_uid in {0, user.pw_uid}, "Foreign terminal home")
+                os.chown(TERMINAL_HOME, 0, 0)
+                TERMINAL_HOME.chmod(0o755)
+            m.durable_write(marker, observed + "\n")
+        run("userdel", TERMINAL_USER)
+    if exists(TERMINAL_HOME):
+        m.require(exists(TERMINAL / "ready"), "Terminal home has no installer ownership record")
+        shutil.rmtree(protected(TERMINAL_HOME))
 
 
 def stack_record():
