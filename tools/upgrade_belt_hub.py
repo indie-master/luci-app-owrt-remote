@@ -157,11 +157,10 @@ def recreate(settings):
             "--force-recreate", "hub", show=True)
 
 
-def verify_roster(expected, *, allow_new=False):
+def verify_roster(expected):
     status = json.loads(run("docker", "exec", HUB, "python", BRIDGE_TOOL, "status"))
     proven = {row["id"] for row in status if row["confirmed_at"] or row["legacy_allowed"]}
-    require(expected <= proven and (allow_new or proven == expected),
-            "Running HUB did not verify the Belt credential roster")
+    require(proven == expected, "Running HUB did not verify the Belt credential roster")
 
 
 def verified_backup(checkpoint, state, images):
@@ -290,6 +289,7 @@ def upgrade(args):
             rollback(checkpoint, record, previous=not candidate_attempted)
         except (Exception, KeyboardInterrupt) as error:
             raise Stop(f"Automatic rollback could not be verified. Preserve live state and use {checkpoint}. {error}") from None
+        print("Automatic HUB rollback verified", file=sys.stderr, flush=True)
         raise
     print("v126 HUB ready. Offline routers retain their rostered shared token. Token changes are a separate step.")
 

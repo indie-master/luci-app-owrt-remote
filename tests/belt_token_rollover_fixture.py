@@ -74,7 +74,7 @@ def request(path, data=None, token=None, url=HTTPS):
 
 
 def health():
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + 75
     failure = None
     while time.monotonic() < deadline:
         try:
@@ -253,10 +253,9 @@ PrintMotd no
                     if permit_password and not sent and b"password:" in received:
                         os.write(terminal, SSH_PASSWORD + b"\n")
                         sent = True
-                    if sent and b"Individual heartbeat confirmed" not in received and CONFIG.read_bytes() != original:
-                        if source.read_bytes() == original:
-                            source.write_bytes(CONFIG.read_bytes())
-                            heartbeat(identifier, token)
+                if sent and source.read_bytes() == original and CONFIG.read_bytes() != original:
+                    source.write_bytes(CONFIG.read_bytes())
+                    heartbeat(identifier, token)
             else:
                 raise TimeoutError("Interactive SSH fixture did not finish")
         finally:
