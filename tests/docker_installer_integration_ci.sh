@@ -36,7 +36,7 @@ done
 mkdir "$lab/wrong-ca"
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=wrong-issuer \
   -keyout "$lab/wrong-ca/key" -out "$lab/wrong-ca/ca.crt" 2>/dev/null
-openssl rand -hex 24 > "$lab/password"
+openssl rand -hex 24 | tr -d '\n' > "$lab/password"
 port=443
 mode=$scenario
 if [[ $scenario == external-stream ]]; then
@@ -86,6 +86,9 @@ nginx_old() {
   for name in one two; do
     [[ $(curl -fsS --noproxy '*' --cacert "$ca" --resolve "$name.ro.test:443:127.0.0.1" "https://$name.ro.test/") == "$name legacy service" ]]
     [[ $(curl -fsS --noproxy '*' --cacert "$ca" --resolve "$name.ro.test:443:127.0.0.1" "https://$name.ro.test/source") == 127.0.0.1 ]]
+    if [[ $scenario == http-migration ]]; then
+      [[ $(curl -fsS --noproxy '*' --interface 127.0.0.2 --cacert "$ca" --resolve "$name.ro.test:443:127.0.0.1" "https://$name.ro.test/source") == 127.0.0.2 ]]
+    fi
   done
 }
 
@@ -139,6 +142,10 @@ boot "${options[@]}" "${approvals[@]}"
 boot
 systemctl is-active router-orchestrator-host-adapter.service router-orchestrator-xray-watchdog.timer router-orchestrator-terminal.timer
 curl -fsS --noproxy '*' --cacert "$ca" --resolve 'panel.ro.test:443:127.0.0.1' https://panel.ro.test/health
+[[ $(curl -sS --noproxy '*' --cacert "$ca" --resolve 'panel.ro.test:443:127.0.0.1' \
+  -o /dev/null -w '%{http_code}' --cookie-jar "$lab/cookies" --data-urlencode username=cicheck \
+  --data-urlencode "password@$lab/password" https://panel.ro.test/login) == 302 ]]
+grep -q '^#HttpOnly_panel.ro.test' "$lab/cookies"
 if [[ $scenario != standalone ]]; then
   nginx_old
 fi

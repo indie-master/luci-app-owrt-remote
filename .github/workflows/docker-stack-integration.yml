@@ -49,17 +49,19 @@ jobs:
           sudo chown root:root /opt
           sudo chmod go-w /opt
       - name: Verify the reviewed Compose version for the root operator
+        env:
+          RO_CI_INSTALL_COMPOSE: ${{ matrix.scenario == 'external-stream' && '5.8.1' || '2.39.4' }}
         run: |
           cd "$(mktemp -d)"
           asset=docker-compose-linux-x86_64
-          release="https://github.com/docker/compose/releases/download/v2.39.4"
+          release="https://github.com/docker/compose/releases/download/v$RO_CI_INSTALL_COMPOSE"
           curl --retry 3 --proto '=https' -fsSL "$release/$asset" -o "$asset"
           curl --retry 3 --proto '=https' -fsSL "$release/checksums.txt" -o checksums.txt
           awk -v asset="$asset" '$2 == asset || $2 == "*" asset {print $1 "  " asset; found++} END {exit found != 1}' checksums.txt > compose.sha256
           sha256sum --strict --check compose.sha256
           sudo install -D -m 0755 "$asset" /root/.docker/cli-plugins/docker-compose
           version="$(sudo docker compose version --short)"
-          test "${version#v}" = 2.39.4
+          test "${version#v}" = "$RO_CI_INSTALL_COMPOSE"
       - name: Install from the exact GitHub SHA and exercise ingress lifecycle
         env:
           RO_CI_SCENARIO: ${{ matrix.scenario }}

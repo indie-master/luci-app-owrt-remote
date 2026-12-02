@@ -219,18 +219,20 @@ def plan_changes(config, plan, auxiliary, reserve, migration_enabled, stream_mod
         for server, node in https:
             addr, *opts = map(literal, node.words[1:])
             require(addr in WILDCARD_443 and "ssl" in opts and
-                    set(opts) <= {"ssl", "http2", "default_server"},
+                    set(opts) <= {"ssl", "http2", "default_server", "ipv6only=on"} and
+                    ("ipv6only=on" not in opts or addr.startswith("[")),
                     f"Complex HTTPS listener in {node.path} requires a reviewed migration")
             group = grouped.setdefault((server.path, server.start), [])
             require(not config.inside(server, "real_ip_header") and not config.inside(server, "set_real_ip_from"),
                     "Existing virtual host real-IP policy requires a reviewed migration")
-            require(not group or set(group[0].words[2:]) == set(node.words[2:]),
+            require(not group or set(group[0].words[2:]) - {"ipv6only=on"} == set(opts) - {"ipv6only=on"},
                     "IPv4 and IPv6 HTTPS options differ")
             group.append(node)
         for group in grouped.values():
             for index, node in enumerate(group):
+                options = " ".join(option for option in node.words[2:] if option != "ipv6only=on")
                 text = "" if index else (
-                    f"listen 127.0.0.1:{backend_port} {' '.join(node.words[2:])} proxy_protocol;\n"
+                    f"listen 127.0.0.1:{backend_port} {options} proxy_protocol;\n"
                     "    set_real_ip_from 127.0.0.1;\n    real_ip_header proxy_protocol;"
                 )
                 add(node, text, replace=True)

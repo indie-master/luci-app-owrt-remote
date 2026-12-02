@@ -436,6 +436,8 @@ def prepare_terminal():
     key = TERMINAL / "key"
     if not exists(key):
         run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key)
+    # A default filesystem ACL can override ssh-keygen's umask.
+    protected(key).chmod(0o600)
     public = run("ssh-keygen", "-y", "-f", private_input(key)).stdout.strip()
     hostkey = protected(Path("/etc/ssh/ssh_host_ed25519_key.pub")).read_text().split()
     m.require(len(hostkey) >= 2 and hostkey[0] == "ssh-ed25519", "Invalid local SSH host key")
