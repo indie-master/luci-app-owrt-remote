@@ -59,6 +59,30 @@ def agent_source(source):
     return source
 
 
+def control_source(source):
+    # The stock host-control probe requires timeout, which the Netis image
+    # does not ship. Run the existing HTTPS heartbeat with its own deadline.
+    return replace(source,
+        "    timeout 12 /usr/sbin/owrt-remote heartbeat host-control-check >/dev/null 2>&1",
+        """    (
+        /usr/sbin/owrt-remote heartbeat host-control-check >/dev/null 2>&1 &
+        child=$!
+        ( sleep 12 &
+          timer=$!
+          trap 'kill "$timer" 2>/dev/null || true; exit 0' TERM
+          wait "$timer"
+          kill -TERM "$child" 2>/dev/null || true
+        ) &
+        guard=$!
+        trap 'kill -TERM "$child" "$guard" 2>/dev/null || true; wait "$child" "$guard" 2>/dev/null || true; exit 1' HUP INT TERM
+        rc=0
+        wait "$child" || rc=$?
+        kill "$guard" 2>/dev/null || true
+        wait "$guard" 2>/dev/null || true
+        exit "$rc"
+    )""")
+
+
 def inventory():
     spec = importlib.util.spec_from_file_location("router_inventory", ROOT / "scripts/router-update-manifest.py")
     module = importlib.util.module_from_spec(spec)
@@ -72,6 +96,12 @@ def sign(key, path):
 
 
 def build(output, key):
+    public = subprocess.check_output(["openssl", "pkey", "-in", str(key), "-pubout"])
+    kind = subprocess.check_output(["openssl", "pkey", "-pubin", "-noout", "-text_pub"], input=public)
+    if not kind.startswith(b"ED25519 Public-Key:"):
+        raise ValueError("Belt agent requires a separate Ed25519 key")
+    if public == (ROOT / "files/etc/owrt-remote/panel-update-public-key.pem").read_bytes().replace(b"\r\n", b"\n"):
+        raise ValueError("Upstream agent signing key is not valid for Belt")
     with tempfile.TemporaryDirectory(prefix=".belt-agent-", dir=output.parent) as temp:
         stage = Path(temp) / "bundle"
         stage.mkdir(mode=0o700)
@@ -80,6 +110,8 @@ def build(output, key):
             data = (ROOT / "files" / name).read_bytes()
             if name == "usr/sbin/owrt-remote":
                 data = agent_source(data.decode()).encode()
+            if name == "usr/lib/owrt-remote/control.sh":
+                data = control_source(data.decode()).encode()
             if name == "www/cgi-bin/owrt-remote":
                 data = b"\n".join(line for line in data.split(b"\n")
                                   if b'class="routerNavItem routerDonate"' not in line

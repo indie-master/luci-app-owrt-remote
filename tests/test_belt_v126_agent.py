@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import tempfile
 import unittest
 
 from tests import test_host_policy as shell
@@ -51,6 +50,24 @@ class SignedAgentTests(unittest.TestCase):
         self.assertEqual(upstream.read_bytes(), pin)
         self.assertEqual(logs.read_bytes(), b"old GLOBAL LOGS")
         self.preserved()
+
+    def test_pilot_without_new_profile_or_operator_approval_expires(self):
+        hooks = (ROOT / "scripts/belt-agent/pilot.sh").read_text()
+        script = hooks + r"""
+sleep() { :; }
+die() { echo "$1" >&2; exit 23; }
+pilot_check_heartbeat() { :; }
+digest() { printf checksum; }
+jsonfilter() { printf wrong; }
+uci_sha=checksum
+xray_sha=checksum
+xray_bin=fixture
+pilot_confirm
+"""
+        result = subprocess.run(["sh", "-s"], input=script, text=True, capture_output=True,
+                                env={**os.environ, "lock": str(self.device)}, timeout=10)
+        self.assertEqual(result.returncode, 23)
+        self.assertIn("restoring old agent", result.stderr)
 
     def test_signature_from_different_key_and_tampered_agent_are_rejected(self):
         trust = self.bundle()

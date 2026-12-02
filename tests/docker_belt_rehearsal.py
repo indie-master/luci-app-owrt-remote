@@ -274,12 +274,15 @@ def main():
         adapter_source.HOLD = STATE / ".xray-maintenance-hold"
         adapter_source.LIFECYCLE_LOCK = directory / "xray.lock"
         used_port = None
+        fail_candidate = False
 
         def fixture_docker(*args, timeout):
             assert args == ("exec", adapter_source.XRAY_CONTAINER, "xray", "version")
             return subprocess.run([XRAY, "version"], capture_output=True, text=True, timeout=timeout)
 
         def fixture_restart(*, recovering=False):
+            if fail_candidate and not recovering:
+                return subprocess.CompletedProcess(args=[], returncode=1)
             children[0].terminate()
             children[0].wait(timeout=5)
             children[0] = process(resources, "xray-server-restarted", XRAY, "run", "-config", config_path)
@@ -486,10 +489,14 @@ def main():
                 assert children[0].pid != pid and config_path.read_bytes() == before_xray
                 assert all(direct_reverse(row) for row in rows)
                 adapter.last_restart = 0  # Isolated fixture separates the two maintenance operations.
-                assert json.loads(request(enroll + "apply", {
-                    "confirm": True, "sha256": preview["sha256"],
-                    "candidate_sha256": preview["candidate_sha256"],
-                }, cookie=cookie, csrf=csrf))["ok"]
+                approval = {"confirm": True, "sha256": preview["sha256"],
+                            "candidate_sha256": preview["candidate_sha256"]}
+                fail_candidate = True
+                refusal = json.loads(request(enroll + "apply", approval, cookie=cookie, csrf=csrf, status=409))
+                assert "original config restored" in refusal["error"]
+                assert config_path.read_bytes() == before_xray and all(direct_reverse(row) for row in rows)
+                fail_candidate = False
+                assert json.loads(request(enroll + "apply", approval, cookie=cookie, csrf=csrf))["ok"]
                 with closing(sqlite3.connect(STATE / "hub.db")) as db:
                     db.row_factory = sqlite3.Row
                     enrolled = dict(db.execute("select * from routers where id=?", (pending["id"],)).fetchone())

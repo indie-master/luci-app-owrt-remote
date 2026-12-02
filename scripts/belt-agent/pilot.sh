@@ -6,7 +6,7 @@ pilot_xray_value() {
 pilot_preflight() {
     local tool host port transport uuid tag endpoint
     [ "$(id -u)" = 0 ] || die 'root required'
-    for tool in uci jsonfilter openssl curl sha256sum readlink tar nohup; do
+    for tool in uci ubus jsonfilter openssl curl sha256sum readlink tar nohup; do
         command -v "$tool" >/dev/null || die "required dependency missing: $tool"
     done
     grep -Eq "^DISTRIB_RELEASE='24\.10\.[0-9]+'$" /etc/openwrt_release || die 'expected OpenWrt 24.10'
@@ -115,6 +115,8 @@ pilot_confirm() {
     printf '%s\n' 'Проверьте LuCI и SSH через HUB, затем подтвердите по локальному SSH.'
     while [ "$count" -lt 36 ]; do
         if [ -f "$lock/approve" ] && pilot_check_heartbeat /usr/sbin/owrt-remote &&
+            [ "$(jsonfilter -i "$lock/heartbeat.json" -e '@.router.status.belt_applied_profile.network')" = ws ] &&
+            [ "$(jsonfilter -i "$lock/heartbeat.json" -e '@.router.status.belt_applied_profile.security')" = tls ] &&
             [ "$(digest /etc/config/owrtremote)" = "$uci_sha" ] &&
             [ "$(digest "$xray_bin")" = "$xray_sha" ]; then
             return 0
