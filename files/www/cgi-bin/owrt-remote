@@ -100,6 +100,28 @@ authorized() {
 	[ -n "$expected" ] && [ "$supplied" = "$expected" ]
 }
 
+core_csrf() {
+	printf 'owrt-remote-core:%s' "$(web_key)" | sha256sum | cut -d ' ' -f 1
+}
+
+core_enqueue() {
+	local token id scheme stamp random
+	[ "${REQUEST_METHOD:-GET}" = POST ] && [ -z "${QUERY_STRING:-}" ] || return 1
+	[ "${CONTENT_TYPE:-}" = application/x-www-form-urlencoded ] || return 1
+	case "${CONTENT_LENGTH:-}" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$CONTENT_LENGTH" -le 4096 ] || return 1
+	scheme=http
+	[ "${HTTPS:-}" != on ] || scheme=https
+	[ -z "${HTTP_ORIGIN:-}" ] || [ "$HTTP_ORIGIN" = "$scheme://${HTTP_HOST:-}" ] || return 1
+	token="$(core_csrf)" && [ "${#token}" = 64 ] && [ "$(param core_csrf)" = "$token" ] || return 1
+	[ "$(param core_confirm)" = yes ] || return 1
+	random="$(tr -d '-' </proc/sys/kernel/random/uuid)" &&
+		stamp="$(date +%s)" && id="$(printf '%012x7%s' "$stamp" "${random#?????????????}")" || return 1
+	"$AGENT" core-local-task submit "$id" "$(param core_action)" "$(param core_version)" \
+		"$(param core_channel)" "$(param core_digest)" &&
+		RESULT_BODY="$id"
+}
+
 uci_get() {
 	local key default value
 	key="$1"
@@ -477,6 +499,7 @@ EOF
 }
 
 render_page() {
+	local core_inventory
 	local key router_id router_name hub_url service_state service_tone xray_state xray_tone enabled_checked status_text
 	local vps_host_auto_checked wan_direct_checked transport_tcp_selected transport_ws_selected
 	vps_host_auto_checked=''; wan_direct_checked=''
@@ -599,6 +622,29 @@ form{margin:0}.formgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr
 EOF
 	metric "Сервис procd" "$service_state" "$service_tone"
 	metric "Xray туннель" "$xray_state" "$xray_tone"
+	core_inventory="$("$AGENT" core-inventory 2>/dev/null)" || core_inventory=''
+	if [ -n "$core_inventory" ]; then
+		printf '<details><summary>Xray Core Manager</summary><pre>%s</pre><pre>%s</pre>\n' \
+			"$(h "$core_inventory")" "$(h "$("$AGENT" core-local-task status 2>/dev/null)")"
+		printf '<details><summary>Каталог / Catalog</summary><pre>%s</pre></details>\n' \
+			"$(h "$("$AGENT" core-local-task catalog 2>/dev/null)")"
+		printf '<form method="post" action="owrt-remote"><input type="hidden" name="key" value="%s"><input type="hidden" name="core_csrf" value="%s">' \
+			"$(h "$(param key)")" "$(h "$(core_csrf)")"
+		cat <<'EOF'
+<label>Операция / Action <select name="core_action">
+<option value="catalog">Обновить каталог / Refresh catalog</option>
+<option value="prepare">Prepare</option><option value="activate">Activate</option>
+<option value="upgrade">Upgrade</option><option value="downgrade">Downgrade</option>
+<option value="restart">Restart</option><option value="rollback">Rollback</option><option value="recover">Recover</option>
+</select></label>
+<label>Xray <input name="core_version" placeholder="v26.10.21" maxlength="14"></label>
+<label>Канал / Channel <select name="core_channel"><option value="">—</option><option value="stable">Stable</option><option value="testing">Testing</option></select></label>
+<label>SHA-256 <input name="core_digest" maxlength="64"></label>
+<label><input type="checkbox" required name="core_confirm" value="yes"> Подтверждаю возможный разрыв LuCI/SSH / Confirm possible LuCI/SSH interruption</label>
+<button name="action" value="core_enqueue">Поставить в очередь / Queue</button>
+</form></details>
+EOF
+	fi
 	if [ -n "$hub_url" ]; then
 		metric_link "Hub URL" "$hub_url" "$hub_url"
 	else
@@ -889,6 +935,15 @@ fi
 
 if [ "${REQUEST_METHOD:-GET}" = "POST" ]; then
 	case "$action" in
+		core_enqueue)
+			RESULT_TITLE="Xray Core Manager"
+			if core_enqueue; then
+				RESULT_KIND="ok"
+			else
+				RESULT_KIND="error"
+				RESULT_BODY="Запрос отклонён / Request rejected"
+			fi
+			;;
 		save)
 			save_config
 			;;

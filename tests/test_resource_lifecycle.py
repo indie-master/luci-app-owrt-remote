@@ -260,6 +260,33 @@ class SQLiteLifecycleTests(unittest.TestCase):
         self.assertEqual(len(direct), 1)
 
 
+class UnifiedStagingBootstrapTests(unittest.TestCase):
+    def test_clean_unified_hub_does_not_create_default_password_or_hint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            with mock.patch.multiple(hub, STATE_DIR=state, AUTH_FILE=state / "hub-auth.json"), \
+                    mock.patch.object(hub, "unified_xray_enabled", return_value=True), \
+                    mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch.object(hub.secrets, "token_urlsafe", return_value="private-random-fixture"):
+                auth = hub.load_auth()
+                self.assertEqual(auth["username"], "admin")
+                self.assertEqual(auth, hub.load_auth())
+                self.assertFalse(hub.auth_password_matches(auth["password"], "admin"))
+                self.assertTrue(hub.auth_password_matches(auth["password"], "private-random-fixture"))
+                self.assertFalse((state / "hub-login.txt").exists())
+                self.assertNotIn("private-random-fixture", (state / "hub-auth.json").read_text())
+
+    def test_terminal_uses_private_runtime_credentials_in_unified_mode(self):
+        with mock.patch.object(hub, "DOCKER_RUNTIME", True):
+            handler = object.__new__(hub.Handler)
+            for enabled, path in ((True, "/run/roterm"), (False, "/opt/owrt-remote")):
+                with mock.patch.object(hub, "unified_xray_enabled", return_value=enabled):
+                    _, args = handler.vps_shell_args()
+                    self.assertIn(path + "/.host-terminal-key", args)
+                    self.assertIn("UserKnownHostsFile=" + path + "/.host-terminal-known", args)
+                    self.assertIn("StrictHostKeyChecking=yes", args)
+
+
 class OtherResourceTests(unittest.TestCase):
     def handler(self, data=b"", headers=None):
         handler = object.__new__(hub.Handler)

@@ -27,6 +27,13 @@ usage() {
 	cat <<'EOF'
 Использование:
   owrt-remote status
+  owrt-remote core-inventory
+  owrt-remote core activate|upgrade|downgrade --version vX.Y.Z [--channel stable|testing] --confirm
+  owrt-remote core rollback --version vX.Y.Z --confirm
+  owrt-remote core restart|recover --confirm
+  owrt-remote core status
+  owrt-remote core-stage catalog
+  owrt-remote core-stage prepare|validate|status --version vX.Y.Z [--channel stable|testing]
   owrt-remote doctor
   owrt-remote install-xray-tmp
   owrt-remote prepare-xray
@@ -372,8 +379,15 @@ active_ssh_session() {
 }
 
 xray_bin_path() {
+	if core_has_journal; then
+		(core_selection && core_runtime_bin "$selected")
+		return
+	fi
 	local configured candidate
 	configured="$(uci_get xray_bin /usr/bin/xray)"
+	# A content-addressed persistent executable is an explicit operator pin.
+	# Never select an unrelated RAM or system binary when that pin is missing.
+	case "$configured" in /etc/owrt-remote/xray-boot/xray-*) printf '%s' "$configured"; return;; esac
 	if [ -x "$configured" ]; then
 		printf '%s' "$configured"
 		return
@@ -504,35 +518,6 @@ install_package() {
 	die "не найден пакетный менеджер opkg или apk для установки $pkg"
 }
 
-ensure_xray_available() {
-	local configured candidate found
-	configured="$(uci_get xray_bin /usr/bin/xray)"
-	[ -x "$configured" ] && return 0
-
-	for candidate in /usr/bin/xray /usr/bin/xray-core /usr/local/bin/xray /opt/bin/xray /tmp/owrt-xray/xray /tmp/xray; do
-		if [ -x "$candidate" ]; then
-			found="$candidate"
-			break
-		fi
-	done
-
-	if [ -z "$found" ]; then
-		found="$(command -v xray 2>/dev/null || command -v xray-core 2>/dev/null || true)"
-	fi
-
-	if [ -n "$found" ] && [ -x "$found" ]; then
-		[ "$found" = "$configured" ] || {
-			uci set "$CONFIG.$SECTION.xray_bin=$found"
-			uci commit "$CONFIG"
-			log "Xray найден: $found"
-		}
-		return 0
-	fi
-
-	log "Xray не найден ($configured), ставлю временный Xray в /tmp..."
-	install_xray_tmp
-}
-
 service_enabled() {
 	/etc/init.d/owrt-remote enabled >/dev/null 2>&1
 }
@@ -603,7 +588,7 @@ xray_reverse_finalrules_required() {
 }
 
 render_client_config() (
-	local temp_dir rc xray_host out stdout router_id vps_host vps_port uuid ssh_uuid encryption flow reverse_tag ssh_reverse_tag admin_host admin_port ssh_host ssh_port xray_config xray_config_dir vps_transport vps_sni vps_ws_path stream_fields admin_rules ssh_rules
+	local temp_dir rc xray_host out stdout router_id vps_host vps_port uuid ssh_uuid encryption flow reverse_tag ssh_reverse_tag admin_host admin_port ssh_host ssh_port xray_config xray_config_dir vps_transport vps_sni vps_ws_path vps_xhttp_path vps_grpc_service vps_reality_public_key vps_reality_short_id stream_fields admin_rules ssh_rules
 	temp_dir=""
 	out=""
 	trap 'rm -f "$out"; [ -z "$temp_dir" ] || rmdir "$temp_dir" 2>/dev/null || true' EXIT
@@ -615,10 +600,14 @@ render_client_config() (
 	fi
 
 	router_id="$(safe_id "$(uci_get router_id main)")"
-	vps_host="$(uci_get vps_host '')"
-	vps_transport="$(uci_get vps_transport tcp)"
-	vps_sni="$(uci_get vps_sni "$vps_host")"
-	vps_ws_path="$(uci_get vps_ws_path /owrt-ws/)"
+	vps_host="${OWRT_REMOTE_CANDIDATE_HOST:-$(uci_get vps_host '')}"
+	vps_transport="${OWRT_REMOTE_CANDIDATE_TRANSPORT:-$(uci_get vps_transport tcp)}"
+	vps_sni="${OWRT_REMOTE_CANDIDATE_SNI:-$(uci_get vps_sni "$vps_host")}"
+	vps_ws_path="${OWRT_REMOTE_CANDIDATE_WS_PATH:-$(uci_get vps_ws_path /owrt-ws/)}"
+	vps_xhttp_path="${OWRT_REMOTE_CANDIDATE_XHTTP_PATH:-$(uci_get vps_xhttp_path /owrt-xhttp/)}"
+	vps_grpc_service="${OWRT_REMOTE_CANDIDATE_GRPC_SERVICE:-$(uci_get vps_grpc_service owrt_remote)}"
+	vps_reality_public_key="${OWRT_REMOTE_CANDIDATE_REALITY_PUBLIC_KEY:-$(uci_get vps_reality_public_key '')}"
+	vps_reality_short_id="${OWRT_REMOTE_CANDIDATE_REALITY_SHORT_ID:-$(uci_get vps_reality_short_id '')}"
 	local wan_sockopt wan_xray_device
 	wan_sockopt=''
 	if truthy "$(uci_get wan_direct 0)"; then
@@ -628,13 +617,13 @@ render_client_config() (
 		wan_xray_device="$(wan_device)" || die "выбранный WAN интерфейс отключился"
 		wan_sockopt=", \"sockopt\": {\"mark\": $((PODKOP_BYPASS_MARK)), \"interface\": \"$(json_escape "$wan_xray_device")\"}"
 	fi
-	vps_port="$(xray_port vps_port "$(uci_get vps_port 8443)")" || return 1
-	uuid="$(uci_get vless_uuid '')"
-	ssh_uuid="$(uci_get ssh_vless_uuid '')"
+	vps_port="$(xray_port vps_port "${OWRT_REMOTE_CANDIDATE_PORT:-$(uci_get vps_port 8443)}")" || return 1
+	uuid="${OWRT_REMOTE_CANDIDATE_UUID:-$(uci_get vless_uuid '')}"
+	ssh_uuid="${OWRT_REMOTE_CANDIDATE_SSH_UUID:-$(uci_get ssh_vless_uuid '')}"
 	encryption="$(uci_get vless_encryption none)"
 	flow="$(uci_get vless_flow '')"
-	reverse_tag="$(uci_get reverse_tag reverse-in)"
-	ssh_reverse_tag="$(uci_get ssh_reverse_tag "${reverse_tag}-ssh")"
+	reverse_tag="${OWRT_REMOTE_CANDIDATE_REVERSE_TAG:-$(uci_get reverse_tag reverse-in)}"
+	ssh_reverse_tag="${OWRT_REMOTE_CANDIDATE_SSH_REVERSE_TAG:-$(uci_get ssh_reverse_tag "${reverse_tag}-ssh")}"
 	admin_host="$(uci_get admin_host 127.0.0.1)"
 	admin_port="$(xray_port admin_port "$(uci_get admin_port 80)")" || return 1
 	ssh_host="$(uci_get ssh_host 127.0.0.1)"
@@ -657,16 +646,50 @@ render_client_config() (
 		fi
 	done
 	case "$vps_host" in *://*|*/*) die "vps_host должен содержать IP или домен без http(s):// и пути" ;; esac
-	case "$vps_transport" in tcp|ws) ;; *) die "vps_transport должен быть tcp или ws" ;; esac
+	case "$vps_transport" in tcp|tcp-tls|ws|reality-tcp|xhttp|grpc|reality-xhttp|reality-grpc) ;; *) die "vps_transport: неподдерживаемый транспорт" ;; esac
 	stream_fields='"network": "tcp", "security": "none"'
 	admin_rules=''
 	ssh_rules=''
-	if [ "$vps_transport" = ws ]; then
-		[ -n "$vps_sni" ] || die "WSS требует vps_sni"
+	if [ "$vps_transport" != tcp ]; then
+		[ -n "$vps_sni" ] || die "транспорт требует vps_sni"
 		case "$vps_sni" in *://*|*/*|*[!a-zA-Z0-9._-]*) die "Некорректный vps_sni" ;; esac
-		case "$vps_ws_path" in /*) ;; *) die "vps_ws_path должен начинаться с /" ;; esac
-		stream_fields="\"network\": \"ws\", \"security\": \"tls\", \"tlsSettings\": {\"serverName\": \"$(json_escape "$vps_sni")\", \"allowInsecure\": false, \"alpn\": [\"http/1.1\"]}, \"wsSettings\": {\"path\": \"$(json_escape "$vps_ws_path")\", \"host\": \"$(json_escape "$vps_sni")\"}"
 	fi
+	case "$vps_transport" in
+		tcp-tls)
+			stream_fields="\"network\": \"tcp\", \"security\": \"tls\", \"tlsSettings\": {\"serverName\": \"$(json_escape "$vps_sni")\", \"allowInsecure\": false}"
+			;;
+		ws)
+			case "$vps_ws_path" in /*) ;; *) die "vps_ws_path должен начинаться с /" ;; esac
+			case "$vps_ws_path" in *[!a-zA-Z0-9/._~-]*) die "Недопустимый vps_ws_path" ;; esac
+			stream_fields="\"network\": \"ws\", \"security\": \"tls\", \"tlsSettings\": {\"serverName\": \"$(json_escape "$vps_sni")\", \"allowInsecure\": false, \"alpn\": [\"http/1.1\"]}, \"wsSettings\": {\"path\": \"$(json_escape "$vps_ws_path")\", \"host\": \"$(json_escape "$vps_sni")\"}"
+			;;
+		reality-tcp|reality-xhttp|reality-grpc)
+			printf '%s\n' "$vps_reality_public_key" | LC_ALL=C grep -Eq '^[A-Za-z0-9_-]{43}$' || die "REALITY: некорректный публичный ключ"
+			printf '%s\n' "$vps_reality_short_id" | LC_ALL=C grep -Eq '^[0-9a-fA-F]{0,16}$' || die "REALITY: некорректный shortId"
+			[ $((${#vps_reality_short_id} % 2)) -eq 0 ] || die "REALITY: shortId должен иметь чётную длину"
+			stream_fields="\"network\": \"${vps_transport#reality-}\", \"security\": \"reality\", \"realitySettings\": {\"serverName\": \"$(json_escape "$vps_sni")\", \"fingerprint\": \"chrome\", \"publicKey\": \"$(json_escape "$vps_reality_public_key")\", \"shortId\": \"$(json_escape "$vps_reality_short_id")\"}"
+			case "$vps_transport" in
+				reality-xhttp)
+					case "$vps_xhttp_path" in /*) ;; *) die "XHTTP: path должен начинаться с /" ;; esac
+					case "$vps_xhttp_path" in *[!a-zA-Z0-9/._~-]*) die "XHTTP: недопустимый path" ;; esac
+					stream_fields="$stream_fields, \"xhttpSettings\": {\"path\": \"$(json_escape "$vps_xhttp_path")\", \"mode\": \"auto\"}"
+					;;
+				reality-grpc)
+					printf '%s\n' "$vps_grpc_service" | LC_ALL=C grep -Eq '^[A-Za-z0-9_-]{1,64}$' || die "gRPC: некорректное имя сервиса"
+					stream_fields="$stream_fields, \"grpcSettings\": {\"serviceName\": \"$(json_escape "$vps_grpc_service")\"}"
+					;;
+			esac
+			;;
+		xhttp)
+			case "$vps_xhttp_path" in /*) ;; *) die "XHTTP: path должен начинаться с /" ;; esac
+			case "$vps_xhttp_path" in *[!a-zA-Z0-9/._~-]*) die "XHTTP: недопустимый path" ;; esac
+			stream_fields="\"network\": \"xhttp\", \"security\": \"tls\", \"tlsSettings\": {\"serverName\": \"$(json_escape "$vps_sni")\", \"allowInsecure\": false}, \"xhttpSettings\": {\"path\": \"$(json_escape "$vps_xhttp_path")\", \"mode\": \"auto\"}"
+			;;
+		grpc)
+			printf '%s\n' "$vps_grpc_service" | LC_ALL=C grep -Eq '^[A-Za-z0-9_-]{1,64}$' || die "gRPC: некорректное имя сервиса"
+			stream_fields="\"network\": \"grpc\", \"security\": \"tls\", \"tlsSettings\": {\"serverName\": \"$(json_escape "$vps_sni")\", \"allowInsecure\": false, \"alpn\": [\"h2\"]}, \"grpcSettings\": {\"serviceName\": \"$(json_escape "$vps_grpc_service")\"}"
+			;;
+	esac
 	if xray_reverse_finalrules_required; then
 		# Modern Xray blocks reverse-originated Freedom requests by default.
 		# Scope access to the exact LuCI/SSH redirect ports, on both transports.
@@ -763,7 +786,7 @@ render_client_config() (
       }
     ]
   },
-  "remarks": "OpenWrt Remote client for $(json_escape "$router_id")"
+  "remarks": "$(json_escape "${OWRT_REMOTE_CANDIDATE_REF:-OpenWrt Remote client for $router_id}")"
 }
 EOF
 	rc=$?
@@ -775,39 +798,2823 @@ EOF
 		return
 	fi
 
+	if [ -r /etc/openwrt_release ]; then core_mutation_lock 5 || return 1; fi
+	core_pending && return 1
 	ensure_xray_available >&2 || return 1
 	validate_xray_config "$out" || return $?
 	mv -f "$out" "$xray_config" || return 1
 	printf '%s\n' "$xray_config"
 )
 
-run_xray() {
-	local enabled xray_bin xray_config
-	enabled="$(uci_get enabled 0)"
-	truthy "$enabled" || die "сервис выключен: включи option enabled '1'"
+# Validate candidate using installed router Xray without changing active UCI
+# or the currently active reverse tunnel.
+transport_preflight() (
+	umask 077
+	local directory candidate
+	directory="$(mktemp -d "${TMPDIR:-/tmp}/owrt-transport-candidate.XXXXXX")" || return 1
+	trap 'rm -f "$directory/config.json"; rmdir "$directory" 2>/dev/null || true' EXIT
+	trap 'exit 1' INT TERM
+	candidate="$directory/config.json"
+	render_client_config --stdout >"$candidate" || return $?
+	validate_xray_config "$candidate" || return $?
+	printf 'TRANSPORT PREFLIGHT: PASS (no UCI changes, no Xray restart)\n'
+)
 
-	ensure_xray_available
-	xray_bin="$(xray_bin_path)"
-	xray_config="$(render_client_config)" || die "не удалось создать конфигурацию Xray"
-	[ -n "$xray_config" ] && [ -s "$xray_config" ] || die "конфигурация Xray отсутствует или пуста"
-	[ -x "$xray_bin" ] || die "xray не найден или не исполняемый: $xray_bin"
 
-	if "$xray_bin" help 2>/dev/null | grep -q 'run'; then
-		exec "$xray_bin" run -config "$xray_config"
+# Time-boxed, isolated Xray shadow reverse. Never modifies active UCI/procd.
+pilot_dir=/etc/router-orchestrator/transport-pilot
+pilot_matches() {
+	case "$1" in ""|*[!0-9]*) return 1 ;; esac
+	[ -r "/proc/$1/cmdline" ] || return 1
+	tr "\000" "\n" <"/proc/$1/cmdline" | grep -Fxq -- "$pilot_dir/client.json"
+}
+pilot_stop() {
+	local pid
+	pid="$(cat "$pilot_dir/pid" 2>/dev/null || true)"
+	if pilot_matches "$pid"; then kill -TERM "$pid" 2>/dev/null || true; fi
+	rm -f "$pilot_dir/pid" "$pilot_dir/pending" "$pilot_dir/client.json"
+	rmdir "$pilot_dir" 2>/dev/null || true
+	printf 'TRANSPORT PILOT: STOPPED (primary unchanged)\n'
+}
+pilot_expire() {
+	# An earlier pilot's timer must never act on the current pilot or its files.
+	local pid started
+	pid="$1"
+	started="$2"
+	case "$started" in ""|*[!0-9]*) return 1 ;; esac
+	[ "$pid" = "$(cat "$pilot_dir/pid" 2>/dev/null)" ] || return 0
+	if pilot_matches "$pid" && [ "$started" = "$(xray_process_start "$pid")" ]; then
+		kill -TERM "$pid" 2>/dev/null || true
 	fi
-	exec "$xray_bin" -config "$xray_config"
+}
+pilot_status() {
+	local pid
+	pid="$(cat "$pilot_dir/pid" 2>/dev/null || true)"
+	if pilot_matches "$pid"; then
+		printf 'TRANSPORT PILOT: RUNNING (primary unchanged)\n'
+	else
+		printf 'TRANSPORT PILOT: INACTIVE\n'
+	fi
+}
+pilot_start() (
+	umask 077
+	local source="${1:-}"
+	if [ -z "$source" ]; then
+	[ -n "$OWRT_REMOTE_CANDIDATE_TRANSPORT" ] || die "candidate transport missing"
+	[ -n "$OWRT_REMOTE_CANDIDATE_REVERSE_TAG" ] || die "candidate reverse tag missing"
+	[ -n "$OWRT_REMOTE_CANDIDATE_SSH_REVERSE_TAG" ] || die "candidate SSH reverse tag missing"
+	[ "$OWRT_REMOTE_CANDIDATE_REVERSE_TAG" != "$OWRT_REMOTE_CANDIDATE_SSH_REVERSE_TAG" ] || die "duplicate pilot tags"
+	[ "$OWRT_REMOTE_CANDIDATE_REVERSE_TAG" != "$(uci_get reverse_tag reverse-in)" ] || die "pilot would reuse current admin reverse tag"
+	[ "$OWRT_REMOTE_CANDIDATE_SSH_REVERSE_TAG" != "$(uci_get ssh_reverse_tag reverse-in-ssh)" ] || die "pilot would reuse current SSH reverse tag"
+	fi
+	[ -r /proc/meminfo ] || die "pilot memory metrics missing"
+	awk '/^MemAvailable:/ { if ($2 < 65536) exit 1; found=1 } END { if (!found) exit 1 }' /proc/meminfo || die "pilot requires 64 MiB available"
+	[ ! -L "$pilot_dir" ] || die "unsafe pilot directory"
+	[ ! -e "$pilot_dir/pending" ] || die "pilot already running"
+	mkdir -p "$pilot_dir" || return 1
+	chmod 700 "$pilot_dir" || return 1
+	local xray candidate pid started
+	xray="$(xray_bin_path)"
+	candidate="$pilot_dir/client.json"
+	[ ! -e "$candidate" ] || die "stale pilot candidate exists"
+	if [ -n "$source" ]; then
+		cat "$source" >"$candidate" || { rm -f "$candidate"; return 1; }
+	else
+		render_client_config --stdout > "$candidate" || { rm -f "$candidate"; return 1; }
+	fi
+	chmod 600 "$candidate" || { rm -f "$candidate"; return 1; }
+	validate_xray_config "$candidate" || { rm -f "$candidate"; return 1; }
+	printf "pending\n" > "$pilot_dir/pending"
+	nohup "$xray" run -config "$candidate" </dev/null >/dev/null 2>&1 6>&- &
+	pid=$!
+	printf "%s\n" "$pid" > "$pilot_dir/pid"
+	started="$(xray_process_start "$pid")"
+	sleep 2
+	if ! pilot_matches "$pid"; then pilot_stop; die "pilot Xray failed to start"; fi
+	case "$started" in ""|*[!0-9]*) pilot_stop; die "pilot process identity unavailable" ;; esac
+	nohup sh -c 'sleep 180; exec /usr/sbin/owrt-remote transport-pilot-expire "$1" "$2"' \
+		transport-pilot "$pid" "$started" </dev/null >/dev/null 2>&1 6>&- &
+	printf 'TRANSPORT PILOT: STARTED (TTL=180s, primary unchanged)\n'
+)
+
+transport_dir=/etc/router-orchestrator/transport
+
+transport_store() (
+	umask 077
+	local source="$1" dest="$2" tmp
+	tmp="$(mktemp "$(dirname "$dest")/.owrt-profile.XXXXXX")" || return 1
+	trap 'rm -f "$tmp"' EXIT
+	cat "$source" >"$tmp" && sync && mv -f "$tmp" "$dest" && sync
+)
+
+transport_profile_target() {
+	local profile="$1" revision="$2" assignment="$3"
+	printf '%s:%s:%s\n' "$profile" "$revision" "$assignment" |
+		LC_ALL=C grep -Eq '^[A-Za-z0-9_-]{1,64}:[1-9][0-9]{0,14}:[0-9a-f]{64}$' || return 1
+	printf '{"profile_id":"%s","revision":%s,"assignment_id":"%s"}' "$profile" "$revision" "$assignment"
 }
 
+transport_assignment_target() {
+	local file="$1" base="@.profiles[$2]" profile revision assignment
+	profile="$(jsonfilter -i "$file" -e "$base.profile_id")" &&
+	revision="$(jsonfilter -i "$file" -e "$base.revision")" &&
+	assignment="$(jsonfilter -i "$file" -e "$base.assignment_id")" || return 1
+	transport_profile_target "$profile" "$revision" "$assignment"
+}
+
+transport_ref() {
+	local ref identity assignment
+	[ -s "$1" ] || { printf 'null'; return 0; }
+	ref="$(jsonfilter -i "$1" -e '@.remarks')" || return 1
+	case "$ref" in
+		'OpenWrt Remote client for '*) printf 'null' ;;
+		ro-profile:*)
+			ref="${ref#ro-profile:}"
+			ref="${ref%%|*}"
+			identity="$(jsonfilter -i "$1" -e '@.outbounds[2].settings.id')" || return 1
+			printf '%s\n' "$identity" | LC_ALL=C grep -Eq '^[0-9a-f-]{36}$' || return 1
+			assignment="$(printf 'ro-assignment:%s' "$identity" | sha256sum)" || return 1
+			transport_profile_target "${ref%:*}" "${ref#*:}" "${assignment%% *}"
+			;;
+		*) return 1 ;;
+	esac
+}
+
+transport_request() (
+	umask 077
+	local operation="$1" ref="${2:-}" url identity router payload response origin endpoint
+	url="$(uci_get hub_url '')"
+	identity="$(transport_active_identity)" || return 1
+	router="$(safe_id "$(uci_get router_id main)")"
+	origin="$(remote_url_origin "$url")" || return 1
+	case "$origin" in https://*) ;; *) return 1 ;; esac
+	[ -n "$identity" ] && command -v curl >/dev/null 2>&1 || return 1
+	payload="$(mktemp "${TMPDIR:-/tmp}/owrt-transport-request.XXXXXX")" || return 1
+	trap 'rm -f "$payload"' EXIT
+	case "$operation" in
+		offline-*)
+			printf '%s\n' "$ref" | LC_ALL=C grep -Eq '^[1-9][0-9]{9,10}-[0-9a-f]{32}$' || return 1
+			case "$operation" in
+				offline-authorize)
+					printf '{"id":"%s","operation":"authorize","trial":"%s","source":%s,"profile":%s}\n' \
+						"$router" "$ref" "$3" "$4" >"$payload" ;;
+				offline-commit|offline-rollback|offline-finish)
+					printf '{"id":"%s","operation":"%s","trial":"%s"}\n' \
+						"$router" "${operation#offline-}" "$ref" >"$payload" ;;
+				*) return 1 ;;
+			esac ;;
+		*)
+			if [ "$operation" = task ] && [ -n "$ref" ]; then
+				printf '{"id":"%s","task_id":"%s","target":%s,"succeeded":%s}\n' "$router" "$ref" "$3" "$4" >"$payload"
+			elif [ "$operation" = task ]; then
+				printf '{"id":"%s","protocol":2}\n' "$router" >"$payload"
+			elif [ "$operation" = activate ] && [ -n "${TRANSPORT_ACTIVATE_LATENCY_LIMIT:-}" ]; then
+				printf '{"id":"%s","profile":%s,"max_latency_ms":%s}\n' \
+					"$router" "$ref" "$TRANSPORT_ACTIVATE_LATENCY_LIMIT" >"$payload"
+			elif [ -n "$ref" ]; then
+				printf '{"id":"%s","profile":%s}\n' "$router" "$ref" >"$payload"
+			else
+				printf '{"id":"%s"}\n' "$router" >"$payload"
+			fi
+			;;
+	esac
+	case "$operation" in
+		health-check|offline-*) endpoint="$origin/api/transport-health/v1/check" ;;
+		*) endpoint="${url%/}/api/agent/transport-$operation" ;;
+	esac
+	response="$(post_json "$endpoint" "$identity" "$payload" 2>/dev/null)" || return 1
+	case "$(printf '%s' "$response" | jsonfilter -e '@.ok')" in
+		true) ;;
+		false) [ "$operation" = probe ] && [ "${TRANSPORT_SAMPLE_NEGATIVE:-}" = 1 ] || return 1 ;;
+		*) return 1 ;;
+	esac
+	printf '%s\n' "$response"
+)
+
+transport_render_assignment() (
+	local index="$1" source="${2:-}" base ref revision address first second remarks network security
+	case "$index" in 0|1|2) ;; *) return 1 ;; esac
+	if [ -z "$source" ]; then
+		source="$transport_work/assignments.json"
+		base="@.profiles[$index]"
+		first='.outbounds[0]'
+		second='.outbounds[1]'
+		ref="$(jsonfilter -i "$source" -e "$base.profile_id")"
+		revision="$(jsonfilter -i "$source" -e "$base.revision")"
+		OWRT_REMOTE_CANDIDATE_TRANSPORT="$(jsonfilter -i "$source" -e "$base.transport")"
+	else
+		base='@'
+		first='.outbounds[2]'
+		second='.outbounds[3]'
+		remarks="$(jsonfilter -i "$source" -e '@.remarks')" || return 1
+		case "$remarks" in ro-profile:*\|*) ;; *) return 1 ;; esac
+		address="${remarks##*|}"
+		remarks="${remarks#ro-profile:}"
+		remarks="${remarks%%|*}"
+		ref="${remarks%:*}"
+		revision="${remarks#*:}"
+		network="$(jsonfilter -i "$source" -e "@$first.streamSettings.network")" || return 1
+		security="$(jsonfilter -i "$source" -e "@$first.streamSettings.security")" || return 1
+		case "$security:$network" in
+			tls:tcp) OWRT_REMOTE_CANDIDATE_TRANSPORT=tcp-tls ;;
+			tls:ws|tls:xhttp|tls:grpc) OWRT_REMOTE_CANDIDATE_TRANSPORT="$network" ;;
+			reality:tcp|reality:xhttp|reality:grpc) OWRT_REMOTE_CANDIDATE_TRANSPORT="reality-$network" ;;
+			*) return 1 ;;
+		esac
+	fi
+	field() { jsonfilter -i "$source" -e "$base$1" 2>/dev/null; }
+	printf '%s:%s\n' "$ref" "$revision" | LC_ALL=C grep -Eq '^[A-Za-z0-9_-]{1,64}:[1-9][0-9]{0,14}$' || return 1
+	case "$OWRT_REMOTE_CANDIDATE_TRANSPORT" in
+		wss) OWRT_REMOTE_CANDIDATE_TRANSPORT=ws ;;
+		ws|tcp-tls|reality-tcp|xhttp|grpc|reality-xhttp|reality-grpc) ;;
+		*) return 1 ;;
+	esac
+	case "$OWRT_REMOTE_CANDIDATE_TRANSPORT" in
+		reality-*)
+			OWRT_REMOTE_CANDIDATE_REALITY_PUBLIC_KEY="$(field "$first.streamSettings.realitySettings.publicKey")"
+			OWRT_REMOTE_CANDIDATE_REALITY_SHORT_ID="$(field "$first.streamSettings.realitySettings.shortId")"
+			;;
+	esac
+	OWRT_REMOTE_CANDIDATE_SNI="$(field "$first.streamSettings.tlsSettings.serverName")"
+	[ -n "$OWRT_REMOTE_CANDIDATE_SNI" ] ||
+		OWRT_REMOTE_CANDIDATE_SNI="$(field "$first.streamSettings.realitySettings.serverName")"
+	OWRT_REMOTE_CANDIDATE_WS_PATH="$(field "$first.streamSettings.wsSettings.path")"
+	OWRT_REMOTE_CANDIDATE_XHTTP_PATH="$(field "$first.streamSettings.xhttpSettings.path")"
+	OWRT_REMOTE_CANDIDATE_GRPC_SERVICE="$(field "$first.streamSettings.grpcSettings.serviceName")"
+	OWRT_REMOTE_CANDIDATE_HOST="${address:-$(field "$first.settings.address")}"
+	OWRT_REMOTE_CANDIDATE_PORT="$(field "$first.settings.port")"
+	OWRT_REMOTE_CANDIDATE_UUID="$(field "$first.settings.id")"
+	OWRT_REMOTE_CANDIDATE_SSH_UUID="$(field "$second.settings.id")"
+	OWRT_REMOTE_CANDIDATE_REVERSE_TAG="$(field "$first.settings.reverse.tag")"
+	OWRT_REMOTE_CANDIDATE_SSH_REVERSE_TAG="$(field "$second.settings.reverse.tag")"
+	[ -n "$OWRT_REMOTE_CANDIDATE_HOST" ] && [ -n "$OWRT_REMOTE_CANDIDATE_SNI" ] &&
+	[ -n "$OWRT_REMOTE_CANDIDATE_PORT" ] && [ -n "$OWRT_REMOTE_CANDIDATE_UUID" ] &&
+	[ -n "$OWRT_REMOTE_CANDIDATE_SSH_UUID" ] && [ -n "$OWRT_REMOTE_CANDIDATE_REVERSE_TAG" ] &&
+	[ -n "$OWRT_REMOTE_CANDIDATE_SSH_REVERSE_TAG" ] || return 1
+	OWRT_REMOTE_CANDIDATE_REF="ro-profile:$ref:$revision|$OWRT_REMOTE_CANDIDATE_HOST"
+	render_client_config --stdout
+)
+
+transport_stage() {
+	local index="$1" expected="${2:-}" tmp="$transport_work/stage-new.json"
+	if [ "$index" = enrollment ]; then
+		render_client_config --stdout >"$tmp" || return 1
+	else
+		transport_render_assignment "$index" >"$tmp" || return 1
+	fi
+	[ -z "$expected" ] || [ "$(transport_ref "$tmp")" = "$expected" ] || return 1
+	validate_xray_config "$tmp" || return 1
+	if [ "$transport_stage_file" = "$transport_work/staged.json" ]; then
+		mv -f "$tmp" "$transport_stage_file"
+	else
+		transport_store "$tmp" "$transport_stage_file"
+	fi
+}
+
+# The cache is a single atomic snapshot. Its digest detects storage corruption.
+# Current authorization must come from an online verifier before using a snapshot.
+transport_cache_assignments() (
+	umask 077
+	local source="$transport_work/assignments.json" snapshot="$transport_work/cache.json"
+	local rendered="$transport_work/cache-rendered.json" profiles index expected actual digest
+	profiles="$(jsonfilter -i "$source" -e '@.profiles')" || return 1
+	case "$profiles" in \[*\]) ;; *) return 1 ;; esac
+	digest="$(sha256sum <"$source")" || return 1
+	{ printf '%s\n' "${digest%% *}" && cat "$source"; } >"$snapshot" || return 1
+	if transport_read_cached_assignments "$rendered" && cmp -s "$source" "$rendered"; then return 0; fi
+	# Invalidate an older assignment as soon as an authenticated replacement
+	# arrives, even if this core cannot use the replacement.
+	if [ -e "$transport_dir/assignments.snapshot" ]; then
+		: >"$rendered" && transport_store "$rendered" "$transport_dir/assignments.snapshot" || return 1
+	fi
+	for index in 0 1 2; do
+		jsonfilter -i "$source" -e "@.profiles[$index]" >/dev/null 2>&1 || break
+		expected="$(transport_assignment_target "$source" "$index")" &&
+			transport_render_assignment "$index" >"$rendered" &&
+			actual="$(transport_ref "$rendered")" &&
+			[ "$expected" = "$actual" ] &&
+			validate_xray_config "$rendered" >/dev/null 2>&1 || return 1
+	done
+	if jsonfilter -i "$source" -e '@.profiles[3]' >/dev/null 2>&1; then return 1; fi
+	transport_store "$snapshot" "$transport_dir/assignments.snapshot"
+)
+
+transport_read_cached_assignments() (
+	umask 077
+	local snapshot="$transport_dir/assignments.snapshot" output="$1" expected digest
+	[ -f "$snapshot" ] && [ ! -L "$snapshot" ] || return 1
+	{
+		read -r expected && cat >"$output"
+	} <"$snapshot" || return 1
+	digest="$(sha256sum <"$output")" || return 1
+	[ "$expected" = "${digest%% *}" ]
+)
+
+transport_wait() {
+	local operation="$1" ref="$2" attempts=0 response
+	while [ "$attempts" -lt 5 ]; do
+		response="$(transport_request "$operation" "$ref")" && { printf '%s\n' "$response"; return 0; }
+		attempts=$((attempts + 1))
+		sleep 2
+	done
+	return 1
+}
+
+transport_stop_pilot() {
+	local pid attempts=0
+	pid="$(cat "$pilot_dir/pid" 2>/dev/null || true)"
+	pilot_stop >/dev/null
+	while pilot_matches "$pid"; do
+		[ "$attempts" -lt 5 ] || return 1
+		attempts=$((attempts + 1))
+		sleep 1
+	done
+}
+
+transport_offline_journal() {
+	local file="$transport_work/offline-state.json"
+	printf '%s %s %s %s %s %s %s\n' "$trial" "$1" "$boot" "$deadline" "$source" "$target" "$reason" >"$file" &&
+		transport_store "$file" "$transport_dir/offline-journal"
+}
+
+transport_offline_receipt() {
+	local operation="$1" expected="$2" response
+	shift 2
+	response="$(transport_request "offline-$operation" "$trial" "$@")" &&
+		[ "$(printf '%s' "$response" | jsonfilter -e '@.trial')" = "$trial" ] &&
+		[ "$(printf '%s' "$response" | jsonfilter -e '@.state')" = "$expected" ]
+}
+
+transport_restart_instance() {
+	truthy "$(uci_get enabled 0)" || return 1
+	local services
+	services="$(ubus call service list '{"name":"owrt-remote"}' 2>/dev/null)" || return 1
+	[ "$(printf '%s' "$services" | jsonfilter -e '@["owrt-remote"].instances.heartbeat.running')" = true ] || return 1
+	if [ -n "$(printf '%s' "$services" | jsonfilter -e '@["owrt-remote"].instances.xray')" ]; then
+		core_procd stop || return 1
+	fi
+	core_procd start
+}
+
+transport_offline_recover() {
+	local journal="$transport_dir/offline-journal" trial phase boot deadline source target reason config
+	[ -e "$journal" ] || return 0
+	read -r trial phase boot deadline source target reason <"$journal" || return 1
+	case "$phase" in
+		committed)
+			transport_store "$transport_dir/offline-candidate.json" "$transport_dir/active.json" &&
+				transport_store "$transport_dir/offline-previous.json" "$transport_dir/last-good.json" &&
+				transport_offline_journal selected || return 1
+			printf '%s\n' "$reason" >"$transport_work/reason.json" &&
+				transport_store "$transport_work/reason.json" "$transport_dir/last-reason" || true
+			transport_history_record "$source" "$target" "$reason" activated none || log 'Transport: history write failed'
+			phase=selected
+			;;
+		admission|trial)
+			transport_offline_journal rolled_back || return 1
+			transport_history_record "$source" "$target" "$reason" failed pending || log 'Transport: history write failed'
+			phase=rolled_back
+			;;
+	esac
+	case "$phase" in
+		selected)
+			xray_running || wan_recover_xray transport
+			transport_offline_receipt finish finished || return 1
+			;;
+		rolled_back)
+			config="$(uci_get xray_config /etc/xray/owrt-remote-client.json)"
+			if [ "$(transport_ref "$config")" != "$source" ] || ! xray_running; then
+				transport_restart_instance || return 1
+			fi
+			transport_offline_receipt rollback rolled_back || return 1
+			transport_history_confirm_rollback || log 'Transport: history write failed'
+			;;
+		*) return 1 ;;
+	esac
+	rm -f "$journal" && sync && rm -f "$transport_dir/offline-candidate.json" "$transport_dir/offline-previous.json"
+}
+
+transport_offline_promote() {
+	local source="$1" target="$2" reason="$3" trial boot deadline attempt=0
+	local config="$transport_dir/active.json" candidate="$transport_dir/offline-candidate.json"
+	[ ! -e "$pilot_dir/pending" ] && ! core_other_transaction || return 1
+	if [ ! -s "$config" ]; then
+		config="$transport_work/offline-enrollment.json"
+		render_client_config --stdout >"$config" || return 1
+	fi
+	transport_store "$config" "$transport_dir/offline-previous.json" &&
+		transport_store "$transport_stage_file" "$candidate" || return 1
+	trial="$(date +%s)" || return 1
+	if [ "$trial" -le "${transport_trial_stamp:-0}" ]; then trial=$((transport_trial_stamp + 1)); fi
+	transport_trial_stamp="$trial"
+	trial="$trial-$(tr -d '-' </proc/sys/kernel/random/uuid)"
+	boot="$(core_boot_id)" && [ -n "$boot" ] || return 1
+	deadline=$(( $(core_now) + 60 ))
+	transport_offline_journal admission || return 1
+	if { transport_offline_receipt authorize authorized "$source" "$target" ||
+	     transport_offline_receipt authorize authorized "$source" "$target"; } &&
+	   transport_offline_journal trial && transport_restart_instance; then
+		while [ "$attempt" -lt 15 ] && [ "$(core_now)" -lt "$deadline" ]; do
+			config="$(uci_get xray_config /etc/xray/owrt-remote-client.json)"
+			if xray_running && [ "$(transport_ref "$config")" = "$target" ] &&
+			   transport_offline_receipt commit committed; then
+				transport_offline_journal committed || return 1
+				transport_offline_recover || log 'Transport: offline commit acknowledgement pending'
+				return 0
+			fi
+			attempt=$((attempt + 1))
+			sleep 2
+		done
+	fi
+	transport_offline_recover || log 'Transport: offline recovery acknowledgement pending'
+	return 1
+}
+
+transport_recover() {
+	local pending="$transport_dir/pending.json" previous current config
+	[ -s "$pending" ] || return 0
+	previous="$(transport_ref "$pending")" || return 1
+	current="$(transport_ref "$transport_dir/active.json")" || return 1
+	transport_stop_pilot || return 1
+	if [ "$current" != "$previous" ]; then
+		transport_store "$pending" "$transport_dir/active.json" || return 1
+	fi
+	config="$(uci_get xray_config /etc/xray/owrt-remote-client.json)"
+	if [ "$(transport_ref "$config")" != "$previous" ]; then
+		stop_xray >/dev/null || return 1
+	fi
+	if ! xray_running; then
+		wan_recover_xray transport || return 1
+	fi
+	send_heartbeat >/dev/null && transport_wait activate "$previous" >/dev/null || return 1
+	transport_history_confirm_rollback || log 'Transport: history write failed'
+	rm -f "$pending" && sync
+}
+
+transport_commit_promotion() {
+	local pending="$transport_dir/pending.json"
+	transport_store "$pending" "$transport_dir/last-good.json" &&
+		rm -f "$pending" && sync
+}
+
+# Store revision references only. Assignment IDs and client configuration stay private.
+transport_history_record() (
+	local source="$1" target="$2" reason="$3" result="$4" rollback="$5" now event
+	source="$(printf '%s' "$source" | sed 's/,"assignment_id":"[0-9a-f]*"//')"
+	target="$(printf '%s' "$target" | sed 's/,"assignment_id":"[0-9a-f]*"//')"
+	now="$(date +%s)" || return 1
+	event="$transport_work/history.json"
+	{
+		transport_history_recent | tail -n 31
+		printf '{"time":%s,"source":%s,"target":%s,"reason":"%s","result":"%s","rollback":"%s"}\n' \
+			"$now" "$source" "$target" "$reason" "$result" "$rollback"
+	} >"$event" && transport_store "$event" "$transport_dir/history"
+)
+
+transport_history_recent() {
+	[ -s "$transport_dir/history" ] || return 0
+	local now
+	now="$(date +%s)" || return 1
+	awk -F '[,:]' -v cutoff="$((now - 43200))" -v future="$((now + 60))" \
+		'$2 >= cutoff && $2 <= future' "$transport_dir/history"
+}
+
+transport_history_confirm_rollback() {
+	local history="$transport_dir/history" scratch="$transport_work/history.json"
+	[ -s "$history" ] || return 0
+	case "$(tail -n 1 "$history")" in *'"rollback":"pending"}') ;; *) return 0 ;; esac
+	transport_history_recent | sed '$s/"rollback":"pending"/"rollback":"restored"/' >"$scratch" &&
+		transport_store "$scratch" "$history"
+}
+
+transport_verify_activation() {
+	local response latency
+	response="$(TRANSPORT_ACTIVATE_LATENCY_LIMIT="${TRANSPORT_LATENCY_LIMIT:-}" transport_wait activate "$1")" ||
+		return 1
+	[ -n "${TRANSPORT_LATENCY_LIMIT:-}" ] || return 0
+	latency="$(printf '%s' "$response" | jsonfilter -e '@.latency_ms')"
+	case "$latency" in ''|*[!0-9]*) return 1 ;; esac
+	[ "${#latency}" -le 8 ] && [ "$latency" -lt "$TRANSPORT_LATENCY_LIMIT" ]
+}
+
+transport_promote() {
+	local candidate="$transport_stage_file" active="$transport_dir/active.json" previous="$transport_work/previous.json"
+	local pending="$transport_dir/pending.json" current ref response latency rollback=restored reason="${1:-manual}"
+	[ -s "$candidate" ] || return 1
+	ref="$(transport_ref "$candidate")" && current="$(transport_ref "$active")" || return 1
+	[ "$ref" != "$current" ] || return 0
+	send_heartbeat >/dev/null || return 1
+	if [ -s "$active" ]; then
+		cat "$active" >"$previous" || return 1
+	else
+		render_client_config --stdout >"$previous" || return 1
+	fi
+	transport_stop_pilot && pilot_start "$candidate" >/dev/null || return 1
+	if ! response="$(transport_wait probe "$ref")"; then
+		transport_stop_pilot
+		transport_history_record "$current" "$ref" "$reason" failed none || log 'Transport: history write failed'
+		return 1
+	fi
+	latency="$(printf '%s' "$response" | jsonfilter -e '@.latency_ms')"
+	case "$latency" in ''|*[!0-9]*) transport_stop_pilot; return 1 ;; esac
+	if [ "${#latency}" -gt 8 ] ||
+	   { [ -n "${TRANSPORT_LATENCY_LIMIT:-}" ] && [ "$latency" -ge "$TRANSPORT_LATENCY_LIMIT" ]; }; then
+		transport_stop_pilot
+		transport_history_record "$current" "$ref" "$reason" failed none || log 'Transport: history write failed'
+		return 1
+	fi
+	if ! transport_store /proc/sys/kernel/random/boot_id "$transport_dir/trial-boot" ||
+	   ! transport_store "$previous" "$pending"; then
+		transport_stop_pilot
+		return 1
+	fi
+	if transport_store "$candidate" "$active" && transport_stop_pilot &&
+	   stop_xray >/dev/null && send_heartbeat >/dev/null && transport_verify_activation "$ref" &&
+	   transport_commit_promotion; then
+		if printf '%s\n' "$reason" >"$transport_work/reason.json"; then
+			transport_store "$transport_work/reason.json" "$transport_dir/last-reason" || true
+		fi
+		transport_history_record "$current" "$ref" "$reason" activated none || log 'Transport: history write failed'
+		log "Transport: verified profile activated; reason=$reason"
+		return 0
+	fi
+	if ! transport_recover; then
+		rollback=pending
+		log 'Transport: recovery remains pending'
+	fi
+	transport_history_record "$current" "$ref" "$reason" failed "$rollback" || log 'Transport: history write failed'
+	return 1
+}
+
+transport_manager() (
+	umask 077
+	local operation="$1" index="${2:-0}" ref active transport_stage_file transport_work transport_trial_stamp=0 TRANSPORT_LATENCY_LIMIT=''
+	command -v jsonfilter >/dev/null 2>&1 || return 1
+	[ ! -L "$transport_dir" ] || return 1
+	mkdir -p "$transport_dir" && chmod 700 "$transport_dir" || return 1
+	xray_bootstrap_lock transport || return 1
+	transport_work=''
+	trap '[ -z "$transport_work" ] || { rm -f "$transport_work/"*.json; rmdir "$transport_work"; }; xray_bootstrap_unlock' EXIT
+	trap 'exit 1' INT TERM
+	core_pending && return 1
+	transport_work="$(mktemp -d "$(xray_runtime_dir)/transport.XXXXXX")" || return 1
+	transport_stage_file="$transport_dir/staged.json"
+	if [ -e "$transport_dir/offline-journal" ]; then
+		transport_offline_recover || return 1
+	fi
+	if [ "$operation" = run-task ]; then
+		transport_run_task
+		return
+	fi
+	[ ! -e "$transport_dir/task-journal" ] || return 1
+	transport_recover || return 1
+	case "$operation" in
+		stage)
+			transport_request profiles >"$transport_work/assignments.json" && transport_stage "$index" || return 1
+			;;
+	esac
+	case "$operation" in
+		stage) ;;
+		probe)
+			ref="$(transport_ref "$transport_dir/staged.json")" &&
+			active="$(transport_ref "$transport_dir/active.json")" || return 1
+			send_heartbeat >/dev/null || return 1
+			if [ "$ref" != "$active" ]; then
+				transport_stop_pilot && pilot_start "$transport_dir/staged.json" >/dev/null || return 1
+			fi
+			transport_wait probe "$ref" && transport_stop_pilot
+			;;
+		activate) transport_promote ;;
+		rollback)
+			[ -s "$transport_dir/last-good.json" ] &&
+			transport_store "$transport_dir/last-good.json" "$transport_dir/staged.json" &&
+			transport_promote rollback
+			;;
+		recover) ;;
+		tick)
+			transport_stage_file="$transport_work/staged.json"
+			transport_tick
+			;;
+	esac
+)
+
+# Runs under the same lock as manual operations and autonomous fallback.
+transport_run_task() {
+	local response task action slot target state confirmed=false journal="$transport_dir/task-journal"
+	local scratch="$transport_work/task.json" profile revision assignment
+	if [ -e "$journal" ]; then
+		read -r task action slot target state <"$journal" || return 1
+		if [ "$state" = started ]; then
+			transport_stop_pilot || return 1
+			# The target may already be serving both channels after a lost
+			# activation response or an exit before the local commit.
+			case "$action" in
+				activate|rollback)
+					if [ -s "$transport_dir/pending.json" ] &&
+					   [ "$(transport_ref "$transport_dir/active.json")" = "$target" ] &&
+					   [ "$(transport_ref "$(uci_get xray_config /etc/xray/owrt-remote-client.json)")" = "$target" ] &&
+					   xray_running && send_heartbeat >/dev/null &&
+					   transport_wait activate "$target" >/dev/null; then
+						transport_commit_promotion || return 1
+						confirmed=true
+					fi
+					;;
+			esac
+			transport_recover || return 1
+			state=false
+			case "$action" in
+				stage)
+					if [ -s "$transport_stage_file" ] &&
+					   [ "$(transport_ref "$transport_stage_file")" = "$target" ]; then state=true; fi
+					;;
+				activate|rollback)
+					if [ "$(transport_ref "$transport_dir/active.json")" = "$target" ] &&
+					   [ ! -e "$transport_dir/pending.json" ]; then
+						if [ "$confirmed" != true ]; then
+							send_heartbeat >/dev/null && transport_wait activate "$target" >/dev/null || return 1
+						fi
+						state=true
+					fi
+					;;
+			esac
+		fi
+	else
+		response="$(transport_request task)" || return 1
+		task="$(printf '%s' "$response" | jsonfilter -e '@.task.task_id')"
+		[ -n "$task" ] || return 0
+		action="$(printf '%s' "$response" | jsonfilter -e '@.task.action')"
+		slot="$(printf '%s' "$response" | jsonfilter -e '@.task.slot')"
+		profile="$(printf '%s' "$response" | jsonfilter -e '@.task.target.profile_id')"
+		revision="$(printf '%s' "$response" | jsonfilter -e '@.task.target.revision')"
+		assignment="$(printf '%s' "$response" | jsonfilter -e '@.task.target.assignment_id')"
+		if [ -z "$profile$revision$assignment" ] && [ "$slot" = enrollment ]; then
+			target=null
+		else
+			target="$(transport_profile_target "$profile" "$revision" "$assignment")" || return 1
+		fi
+		printf '%s\n' "$task" | LC_ALL=C grep -Eq '^[0-9a-f]{32}$' || return 1
+		case "$slot" in 0|1|2|enrollment) ;; *) return 1 ;; esac
+		case "$action" in stage|probe|activate|rollback) ;; *) return 1 ;; esac
+		transport_recover || return 1
+		printf '%s %s %s %s started\n' "$task" "$action" "$slot" "$target" >"$scratch" &&
+			transport_store "$scratch" "$journal" || return 1
+		state=false
+		transport_execute_task "$action" "$slot" "$target" >/dev/null 2>&1 && state=true
+	fi
+	printf '%s\n' "$task" | LC_ALL=C grep -Eq '^[0-9a-f]{32}$' || return 1
+	case "$state" in true|false) ;; *) return 1 ;; esac
+	printf '%s %s %s %s %s\n' "$task" "$action" "$slot" "$target" "$state" >"$scratch" &&
+		transport_store "$scratch" "$journal" || return 1
+	transport_stop_pilot && transport_recover || return 1
+	transport_request task "$task" "$target" "$state" >/dev/null || return 1
+	rm -f "$journal" && sync
+}
+
+transport_execute_task() {
+	local action="$1" slot="$2" target="$3"
+	if [ "$action" = rollback ]; then
+		[ -s "$transport_dir/last-good.json" ] &&
+			[ "$(transport_ref "$transport_dir/last-good.json")" = "$target" ] || return 1
+		if [ "$target" != null ]; then
+			transport_request profiles >"$transport_work/assignments.json" || return 1
+			local index current
+			for index in 0 1 2; do
+				current="$(transport_assignment_target "$transport_work/assignments.json" "$index")" || continue
+				[ "$current" != "$target" ] || break
+			done
+			[ "$current" = "$target" ] || return 1
+		fi
+		transport_store "$transport_dir/last-good.json" "$transport_stage_file" || return 1
+	else
+		if [ "$slot" != enrollment ]; then
+			transport_request profiles >"$transport_work/assignments.json" &&
+				[ "$(transport_assignment_target "$transport_work/assignments.json" "$slot")" = "$target" ] || return 1
+		fi
+		transport_stage "$slot" "$target" || return 1
+	fi
+	case "$action" in
+		stage) ;;
+		probe)
+			send_heartbeat >/dev/null || return 1
+			if [ "$(transport_ref "$transport_dir/active.json")" != "$target" ]; then
+				transport_stop_pilot && pilot_start "$transport_stage_file" >/dev/null || return 1
+			fi
+			transport_wait probe "$target" >/dev/null
+			;;
+		activate|rollback)
+			if [ "$(transport_ref "$transport_dir/active.json")" = "$target" ]; then
+				send_heartbeat >/dev/null && transport_wait activate "$target" >/dev/null
+			else
+				transport_promote "$action"
+			fi
+			;;
+	esac
+}
+
+transport_policy_apply() (
+	local response="$1" scratch="$2" key value enabled
+	enabled="$(jsonfilter -i "$response" -e '@.transport_policy.enabled' 2>/dev/null)"
+	case "$enabled" in true|false) ;; '') return 0 ;; *) return 1 ;; esac
+	printf '{"enabled":%s' "$enabled" >"$scratch" || return 1
+	for key in loss_seconds critical_latency_ms failed_percent primary_stable_seconds cooldown_seconds heartbeat_seconds; do
+		value="$(jsonfilter -i "$response" -e "@.transport_policy.$key")" || return 1
+		[ "$value" = "$(transport_policy_number "$key" "$value")" ] || return 1
+		printf ',"%s":%s' "$key" "$value" >>"$scratch" || return 1
+	done
+	printf '}\n' >>"$scratch" || return 1
+	cmp -s "$scratch" "$transport_dir/policy.json" && return 0
+	[ ! -L "$transport_dir" ] || return 1
+	mkdir -p "$transport_dir" && chmod 700 "$transport_dir" &&
+		transport_store "$scratch" "$transport_dir/policy.json"
+)
+
+transport_policy_number() {
+	local key="$1" value="$2" min max
+	case "$key" in
+		loss_seconds|cooldown_seconds) min=10; max=900 ;;
+		critical_latency_ms) min=100; max=10000 ;;
+		failed_percent) min=25; max=100 ;;
+		primary_stable_seconds) min=30; max=900 ;;
+		heartbeat_seconds) min=10; max=99999 ;;
+		*) return 1 ;;
+	esac
+	case "$value" in ''|0*|*[!0-9]*) return 1 ;; esac
+	[ "${#value}" -le 5 ] && [ "$value" -ge "$min" ] && [ "$value" -le "$max" ] || return 1
+	printf '%s' "$value"
+}
+
+transport_threshold() {
+	local value
+	if [ -s "$transport_dir/policy.json" ]; then
+		value="$(jsonfilter -i "$transport_dir/policy.json" -e "@.$1" 2>/dev/null)"
+		transport_policy_number "$1" "$value" && return 0
+	fi
+	value="$(safe_num "$(uci_get "transport_$1" "$2")" "$2")"
+	value="$(printf '%s' "$value" | sed 's/^0*//')"
+	[ -n "$value" ] && [ "${#value}" -le 5 ] || value="$2"
+	[ "$value" -ge "$3" ] && [ "$value" -le "$4" ] || value="$2"
+	printf '%s' "$value"
+}
+
+transport_fallback_enabled() {
+	if [ -s "$transport_dir/policy.json" ]; then
+		[ "$(jsonfilter -i "$transport_dir/policy.json" -e '@.enabled' 2>/dev/null)" = true ]
+	else
+		truthy "$(uci_get transport_fallback_enabled 0)"
+	fi
+}
+
+transport_heartbeat_interval() {
+	local interval
+	if [ -s "$transport_dir/policy.json" ]; then
+		interval="$(jsonfilter -i "$transport_dir/policy.json" -e '@.heartbeat_seconds' 2>/dev/null)"
+		transport_policy_number heartbeat_seconds "$interval" && return 0
+	fi
+	interval="$(safe_num "$(uci_get heartbeat_interval 30)" 30 | sed 's/^0*//')"
+	[ -n "$interval" ] && [ "${#interval}" -le 5 ] || interval=30
+	[ "$interval" -ge 10 ] || interval=10
+	printf '%s' "$interval"
+}
+
+transport_health_report() {
+	local enabled=false reason interval
+	transport_fallback_enabled && enabled=true
+	reason="$(cat "$transport_dir/last-reason" 2>/dev/null)"
+	case "$reason" in
+		manual|activate|rollback|loss|checks|latency|enrollment|primary_return) ;;
+		*) reason='' ;;
+	esac
+	interval="$(transport_heartbeat_interval)"
+	printf '{"enabled":%s,"reason":"%s","loss_seconds":%s,"critical_latency_ms":%s,"failed_percent":%s,"primary_stable_seconds":%s,"cooldown_seconds":%s,"heartbeat_seconds":%s}' \
+		"$enabled" "$reason" "$(transport_threshold loss_seconds 60 10 900)" \
+		"$(transport_threshold critical_latency_ms 1500 100 10000)" "$(transport_threshold failed_percent 50 25 100)" \
+		"$(transport_threshold primary_stable_seconds 180 30 900)" "$(transport_threshold cooldown_seconds 120 10 900)" "$interval"
+}
+
+transport_offline_check() {
+	local active="$1" response index ref
+	transport_read_cached_assignments "$transport_work/assignments.json" || return 1
+	if [ "$active" != null ]; then
+		for index in 0 1 2; do
+			ref="$(transport_assignment_target "$transport_work/assignments.json" "$index")" || return 1
+			[ "$ref" != "$active" ] || break
+		done
+		[ "$ref" = "$active" ] || return 1
+	fi
+	response="$(transport_request health-check "$active")" || return 1
+	case "$(printf '%s' "$response" | jsonfilter -e '@.reachable')" in
+		true|false) printf '%s\n' "$response" ;;
+		*) return 1 ;;
+	esac
+}
+
+transport_tick() {
+	local runtime now active primary ref response latency samples bit failures last_ok changed stable stable_ref
+	local loss critical failed stable_for cooldown index reason stable_sample=0 heartbeat_seconds primary_latency retried=0 offline=0 field=ok
+	runtime="$(xray_runtime_dir)/transport-health"
+	now="$(awk '{print int($1)}' /proc/uptime)"
+	case "$now" in ''|*[!0-9]*) return 1 ;; esac
+	last_ok="$now"; changed=0; samples=1111; stable=0; stable_ref=none
+	[ ! -s "$runtime" ] || read -r last_ok changed samples stable stable_ref stable_sample retried <"$runtime"
+	loss="$(transport_threshold loss_seconds 60 10 900)"
+	critical="$(transport_threshold critical_latency_ms 1500 100 10000)"
+	failed="$(transport_threshold failed_percent 50 25 100)"
+	stable_for="$(transport_threshold primary_stable_seconds 180 30 900)"
+	cooldown="$(transport_threshold cooldown_seconds 120 10 900)"
+	heartbeat_seconds="$(transport_heartbeat_interval)"
+	active="$(transport_ref "$transport_dir/active.json")" || return 1
+	if ! transport_request profiles >"$transport_work/assignments.json"; then
+		offline=1; field=reachable
+		# Run outside command substitution so the validated profile snapshot
+		# remains in transport_work along with the health response.
+		if transport_offline_check "$active" >"$transport_work/offline-sample.json"; then
+			response="$(cat "$transport_work/offline-sample.json")"
+		else
+			printf '%s %s 1111 0 none 0 %s\n' "$now" "$changed" "$retried" >"$runtime"
+			xray_running || wan_recover_xray transport
+			return 1
+		fi
+	else
+		transport_cache_assignments || log 'Transport: assignment snapshot could not be saved'
+		[ "$(jsonfilter -i "$transport_work/assignments.json" -e '@.maintenance_hold')" = false ] || return 0
+		response="$(TRANSPORT_SAMPLE_NEGATIVE=1 transport_request probe "$active")" || {
+			printf '%s %s 1111 0 none 0 %s\n' "$now" "$changed" "$retried" >"$runtime"
+			return 1
+		}
+	fi
+	bit=0; latency=0; reason=''
+	if [ "$(printf '%s' "$response" | jsonfilter -e "@.$field")" = true ]; then
+		latency="$(printf '%s' "$response" | jsonfilter -e '@.latency_ms')"
+		case "$latency" in ''|*[!0-9]*) return 1 ;; esac
+		[ "${#latency}" -le 8 ] || return 1
+		last_ok="$now"; bit=1
+	fi
+	samples="${samples#?}$bit"
+	failures="$(printf '%s' "$samples" | tr -cd 0)"
+	if [ $((now - last_ok)) -ge "$loss" ]; then
+		reason=loss
+	elif [ $((${#failures} * 25)) -ge "$failed" ]; then
+		reason=checks
+	elif [ "$latency" -ge "$critical" ]; then
+		reason=latency
+	fi
+	retried="${retried:-0}"
+	if [ -n "$reason" ]; then
+		stable=0; stable_ref=none; stable_sample=0
+	fi
+	printf '%s %s %s %s %s %s %s\n' "$last_ok" "$changed" "$samples" "$stable" "$stable_ref" "${stable_sample:-0}" "$retried" >"$runtime"
+	primary="$(transport_assignment_target "$transport_work/assignments.json" 0)" || {
+		xray_running || wan_recover_xray transport
+		return 1
+	}
+	if [ "$offline" = 0 ] && [ "$active" = null ] && [ -z "$reason" ]; then
+		reason=enrollment
+	fi
+	if [ -n "$reason" ]; then
+		[ "$bit" = 0 ] || [ $((now - changed)) -ge "$cooldown" ] || return 0
+		if [ "$retried" -ne 0 ] && [ $((now - retried)) -lt "$cooldown" ]; then
+			if [ "$reason" = loss ] && ! xray_running; then
+				wan_recover_xray transport
+			fi
+			return 0
+		fi
+		TRANSPORT_LATENCY_LIMIT="$critical"
+		printf '%s %s %s 0 none 0 %s\n' "$last_ok" "$changed" "$samples" "$now" >"$runtime"
+		for index in 0 1 2; do
+			transport_stage "$index" || continue
+			ref="$(transport_ref "$transport_stage_file")" || continue
+			[ "$ref" != "$active" ] || continue
+			if { [ "$offline" = 1 ] && transport_offline_promote "$active" "$ref" "$reason"; } ||
+			   { [ "$offline" = 0 ] && transport_promote "$reason"; }; then
+				printf '%s %s 1111 0 none\n' "$now" "$now" >"$runtime"
+				return 0
+			fi
+			[ ! -e "$transport_dir/pending.json" ] && [ ! -e "$transport_dir/offline-journal" ] || return 1
+		done
+		if [ "$reason" = loss ] && ! xray_running; then
+			wan_recover_xray transport
+		fi
+		return 0
+	fi
+	[ "$offline" = 0 ] && [ "$active" != "$primary" ] || return 0
+	[ $((now - changed)) -ge "$cooldown" ] || return 0
+	if ! transport_stage 0 || ! transport_stop_pilot || ! pilot_start "$transport_stage_file" >/dev/null; then
+		printf '%s %s %s 0 none 0 %s\n' "$last_ok" "$changed" "$samples" "$retried" >"$runtime"
+		return 1
+	fi
+	primary_latency=''
+	if response="$(transport_wait probe "$primary")"; then
+		primary_latency="$(printf '%s' "$response" | jsonfilter -e '@.latency_ms')"
+	fi
+	if [ "$(safe_num "$primary_latency" "$critical")" -lt "$critical" ]; then
+		# The stable window counts successful probes for this exact primary.
+		ref="$(printf '%s' "$primary" | sha256sum | cut -d ' ' -f 1)"
+		if [ "$stable_ref" != "$ref" ] || [ "$stable" -eq 0 ] ||
+		   [ $((now - ${stable_sample:-0})) -gt $((heartbeat_seconds * 2)) ]; then stable="$now"; fi
+		stable_ref="$ref"
+		stable_sample="$now"
+	else
+		stable=0; stable_ref=none
+	fi
+	transport_stop_pilot || return 1
+	printf '%s %s %s %s %s %s %s\n' "$last_ok" "$changed" "$samples" "$stable" "$stable_ref" "${stable_sample:-0}" "$retried" >"$runtime"
+	TRANSPORT_LATENCY_LIMIT="$critical"
+	if [ "$stable" -gt 0 ] && [ $((now - stable)) -ge "$stable_for" ] && transport_promote primary_return; then
+		printf '%s %s 1111 0 none\n' "$now" "$now" >"$runtime"
+	fi
+}
+
+transport_active_config() (
+	umask 077
+	local active="$transport_dir/active.json" ref config scratch trial_boot current_boot trial phase deadline
+	if [ -e "$transport_dir/offline-journal" ]; then
+		read -r trial phase trial_boot deadline _ <"$transport_dir/offline-journal" || return 1
+		case "$phase" in
+			committed) active="$transport_dir/offline-candidate.json" ;;
+			trial)
+				current_boot="$(core_boot_id)"
+				if [ -n "$current_boot" ] && [ "$trial_boot" = "$current_boot" ] && [ "$(core_now)" -lt "$deadline" ]; then
+					active="$transport_dir/offline-candidate.json"
+				fi ;;
+		esac
+	fi
+	if [ -s "$transport_dir/pending.json" ]; then
+		# Restart during a promotion may launch the candidate only on the boot
+		# that started the trial. The persisted rollback works without HTTPS.
+		trial_boot="$(cat "$transport_dir/trial-boot" 2>/dev/null)"
+		current_boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+		if [ -z "$current_boot" ] || [ "$trial_boot" != "$current_boot" ]; then
+			active="$transport_dir/pending.json"
+		fi
+	fi
+	ref="$(transport_ref "$active")" || return 1
+	if [ "$ref" = null ]; then
+		render_client_config
+		return $?
+	fi
+	config="$(uci_get xray_config /etc/xray/owrt-remote-client.json)"
+	mkdir -p "$(dirname "$config")" || return 1
+	scratch="$(mktemp -d "${TMPDIR:-/tmp}/owrt-transport-run.XXXXXX")" || return 1
+	trap 'rm -f "$scratch/config.json"; rmdir "$scratch"' EXIT
+	transport_render_assignment 0 "$active" >"$scratch/config.json" ||
+		return 1
+	if [ -r /etc/openwrt_release ]; then core_mutation_lock 5 || return 1; fi
+	core_pending && return 1
+	validate_xray_config "$scratch/config.json" >/dev/null 2>&1 || return 1
+	transport_store "$scratch/config.json" "$config" || return 1
+	printf '%s\n' "$config"
+)
+
+# Report the userspace ELF identity separately from the kernel machine and
+# firmware architecture. In particular a MIPS kernel does not identify float ABI.
+core_elf_identity() {
+	LC_ALL=C od -An -v -tu1 -N8192 "$1" 2>/dev/null | awk -v mode="${2:-inventory}" '
+		{ for (i = 1; i <= NF; i++) if ($i != 0) b[n + i] = $i; n += NF }
+		function word(offset, size,   i, value) {
+			for (i = 0; i < size; i++)
+				value = value * 256 + b[offset + (b[6] == 1 ? size - i : i + 1)]
+			return value
+		}
+		function mips_float(   wide, ph, size, count, i, segment, offset, bytes, abi, found, rev) {
+			wide = b[5] == 2
+			ph = word(wide ? 32 : 28, wide ? 8 : 4)
+			size = word(wide ? 54 : 42, 2)
+			count = word(wide ? 56 : 44, 2)
+			if (ph < (wide ? 64 : 52) || size != (wide ? 56 : 32) ||
+			    count == 0 || ph + size * count > n) return "unknown"
+			for (i = 0; i < count; i++) {
+				segment = ph + i * size
+				if (word(segment, 4) != 1879048195) continue
+				if (found++) return "unknown"
+				offset = word(segment + (wide ? 8 : 4), wide ? 8 : 4)
+				bytes = word(segment + (wide ? 32 : 16), wide ? 8 : 4)
+				if (offset < (wide ? 64 : 52) || bytes != 24 ||
+				    offset + bytes > n || word(offset, 2) != 0) return "unknown"
+				abi = b[offset + 8] + 0
+				if (mode != "inventory") {
+					rev = int(flags / 268435456)
+					if (wide || b[offset + 3] != 32 ||
+					    !((rev == 5 && b[offset + 4] == 1) || (rev == 7 && b[offset + 4] == 2)) ||
+					    b[offset + 5] != 1 || b[offset + 7] ||
+					    !((abi == 3 && !b[offset + 6]) || (abi == 1 && b[offset + 6] == 1)) ||
+					    word(offset + 8, 4) || word(offset + 12, 4)) return "unknown"
+				}
+			}
+			if (abi == 3) return "soft"
+			if (mode != "inventory") return abi == 1 ? "hard-double" : "unknown"
+			if (abi == 1 || abi == 2 || (abi >= 4 && abi <= 7)) return "hard"
+			return "unknown"
+		}
+		END {
+			if (b[1] != 127 || b[2] != 69 || b[3] != 76 || b[4] != 70 ||
+			    (b[5] != 1 && b[5] != 2) || (b[6] != 1 && b[6] != 2) ||
+			    b[7] != 1 || n < (b[5] == 1 ? 52 : 64)) exit 1
+			machine = word(18, 2)
+			flags = word(b[5] == 1 ? 36 : 48, 4)
+			float = "unknown"
+			if (machine == 8) float = mips_float()
+			if (machine == 40) {
+				abi = int(flags / 512) % 4
+				if (abi == 1) float = "soft"
+				if (abi == 2) float = "hard"
+			}
+			if (machine == 243) {
+				abi = int(flags / 2) % 4
+				float = abi == 0 ? "soft" : (abi == 1 ? "single" : (abi == 2 ? "double" : "quad"))
+			}
+			if (mode != "inventory") {
+				wide = b[5] == 2
+				header = wide ? 64 : 52
+				ph = word(wide ? 32 : 28, wide ? 8 : 4)
+				entry = word(wide ? 54 : 42, 2)
+				count = word(wide ? 56 : 44, 2)
+				if ((word(16, 2) != 2 && word(16, 2) != 3) || word(20, 4) != 1 ||
+				    word(wide ? 52 : 40, 2) != header || ph < header ||
+				    entry != (wide ? 56 : 32) || count < 1 || count > 128 ||
+				    ph + entry * count > n) exit 1
+				for (i = 0; i < count; i++) {
+					type = word(ph + i * entry, 4)
+					if (type == 1) load = 1
+					if (mode == "candidate" && (type == 2 || type == 3)) exit 1
+				}
+				if (!load) exit 1
+			}
+			printf "{\"class\":%d,\"endian\":\"%s\",\"machine\":%d,\"flags\":%.0f,\"float_abi\":\"%s\"}", b[5] == 1 ? 32 : 64, b[6] == 1 ? "little" : "big", machine, flags, float
+		}'
+}
+
+core_inventory() {
+	local binary source elf release arch ram flash scratch state version pid birth record
+	local config transport network security recorded_pid recorded_birth recorded_version instances preparation capability
+	binary="$(xray_bin_path)"
+	source=missing
+	if [ -x "$binary" ]; then
+		case "$binary" in
+			/etc/owrt-remote/xray-boot/xray-*) source=agent-pin ;;
+			"$(xray_runtime_dir)"/*) source=agent-runtime ;;
+			*) source=external ;;
+		esac
+	fi
+	elf="$(core_elf_identity /bin/sh platform)" || elf=null
+	release="$(sed -n "s/^DISTRIB_RELEASE=['\"]\{0,1\}\([^'\"]*\)['\"]\{0,1\}$/\1/p" /etc/openwrt_release 2>/dev/null)"
+	arch="$(sed -n "s/^DISTRIB_ARCH=['\"]\{0,1\}\([^'\"]*\)['\"]\{0,1\}$/\1/p" /etc/openwrt_release 2>/dev/null)"
+	ram="$(awk '$1 == "MemAvailable:" {print $2; exit}' /proc/meminfo)"
+	flash="$(df -Pk /etc 2>/dev/null | awk 'NR == 2 {print $4}')"
+	scratch="$(df -Pk "$(dirname "$(xray_runtime_dir)")" 2>/dev/null | awk 'NR == 2 {print $4}')"
+	state=unknown
+	version=''
+	transport=''
+	instances="$(ubus call service list '{"name":"owrt-remote"}' 2>/dev/null)" && state=stopped
+	pid="$(printf '%s' "$instances" | jsonfilter -e '@["owrt-remote"].instances.xray.pid' 2>/dev/null)"
+	case "$pid" in
+		''|*[!0-9]*) ;;
+		*)
+			state=unknown
+			birth="$(xray_process_start "$pid")"
+			config="$(uci_get xray_config /etc/xray/owrt-remote-client.json)"
+			if [ -n "$birth" ] && [ "$source" != missing ] && [ "/proc/$pid/exe" -ef "$binary" ] &&
+			   tr '\000' '\n' 2>/dev/null <"/proc/$pid/cmdline" | grep -Fxq -- "$config"; then
+				state=running
+				record="$(xray_runtime_dir)/core-version"
+				if [ -r "$record" ] && read -r recorded_pid recorded_birth recorded_version <"$record" &&
+				   [ "$pid:$birth" = "$recorded_pid:$recorded_birth" ]; then
+					version="$recorded_version"
+				fi
+				network="$(jsonfilter -i "$config" -e '@.outbounds[2].streamSettings.network' 2>/dev/null)"
+				security="$(jsonfilter -i "$config" -e '@.outbounds[2].streamSettings.security' 2>/dev/null)"
+				case "$security:$network" in
+					none:tcp) transport=tcp ;;
+					tls:tcp) transport=tcp-tls ;;
+					tls:ws|tls:xhttp|tls:grpc) transport="$network" ;;
+					reality:tcp|reality:xhttp|reality:grpc) transport="reality-$network" ;;
+				esac
+			fi
+			;;
+	esac
+	preparation=checks-required
+	capability=inventory-only
+	if core_stage_available; then capability=local-preparation; fi
+	if [ "$capability" = inventory-only ]; then
+		preparation=dependencies-unavailable
+	elif [ "$state" != running ]; then
+		preparation=active-instance-unverified
+	elif [ "$elf" = null ] || { case "$elf" in *'"machine":8,'*'"float_abi":"unknown"'*) true;; *) false;; esac; }; then
+		preparation=cpu-abi-unverified
+	elif ! core_secure_transport "$config" || ! core_hub_url >/dev/null; then
+		preparation=secure-transport-required
+	elif [ -z "$(transport_active_identity)" ]; then
+		preparation=individual-identity-required
+	elif ! xray_cache_dir >/dev/null; then
+		preparation=persistent-storage-unavailable
+	elif [ "${ram:-0}" -lt 32768 ] || [ "${flash:-0}" -lt 2048 ]; then
+		preparation=resources-insufficient
+	fi
+	cat <<EOF
+{
+  "schema": 1,
+  "capability": "$capability",
+  "version": $(json_string "$version"),
+  "state": $(json_string "$state"),
+  "binary_source": $(json_string "$source"),
+  "machine": $(json_string "$(uname -m)"),
+  "userspace_elf": $elf,
+  "openwrt_release": $(json_string "$release"),
+  "openwrt_arch": $(json_string "$arch"),
+  "kernel": $(json_string "$(uname -r)"),
+  "ram_available_kib": $(safe_num "$ram" 0),
+  "flash_available_kib": $(safe_num "$flash" 0),
+  "scratch_available_kib": $(safe_num "$scratch" 0),
+  "transport": $(json_string "$transport"),
+  "cpu_features": $(json_string "$(core_cpu_features)"),
+  "local_preparation": $(json_string "$preparation"),
+  "core_manager": $(if [ "$capability" = local-preparation ]; then printf true; else printf false; fi),
+  "task_protocol": $(if [ -d "$core_update_dir/core-tasks" ] &&
+    printf '%s' "$instances" | jsonfilter -e '@["owrt-remote"].instances.core_worker.running' | grep -Fxq true; then printf 2; else printf 0; fi),
+  "core_transaction": $(core_tx_status),
+  "retained_rollbacks": $(core_retained_rollbacks),
+  "available_versions": []
+}
+EOF
+}
+
+core_stage_available() {
+	[ -r /etc/openwrt_release ] && has_ca_certificates &&
+	command -v curl >/dev/null && command -v flock >/dev/null &&
+	command -v sha256sum >/dev/null && command -v timeout >/dev/null &&
+	command -v jsonfilter >/dev/null && command -v ubus >/dev/null &&
+	(ulimit -v 2097152) 2>/dev/null
+}
+
+core_hub_url() {
+	local url origin authority
+	url="$(normalize_url_base "$(uci_get hub_url '')")"
+	origin="$(remote_url_origin "$url")" || return 1
+	authority="${url#https://}"
+	case "$origin" in https://*) ;; *) return 1;; esac
+	case "$authority" in */*|*\?*|*\#*) return 1;; esac
+	printf '%s' "$url"
+}
+
+core_secure_transport() {
+	local field network security insecure
+	for field in '@.outbounds[2].streamSettings' '@.outbounds[3].streamSettings'; do
+		network="$(jsonfilter -i "$1" -e "$field.network")" || return 1
+		security="$(jsonfilter -i "$1" -e "$field.security")" || return 1
+		case "$security:$network" in
+			tls:tcp|tls:ws|tls:xhttp|tls:grpc)
+				insecure="$(jsonfilter -i "$1" -e "$field.tlsSettings.allowInsecure" 2>/dev/null)"
+				case "$insecure" in ''|false) ;; *) return 1;; esac
+				;;
+			reality:tcp|reality:xhttp|reality:grpc) ;;
+			*) return 1;;
+		esac
+	done
+}
+
+core_active_snapshot() {
+	local pid birth config_hash config_inode binary_inode path
+	pid="$(ubus -t 3 call service list '{"name":"owrt-remote"}' 2>/dev/null |
+		jsonfilter -e '@["owrt-remote"].instances.xray.pid' 2>/dev/null)"
+	case "$pid" in ''|*[!0-9]*) return 1;; esac
+	birth="$(xray_process_start "$pid")" && [ -n "$birth" ] || return 1
+	[ -f "$binary" ] && [ "/proc/$pid/exe" -ef "$binary" ] &&
+		[ -f "$config" ] && [ ! -L "$config" ] || return 1
+	# Parse argv rather than searching for a substring of the config path.
+	path="$(tr '\000' '\n' <"/proc/$pid/cmdline" | awk '
+		NR == 2 && $0 == "run" { shiftarg=1 }
+		NR == 2 + shiftarg && $0 == "-config" { found=1 }
+		NR == 3 + shiftarg { path=$0 }
+		END { if (found && NR == 3 + shiftarg) print path; else exit 1 }')" || return 1
+	[ "$path" = "$config" ] || return 1
+	[ "$(wc -c <"$config")" -le 1048576 ] && [ -s "$config" ] || return 1
+	config_hash="$(xray_digest "$config")" || return 1
+	config_inode="$(stat -c '%d:%i' "$config")" || return 1
+	binary_inode="$(stat -Lc '%d:%i' "$binary")" || return 1
+	[ "$(xray_process_start "$pid")" = "$birth" ] || return 1
+	printf '%s %s %s %s %s' "$pid" "$birth" "$binary_inode" "$config_inode" "$config_hash"
+}
+
+core_cpu_features() {
+	awk -F: '
+		/^flags[[:space:]]*:/ { x86++; if ($2 ~ /[[:space:]]sse2([[:space:]]|$)/) sse2++ }
+		/^cpu model[[:space:]]*:/ { mips++; if ($2 ~ /FPU V[0-9]/) fpu++ }
+		/^Features[[:space:]]*:/ {
+			arm++
+			for (i in names) if ($2 ~ ("[[:space:]]" names[i] "([[:space:]]|$)")) seen[i]++
+		}
+		BEGIN { split("vfp vfpv3 vfpv3d16 vfpv4", names, " ") }
+		END {
+			if (x86 && x86 == sse2) printf "sse2 "
+			if (mips && mips == fpu) printf "mips-fpu "
+			for (i = 1; i <= 4; i++) if (arm && arm == seen[i]) printf "%s ", names[i]
+		}' /proc/cpuinfo
+}
+
+core_check_elf() {
+	local candidate
+	candidate="$(core_elf_identity "$1" candidate)" || return 1
+	awk -v user="$elf" -v candidate="$candidate" '
+		function field(doc, index_) {
+			split(doc, values, ","); sub(/^[^:]+:/, "", values[index_])
+			sub(/}$/, "", values[index_]); return values[index_]
+		}
+		function mask(value, bits,    sum, radix) {
+			for (radix=1; bits; radix*=2) {
+				if (bits % 2 && value % 2) sum+=radix
+				bits=int(bits/2); value=int(value/2)
+			}
+			return sum+0
+		}
+		BEGIN {
+			for (i=1; i<=3; i++) if (field(user,i) != field(candidate,i)) exit 1
+			m=field(user,3); uf=field(user,4)+0; cf=field(candidate,4)+0
+			uabi=field(user,5); cabi=field(candidate,5)
+			if (m == 8) {
+				uf=mask(uf,4263573024); cf=mask(cf,4263573024)
+				exit !((cf==1342181376 || cf==1879052288) &&
+				       (uf==1342181376 || uf==1879052288) && cf<=uf &&
+				       (uabi=="\"soft\"" || uabi=="\"hard-double\"") && uabi==cabi)
+			}
+			if (m == 40) exit !(int(uf/16777216)==5 && int(cf/16777216)==5 &&
+			                     (uabi=="\"soft\"" || uabi=="\"hard\"") && uabi==cabi)
+			if (m == 243) exit !((uf==4 || uf==5) && (cf==4 || cf==5) && cf<=uf)
+			exit !(uf==0 && cf==0 && (m==3 || m==62 || m==183))
+		}'
+}
+
+core_manifest() {
+	local path="$1" source checksum_source archive_size
+	[ -f "$path" ] && [ ! -L "$path" ] && [ "$(wc -c <"$path")" -le 8192 ] || return 1
+	[ "$(jsonfilter -i "$path" -e '@.schema')" = 1 ] &&
+		[ "$(jsonfilter -i "$path" -e '@.id')" = "$router" ] &&
+		[ "$(jsonfilter -i "$path" -e '@.channel')" = "$channel" ] &&
+		[ "$(jsonfilter -i "$path" -e '@.version')" = "$version" ] || return 1
+	asset="$(jsonfilter -i "$path" -e '@.architecture')" || return 1
+	case "$asset" in 64|32|arm64-v8a|arm32-v5|arm32-v6|arm32-v7a|riscv64|mips32|mips32le|mips32-softfloat|mips32le-softfloat) ;; *) return 1;; esac
+	source="https://github.com/XTLS/Xray-core/releases/download/$version/Xray-linux-$asset.zip"
+	[ "$(jsonfilter -i "$path" -e '@.source')" = "$source" ] || return 1
+	checksum_source="$(jsonfilter -i "$path" -e '@.checksum_source')" || return 1
+	case "$checksum_source" in "$source.dgst"|"https://api.github.com/repos/XTLS/Xray-core/releases/tags/$version") ;; *) return 1;; esac
+	archive_size="$(jsonfilter -i "$path" -e '@.archive_size')" || return 1
+	size="$(jsonfilter -i "$path" -e '@.xray.size')" || return 1
+	printf '%s
+' "$size" "$archive_size" | grep -Eqv '^[1-9][0-9]{0,7}$' && return 1
+	[ "$size" -le 33554432 ] && [ "$archive_size" -le 50331648 ] || return 1
+	digest="$(jsonfilter -i "$path" -e '@.xray.sha256')" || return 1
+	archive="$(jsonfilter -i "$path" -e '@.archive_sha256')" || return 1
+	! printf '%s\n' "$digest" "$archive" | grep -Eqv '^[0-9a-f]{64}$'
+}
+
+core_private_dir() {
+	local mode
+	[ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u' "$1")" = 0 ] || return 1
+	mode="$(stat -c '%a' "$1")" || return 1
+	case "$mode" in ''|*[!0-7]*) return 1;; esac
+	[ "$((0$mode & 022))" -eq 0 ]
+}
+
+core_preflight() {
+	local ram scratch flash active_size value
+	ram="$(awk '$1=="MemAvailable:" {print $2; exit}' /proc/meminfo)"
+	scratch="$(df -Pk "$runtime" | awk 'NR == 2 {print $4}')"
+	flash="$(df -Pk "$store" | awk 'NR == 2 {print $4}')"
+	active_size="$(stat -Lc '%s' "$binary")" || return 1
+	for value in "$ram" "$scratch" "$flash" "$active_size"; do
+		case "$value" in ''|*[!0-9]*) return 1;; esac
+	done
+	[ "$active_size" -gt 0 ] && [ "$active_size" -le 100663296 ] &&
+		[ "$ram" -ge "$((32768 + (size + 1023) / 1024))" ] && [ "$scratch" -ge 2048 ] &&
+		[ "$flash" -ge "$((2048 + (active_size + 1023) / 1024 + ($1 + 1023) / 1024))" ]
+}
+
+core_verify_file() {
+	[ -f "$1" ] && [ ! -L "$1" ] && [ "$(wc -c <"$1")" = "$size" ] &&
+		[ "$(xray_digest "$1")" = "$digest" ] && core_check_elf "$1"
+}
+
+# BusyBox timeout forks a monitor which can outlive a successful command.
+# Never let it (or the command) inherit the agent's advisory lock descriptors.
+# The parent still holds every lock throughout the bounded operation.
+core_timeout() (
+	exec 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-
+	# The subshell already isolates descriptors; retain shell fixture overrides.
+	timeout "$@"
+)
+
+core_test_candidate() (
+	cd "$scratch_dir" || exit 1
+	ulimit -c 0 && ulimit -t 30 && ulimit -n 64 && ulimit -v 2097152 || exit 1
+	line="$(ulimit -f 16 && core_timeout -k 2 12 env -i PATH=/usr/bin:/bin GOMAXPROCS=2 GOMEMLIMIT=24MiB \
+		"$1" version </dev/null >version.out 2>/dev/null && head -n 1 version.out)" || exit 1
+	read -r product actual rest <<EOF
+$line
+EOF
+	[ "$product" = Xray ] && [ "$actual" = "${version#v}" ] || exit 1
+	# File log targets could mutate the live filesystem even during config load.
+	case "$(jsonfilter -i "$scratch_dir/config.json" -e '@.log.access')" in ''|none) ;; *) exit 1;; esac
+	case "$(jsonfilter -i "$scratch_dir/config.json" -e '@.log.error')" in ''|none) ;; *) exit 1;; esac
+	ulimit -f 0 || exit 1
+	core_timeout -k 2 35 env -i PATH=/usr/bin:/bin GOMAXPROCS=2 GOMEMLIMIT=24MiB \
+		XRAY_LOCATION_ASSET="$2" "$1" run -test -config "$scratch_dir/config.json" </dev/null >/dev/null 2>&1
+)
+
+core_stage_cleanup() {
+	if [ -n "$scratch_dir" ]; then
+		rm -f "$scratch_dir/auth" "$scratch_dir/request" "$scratch_dir/manifest" \
+			"$scratch_dir/response" "$scratch_dir/config.json" "$scratch_dir/version.out"
+		rmdir "$scratch_dir"
+	fi
+	if [ -n "$work" ]; then
+		rm -f "$work/xray" "$work/manifest.json"
+		[ -z "${receipt:-}" ] || rm -f "$work/manifest-$receipt.json"
+		rmdir "$work"
+	fi
+}
+
+core_stage() (
+	umask 077
+	action="${1:-}"
+	version=''
+	channel=''
+	case "$action" in catalog|prepare|validate|status) ;; *) die 'Invalid core-stage action';; esac
+	shift
+	while [ "$#" -gt 0 ]; do
+		[ "$#" -ge 2 ] && [ -n "$2" ] || die 'Missing core-stage option value'
+		case "$1:$action" in
+			--version:catalog|--channel:catalog) die 'catalog takes no options';;
+			--version:*) [ -z "$version" ] || die 'Duplicate version'; version="$2";;
+			--channel:*) [ -z "$channel" ] || die 'Duplicate channel'; channel="$2";;
+			*) die 'Invalid core-stage option';;
+		esac
+		shift 2
+	done
+	[ "$action" = catalog ] || printf '%s\n' "$version" | grep -Eq '^v[0-9]{1,4}\.[0-9]{1,3}\.[0-9]{1,3}$' ||
+		die 'A pinned vX.Y.Z version is required'
+	channel="${channel:-stable}"
+	case "$channel" in stable|testing) ;; *) die 'Invalid core-stage channel';; esac
+	[ "$(id -u)" = 0 ] && [ -r /etc/openwrt_release ] && core_stage_available ||
+		die 'OpenWrt root and local preparation dependencies required'
+	router="$(safe_id "$(uci_get router_id main)")"
+	elf="$(core_elf_identity /bin/sh platform)" || die 'Unsupported userspace ELF'
+	firmware="$(sed -n "s/^DISTRIB_ARCH=['\"]\{0,1\}\([^'\"]*\)['\"]\{0,1\}$/\1/p" /etc/openwrt_release)"
+	release="$(sed -n "s/^DISTRIB_RELEASE=['\"]\{0,1\}\([^'\"]*\)['\"]\{0,1\}$/\1/p" /etc/openwrt_release)"
+	config="$(uci_get xray_config /etc/xray/owrt-remote-client.json)"
+	runtime="$(xray_runtime_dir)"
+	[ "$runtime" = /tmp/owrt-xray ] || die 'Unexpected Xray runtime directory'
+	cache=''
+	[ "$action" = catalog ] || cache="$(xray_cache_dir)" || die 'Supported persistent bootstrap storage required'
+	scratch_dir=''
+	work=''
+
+	# Shared with the existing client update and boot-trial runners. Take
+	# their locks before transport, whose operations can call bootstrap.
+	update="$core_update_dir"
+	[ ! -L "$runtime" ] && mkdir -p "$runtime" && core_private_dir "$runtime" || die 'Unsafe runtime'
+	core_update_locks || die 'Agent update or boot trial busy'
+	for path in "$update/client.armed" "$update/client.pending"; do
+		[ ! -e "$path" ] && [ ! -L "$path" ] || die 'Agent update pending'
+	done
+	path="$update/boot-trial.phase"
+	if [ -e "$path" ] || [ -L "$path" ]; then
+		[ -f "$path" ] && [ ! -L "$path" ] || die 'Unknown boot trial state'
+		case "$(cat "$path")" in ACCEPTED|ROLLED_BACK) ;; *) die 'Boot trial pending';; esac
+	fi
+	xray_bootstrap_lock transport || die 'Transport busy'
+	trap 'XRAY_LOCK="$runtime/transport-lock"; xray_bootstrap_unlock' EXIT
+	trap 'exit 2' INT TERM
+	core_pending && die 'Core transaction pending'
+	for path in "$transport_dir/pending.json" "$transport_dir/task-journal" "$transport_dir/offline-journal" "$pilot_dir/pending"; do
+		[ ! -e "$path" ] && [ ! -L "$path" ] || die 'Transport transaction pending'
+	done
+	xray_bootstrap_lock bootstrap 1 || die 'Bootstrap busy'
+	trap 'core_stage_cleanup; xray_bootstrap_unlock; XRAY_LOCK="$runtime/transport-lock"; xray_bootstrap_unlock' EXIT
+	binary="$(xray_bin_path)"
+
+	store="$cache/candidates"
+	destination="$store/$channel-$version"
+	if [ "$action" = status ] && [ ! -e "$destination" ] && [ ! -L "$destination" ]; then
+		printf '{"status":"absent","version":"%s","channel":"%s"}\n' "$version" "$channel"
+		exit 0
+	fi
+	if [ "$action" != catalog ]; then
+		for path in "${cache%/*}" "$cache" "$store"; do
+			[ ! -L "$path" ] || die 'Unsafe bootstrap cache'
+			[ "$action" != prepare ] || mkdir -p "$path" || die 'Bootstrap cache unavailable'
+			core_private_dir "$path" || die 'Unsafe bootstrap cache'
+		done
+		read -r mount fs flags <<EOF
+$(xray_cache_mount "$store")
+EOF
+		case "$fs" in ubifs|jffs2|ext4|ext3|ext2|f2fs|btrfs) ;; *) die 'Persistent candidate storage required';; esac
+		case ",$flags," in *,noexec,*) die 'Candidate storage forbids execution';; *,rw,*) ;; *) die 'Candidate storage is read-only';; esac
+	fi
+	if [ "$action" != catalog ] && { [ -e "$destination" ] || [ -L "$destination" ]; }; then
+		core_private_dir "$destination" || die 'Unsafe candidate directory'
+		set -- "$destination"/manifest-*.json
+		[ "$#" = 1 ] && core_manifest "$1" || die 'Invalid retained manifest'
+		[ "$1" = "$destination/manifest-$(xray_digest "$1").json" ] || die 'Retained manifest integrity check failed'
+		core_verify_file "$destination/xray" || die 'Retained candidate integrity check failed'
+		if [ "$action" = status ]; then
+			if [ -n "${core_task_publication:-}" ]; then
+				[ -f "$destination/.core-task" ] && [ ! -L "$destination/.core-task" ] &&
+					[ "$(cat "$destination/.core-task")" = "$router $core_task_publication $digest" ] || exit 1
+			fi
+			cat "$1"; exit
+		fi
+		retained="$1"
+	else
+		[ "$action" != validate ] || die 'Candidate absent'
+		retained=''
+	fi
+	active="$(core_active_snapshot)" || die 'Active Xray or config identity unavailable'
+	core_secure_transport "$config" || die 'Secure transport required'
+	size=0
+	if [ -n "$retained" ]; then core_manifest "$retained" || die 'Invalid retained manifest'; fi
+	if [ "$action" = catalog ]; then
+		[ "$(df -Pk "$runtime" | awk 'NR == 2 {print $4+0}')" -ge 2048 ] || die 'Insufficient scratch space'
+	else
+		core_preflight 0 || die 'Insufficient RAM, scratch or flash'
+	fi
+	scratch_dir="$(mktemp -d "$runtime/.core-stage.XXXXXX")" || die 'Scratch unavailable'
+	if [ "$action" != validate ]; then
+		hub="$(core_hub_url)" || die 'HTTPS HUB origin required'
+		identity="$(transport_active_identity)" || die 'Individual identity required'
+		printf '%s\n' "$identity" | grep -Eq '^[A-Za-z0-9_-]{43}$' || die 'Invalid individual identity'
+		printf 'Authorization: Bearer %s\n' "$identity" >"$scratch_dir/auth" || die 'Cannot store authorization header'
+		unset identity
+		request="$(printf '{"id":%s,"machine":%s,"openwrt_arch":%s,"openwrt_release":%s,"userspace_elf":%s,"features":%s' \
+			"$(json_string "$router")" "$(json_string "$(uname -m)")" "$(json_string "$firmware")" \
+			"$(json_string "$release")" "$elf" "$(json_string "$(core_cpu_features)")")"
+		if [ "$action" = catalog ]; then
+			printf '%s}\n' "$request" >"$scratch_dir/request" || exit 1
+			fetch_file "$hub/api/agent/core-catalog" "$scratch_dir/manifest" "$scratch_dir" 262144 ||
+				die 'Authenticated catalog unavailable'
+			cat "$scratch_dir/manifest"
+			exit
+		fi
+		request="$request,\"version\":\"$version\",\"channel\":\"$channel\""
+		printf '%s}\n' "$request" >"$scratch_dir/request" || exit 1
+		fetch_file "$hub/api/agent/core-manifest" "$scratch_dir/response" "$scratch_dir" 8192 ||
+			die 'Authenticated manifest unavailable'
+		jsonfilter -i "$scratch_dir/response" -e '@.manifest' >"$scratch_dir/manifest" ||
+			die 'Missing HUB manifest'
+		grant="$(jsonfilter -i "$scratch_dir/response" -e '@.grant')" || die 'Missing artifact grant'
+		expires="$(jsonfilter -i "$scratch_dir/response" -e '@.expires')" || die 'Missing artifact grant expiry'
+		printf '%s\n' "$grant" | grep -Eq '^[0-9a-f]{64}$' &&
+			printf '%s\n' "$expires" | grep -Eq '^[1-9][0-9]{0,11}$' || die 'Invalid artifact grant'
+		if [ -n "$retained" ]; then
+			old="$archive:$digest:$asset:$size"
+			core_manifest "$scratch_dir/manifest" && [ "$archive:$digest:$asset:$size" = "$old" ] ||
+				die 'Official artifact changed since preparation'
+		else
+			core_manifest "$scratch_dir/manifest" || die 'Invalid HUB manifest'
+			[ -z "${core_task_digest:-}" ] || [ "$digest" = "$core_task_digest" ] || die 'Pinned digest mismatch'
+			core_preflight "$size" || die 'Insufficient resources for selected candidate'
+			work="$(mktemp -d "$store/.prepare.XXXXXX")" || die 'Candidate storage unavailable'
+			printf '%s,"architecture":"%s","archive_sha256":"%s","sha256":"%s","expires":%s,"grant":"%s"}\n' \
+				"$request" "$asset" "$archive" "$digest" "$expires" "$grant" >"$scratch_dir/request" || exit 1
+			fetch_file "$hub/api/agent/core-artifact" "$work/xray" "$scratch_dir" "$size" ||
+				die 'Authenticated artifact unavailable'
+			core_verify_file "$work/xray" && chmod 700 "$work/xray" || die 'Candidate integrity or ELF ABI check failed'
+		fi
+	fi
+	[ -z "${core_task_digest:-}" ] || [ "$digest" = "$core_task_digest" ] || die 'Pinned digest mismatch'
+
+	core_preflight 0 || die 'Resources changed during preparation'
+	candidate="${work:-$destination}/xray"
+	cp "$config" "$scratch_dir/config.json" &&
+		[ "$(xray_digest "$scratch_dir/config.json")" = "${active##* }" ] &&
+		[ "$(core_active_snapshot)" = "$active" ] || die 'Active config changed'
+	# Use existing data, never copy bundled geodata to the router.
+	environment="/proc/${active%% *}/environ"
+	[ -r "$environment" ] || die 'Active geodata environment unavailable'
+	assets="$(tr '\000' '\n' <"$environment" | sed -n 's/^XRAY_LOCATION_ASSET=//p')"
+	[ -n "$assets" ] || assets="$(dirname "$binary")"
+	case "$assets" in /*) ;; *) die 'Unexpected active assets path';; esac
+	core_test_candidate "$candidate" "$assets" || die 'Candidate version or config test failed or timed out'
+	[ "$(core_active_snapshot)" = "$active" ] || die 'Active Xray or config changed'
+	if [ -n "$work" ]; then
+		cp "$scratch_dir/manifest" "$work/manifest.json" || die 'Cannot retain manifest'
+		receipt="$(xray_digest "$work/manifest.json")" || die 'Cannot hash manifest'
+		mv "$work/manifest.json" "$work/manifest-$receipt.json" || die 'Cannot retain manifest'
+		if [ "${core_task_action:-}" = prepare ]; then
+			printf '%s %s %s\n' "$router" "$core_task_operation" "$digest" >"$work/.core-task" ||
+				die 'Cannot bind candidate publication to task'
+			core_worker_record publishing "$core_task_operation" || die 'Cannot persist candidate publication intent'
+		fi
+		sync && mv -T "$work" "$destination" && sync || die 'Cannot publish candidate in bootstrap cache'
+		work=''
+		retained="$destination/manifest-$receipt.json"
+	fi
+	if [ "${core_task_action:-}" = prepare ]; then
+		core_worker_record committed "$core_task_operation" || die 'Cannot persist candidate receipt'
+	fi
+	cat "$retained"
+)
+
+# The journal is also the boot selector. No UCI write is needed to switch cores.
+core_update_dir=/etc/router-orchestrator/upgrade
+core_journal="$core_update_dir/core.journal"
+
+core_read() {
+	[ -f "$core_journal" ] && [ ! -L "$core_journal" ] &&
+	[ "$(wc -c <"$core_journal")" -le 1024 ] && [ "$(wc -l <"$core_journal")" = 1 ] || return 1
+	read -r phase generation operation boot deadline owner birth from from_version target target_version config_hash 		older older_version oldest oldest_version assets reason receipt extra <"$core_journal" || return 1
+	[ -z "$extra" ] || return 1
+	case "$phase:$reason" in
+		SWITCHING:pending|TRIAL:pending|COMMITTED:accepted|RESTORING:boot|RESTORING:timeout|RESTORING:interrupted|RESTORING:failed|RESTORING:manual|ROLLED_BACK:boot|ROLLED_BACK:timeout|ROLLED_BACK:interrupted|ROLLED_BACK:failed|ROLLED_BACK:manual) ;;
+		*) return 1 ;;
+	esac
+	printf '%s\n' "$generation" "$deadline" "$owner" "$birth" | grep -Eqv '^[1-9][0-9]{0,11}$' && return 1
+	printf '%s\n' "$operation" "$boot" | grep -Eqv '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' && return 1
+	printf '%s\n' "$from" "$target" "$config_hash" | grep -Eqv '^[a-f0-9]{64}$' && return 1
+	printf '%s\n' "$from_version" "$target_version" | grep -Eqv '^v[0-9]{1,4}\.[0-9]{1,3}\.[0-9]{1,3}$' && return 1
+	core_asset_path "$assets" && core_history_valid "$older" "$older_version" && core_history_valid "$oldest" "$oldest_version" || return 1
+	if [ "$phase" = COMMITTED ]; then
+		printf '%s\n' "$receipt" | grep -Eq '^[a-f0-9]{64}$'
+	else
+		[ "$receipt" = - ]
+	fi
+}
+
+core_history_valid() {
+	[ "$1:$2" = -:- ] && return 0
+	printf '%s\n' "$1 $2" | grep -Eq '^[a-f0-9]{64} v[0-9]{1,4}\.[0-9]{1,3}\.[0-9]{1,3}$'
+}
+
+core_has_journal() { [ -e "$core_journal" ] || [ -L "$core_journal" ]; }
+core_pending() (
+	core_has_journal || return 1
+	core_read || return 0
+	case "$phase" in COMMITTED|ROLLED_BACK) return 1 ;; *) return 0 ;; esac
+)
+
+core_write() {
+	local temp
+	temp="$(mktemp "$core_update_dir/.core.XXXXXX")" || return 1
+	{
+		printf '%s' "$phase"
+		printf ' %s' "$generation" "$operation" "$boot" "$deadline" "$owner" "$birth" \
+			"$from" "$from_version" "$target" "$target_version" "$config_hash" \
+			"$older" "$older_version" "$oldest" "$oldest_version" "$assets" "$reason" "$receipt"
+		printf '\n'
+	} >"$temp" &&
+		sync && mv -f "$temp" "$core_journal" && sync
+}
+
+core_persistent_mount() {
+	local mount fs flags
+	read -r mount fs flags <<EOF
+$(xray_cache_mount "$1")
+EOF
+	case ",$flags," in *,rw,*) ;; *) return 1 ;; esac
+	case "$fs" in
+		ubifs|jffs2|ext4|ext3|ext2|f2fs|btrfs) return 0 ;;
+		overlay)
+			[ "${2:-}" = overlay ] && [ "$mount" = / ] &&
+				[ "$(xray_cache_dir)" = /overlay/owrt-remote/xray-cache ] ;;
+		*) return 1 ;;
+	esac
+}
+
+core_store() {
+	local cache
+	cache="$(xray_cache_dir)" || return 1
+	core_private_dir "${cache%/*}" && core_private_dir "$cache" &&
+		core_private_dir "$cache/core" && core_persistent_mount "$cache/core" || return 1
+	printf '%s/core' "$cache"
+}
+
+core_boot_id() { cat /proc/sys/kernel/random/boot_id; }
+core_now() { awk 'NR == 1 {print int($1)}' /proc/uptime; }
+core_runtime_bin() { printf '%s/xray-%s' "$(xray_runtime_dir)" "$1"; }
+
+core_selection() {
+	core_read || return 1
+	case "$phase" in
+		COMMITTED) selected="$target" ;;
+		TRIAL)
+			[ "$boot" = "$(core_boot_id)" ] && [ "$(core_now)" -lt "$deadline" ] || return 1
+			selected="$target" ;;
+		SWITCHING) return 1 ;;
+		*) selected="$from" ;;
+	esac
+}
+
+core_unpack() (
+	local archive="$1" expected="$2" output="$3" size
+	[ -f "$archive" ] && [ ! -L "$archive" ] || return 1
+	gzip -dc "$archive" | head -c 67108865 >"$output" || return 1
+	size="$(wc -c <"$output")"
+	[ "$size" -gt 0 ] && [ "$size" -le 67108864 ] &&
+		[ "$(xray_digest "$output")" = "$expected" ] && chmod 700 "$output"
+)
+
+core_archive_ok() {
+	[ -f "$1" ] && [ ! -L "$1" ] && [ "$(wc -c <"$1")" -le 68157440 ] &&
+		core_timeout -k 2 20 gzip -t "$1" &&
+		[ "$(gzip -dc "$1" | head -c 67108865 | sha256sum | cut -d' ' -f1)" = "$2" ]
+}
+
+core_save_archive() (
+	local input="$1" hash="$2" output="$store/$2.gz" cached temp
+	core_archive_ok "$output" "$hash" && return 0
+	temp="$(mktemp "$store/.gzip.XXXXXX")" || return 1
+	trap 'rm -f "$temp"' EXIT
+	for cached in "${store%/*}/"*."$hash".gz; do
+		if core_archive_ok "$cached" "$hash"; then
+			ln -f "$cached" "$temp" || cp "$cached" "$temp" || return 1
+			break
+		fi
+	done
+	if [ ! -s "$temp" ]; then gzip -c "$input" >"$temp" || return 1; fi
+	core_archive_ok "$temp" "$hash" && mv -f "$temp" "$output" && sync
+)
+
+core_managed_boot() (
+	local selected phase generation operation boot deadline owner birth from from_version target target_version
+	local config_hash older older_version oldest oldest_version assets reason receipt extra store output temp
+	core_selection || return 1
+	output="$(core_runtime_bin "$selected")"
+	if [ -x "$output" ] && [ ! -L "$output" ] && [ "$(xray_digest "$output")" = "$selected" ]; then return 0; fi
+	if [ "${1:-}" != locked ]; then
+		xray_bootstrap_lock bootstrap 1 || return 1
+		trap 'xray_bootstrap_unlock' EXIT
+	fi
+	store="$(core_store)" || return 1
+	mkdir -p "$(xray_runtime_dir)" || return 1
+	temp="$(mktemp "$(xray_runtime_dir)/.core-boot.XXXXXX")" || return 1
+	trap 'rm -f "$temp"; [ "${1:-}" = locked ] || xray_bootstrap_unlock' EXIT
+	core_unpack "$store/$selected.gz" "$selected" "$temp" &&
+		core_selection && [ "$output" = "$(core_runtime_bin "$selected")" ] && mv -f "$temp" "$output"
+)
+
+core_update_locks() {
+	local path
+	for path in "${core_update_dir%/*}" "$core_update_dir"; do
+		[ ! -L "$path" ] && mkdir -p "$path" && core_private_dir "$path" || return 1
+	done
+	for path in "$core_update_dir/boot-trial.lock" "$core_update_dir/client.lock"; do
+		[ ! -L "$path" ] && { [ ! -e "$path" ] || [ -f "$path" ]; } || return 1
+	done
+	exec 7>>"$core_update_dir/boot-trial.lock" 8>>"$core_update_dir/client.lock"
+	flock -nx 7 && flock -nx 8
+}
+
+core_other_transaction() {
+	local path
+	for path in "$core_update_dir/client.armed" "$core_update_dir/client.pending" \
+		"$transport_dir/pending.json" "$transport_dir/task-journal" "$transport_dir/offline-journal" "$pilot_dir/pending" "$transport_dir/identity-pending"; do
+		[ ! -e "$path" ] && [ ! -L "$path" ] || return 0
+	done
+	path="$core_update_dir/boot-trial.phase"
+	if [ -e "$path" ] || [ -L "$path" ]; then
+		[ -f "$path" ] && [ ! -L "$path" ] || return 0
+		case "$(cat "$path")" in ACCEPTED|ROLLED_BACK) ;; *) return 0 ;; esac
+	fi
+	return 1
+}
+
+core_procd() {
+	case "$1" in
+		stop) ubus -t 5 call service delete '{"name":"owrt-remote","instance":"xray"}' >/dev/null ;;
+		start) ubus -t 5 call service add '{"name":"owrt-remote","instances":{"xray":{"command":["/usr/sbin/owrt-remote","run"],"env":{"OWRT_REMOTE_SERVICE_LOG":"1"},"respawn":["3600","5","5"],"stdout":true,"stderr":true}}}' >/dev/null ;;
+	esac
+}
+
+core_procd_stop() {
+	local pid="$1" started="$2" ticks=0
+	core_procd stop || return 1
+	while [ "$(xray_process_start "$pid")" = "$started" ]; do
+		[ "$ticks" -lt 10 ] || return 1
+		sleep 1
+		ticks=$((ticks+1))
+	done
+}
+
+core_version() (
+	local line
+	ulimit -c 0 && ulimit -t 10 && ulimit -v 2097152 || return 1
+	line="$(core_timeout -k 2 5 "$1" version 2>/dev/null)" || return 1
+	printf '%s\n' "$line" |
+		awk 'NR == 1 && $1 == "Xray" && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+$/ {print "v" $2}'
+)
+
+core_tx_config() {
+	[ "$(uci_get xray_config /etc/xray/owrt-remote-client.json)" = /etc/xray/owrt-remote-client.json ] &&
+		[ -d /etc/xray ] && [ ! -L /etc/xray ] && [ ! -L /etc/xray/owrt-remote-client.json ] || return 1
+	printf '%s' /etc/xray/owrt-remote-client.json
+}
+
+# These records are per operation and boot. Only the journal survives a reboot.
+core_recovery_record() {
+	printf '%s/%s' "$(xray_runtime_dir)" "core-recovery-$1"
+}
+
+core_recovery_ready() {
+	local ready
+	read -r ready 2>/dev/null <"$(core_recovery_record ready)" &&
+		[ "$ready" = "$operation:$current_boot:$config_inode" ]
+}
+
+core_recovery_prepare() {
+	local store
+	store="$(core_store)" || return 1
+	core_archive_ok "$store/$from.gz" "$from" || return 1
+	[ -f "$store/config-$config_hash" ] && [ ! -L "$store/config-$config_hash" ] &&
+		[ "$(xray_digest "$store/config-$config_hash")" = "$config_hash" ] || return 1
+	if [ "$(xray_digest "$config")" != "$config_hash" ]; then
+		core_snapshot_config "$store/config-$config_hash" "$config" "$config_hash" || return 1
+	fi
+	core_managed_boot || return 1
+	[ "$(core_version "$(core_runtime_bin "$from")")" = "$from_version" ] || return 1
+	config_inode="$(stat -c '%d:%i' "$config")" || return 1
+	printf '%s\n' "$operation:$current_boot:$config_inode" >"$(core_recovery_record ready)"
+}
+
+core_source_snapshot() (
+	local binary snapshot launch recorded_pid recorded_birth recorded_version
+	binary="$(core_runtime_bin "$from")"
+	snapshot="$(core_active_snapshot)" || return 1
+	set -- $snapshot
+	[ "$1:$2:$4:$5" = "$pid:$started:$config_inode:$config_hash" ] &&
+		[ "$(xray_digest "/proc/$pid/exe")" = "$from" ] || return 1
+	read -r launch 2>/dev/null <"$(core_recovery_record launch)" &&
+		[ "$launch" = "$operation:$current_boot:$pid:$started:$config_inode" ] || return 1
+	# The version record is written by the launcher after probing the selected executable.
+	read -r recorded_pid recorded_birth recorded_version <"$(xray_runtime_dir)/core-version" 2>/dev/null &&
+		[ "$recorded_pid:$recorded_birth:$recorded_version" = "$pid:$started:${from_version#v}" ] &&
+		[ "$(core_active_snapshot)" = "$snapshot" ] || return 1
+	printf '%s' "$snapshot"
+)
+
+# Read only the instance owned by this agent. An unknown registration blocks recovery.
+core_recovery_instance() {
+	local listing
+	listing="$(ubus -t 3 call service list '{"name":"owrt-remote","verbose":true}')" || return 1
+	command="$(printf '%s' "$listing" | jsonfilter -e '@["owrt-remote"].instances.xray.command[0]')"
+	running="$(printf '%s' "$listing" | jsonfilter -e '@["owrt-remote"].instances.xray.running')"
+	case "$command:$running" in
+		:) ;;
+		/usr/sbin/owrt-remote:true|/usr/sbin/owrt-remote:false)
+			[ "$(printf '%s' "$listing" | jsonfilter -e '@["owrt-remote"].instances.xray.command[1]')" = run ] &&
+				[ -z "$(printf '%s' "$listing" | jsonfilter -e '@["owrt-remote"].instances.xray.command[2]')" ] || return 1 ;;
+		*) return 1 ;;
+	esac
+	pid="$(printf '%s' "$listing" | jsonfilter -e '@["owrt-remote"].instances.xray.pid')"
+	[ -n "$command" ] || [ -z "$pid" ] || return 1
+	case "$pid" in
+		''|0) started='' ;;
+		*[!0-9]*) return 1 ;;
+		*) started="$(xray_process_start "$pid")" || started='' ;;
+	esac
+}
+
+core_recover_locked() {
+	local mode="$1" expected="${2:-}" config config_inode current_boot now command running pid started
+	local snapshot observed seen key next delay prepared=0
+	core_read && { [ -z "$expected" ] || [ "$operation" = "$expected" ]; } || return 1
+	case "$phase" in COMMITTED|ROLLED_BACK) return 0 ;; esac
+	current_boot="$(core_boot_id)" && now="$(core_now)" || return 1
+	if [ "$phase" != RESTORING ]; then
+		if [ "$boot" != "$current_boot" ]; then reason=boot
+		elif [ "$mode" = boot ]; then return 1
+		elif [ "$mode" = manual ]; then reason=manual
+		elif [ "$now" -ge "$deadline" ]; then reason=timeout
+		elif [ "$mode" = failed ]; then reason=failed
+		elif [ "$(xray_process_start "$owner")" != "$birth" ]; then reason=interrupted
+		else return 0
+		fi
+		phase=RESTORING
+		core_write || return 1
+	fi
+	config="$(core_tx_config)" || return 1
+	if [ "$mode" = boot ]; then
+		core_recovery_prepare || return 1
+		# init registers the instance after this command returns.
+		printf '%s %s 45\n' "$operation:$current_boot" "$(( $(core_now) + 45 ))" >"$(core_recovery_record retry)"
+		return
+	fi
+
+	core_recovery_instance || return 1
+
+	config_inode="$(stat -c '%d:%i' "$config" 2>/dev/null)" || config_inode=''
+	if [ "$running" = true ] && [ -n "$started" ] && core_recovery_ready &&
+		snapshot="$(core_source_snapshot)"; then
+		# Let startup failures surface before accepting the same process on a later pass.
+		key="$operation:$current_boot:$snapshot"
+		if read -r seen observed 2>/dev/null <"$(core_recovery_record observed)" &&
+			[ "$observed" = "$key" ]; then
+			[ "$now" -ge "$((seen + 2))" ] || return 0
+			phase=ROLLED_BACK
+			core_write || return 1
+			core_worker_seal || log 'Core: task receipt persistence deferred'
+			core_trim || log 'Core: retained cache maintenance deferred'
+		else
+			printf '%s %s\n' "$now" "$key" >"$(core_recovery_record observed)" || return 1
+		fi
+		return 0
+	fi
+	rm -f "$(core_recovery_record observed)" || return 1
+
+	# A supervised launcher may be waiting indefinitely for the selected WAN.
+	if [ "$running" = true ] && [ -n "$started" ] && [ "/proc/$pid/exe" -ef /bin/sh ] &&
+		core_recovery_ready && truthy "$(uci_get wan_direct 0)" && ! wan_select_interface >/dev/null; then
+		return 0
+	fi
+
+	# Allow procd's own respawn budget to run first. Back off across watchdog/CLI handoffs.
+	if read -r key next delay 2>/dev/null <"$(core_recovery_record retry)" &&
+		[ "$key" = "$operation:$current_boot" ]; then
+		[ "$now" -ge "$next" ] || return 0
+		delay=$((delay * 2))
+		[ "$delay" -le 300 ] || delay=300
+	else
+		delay=45
+	fi
+	# Validate and restore before stopping a possibly usable instance. Re-read
+	# procd because its respawn may have changed the PID during archive checks.
+	if core_recovery_prepare && core_recovery_instance; then prepared=1; fi
+	now="$(core_now)" || return 1
+	printf '%s %s %s\n' "$operation:$current_boot" "$((now + delay))" "$delay" >"$(core_recovery_record retry)" ||
+		return 1
+	[ "$prepared" = 1 ] || return 1
+	if [ -n "$command" ]; then
+		if [ "$running" = true ] && [ -n "$started" ]; then
+			core_procd_stop "$pid" "$started" || return 1
+		else
+			core_procd stop || return 1
+		fi
+	fi
+	# core_managed_boot has released bootstrap. Registration leaves RESTORING intact.
+	core_procd start
+}
+
+core_recover() (
+	umask 077
+	core_has_journal || return 0
+	core_pending || return 0
+	core_update_locks || return 1
+	xray_bootstrap_lock transport 1 || return 1
+	trap 'XRAY_LOCK="$(xray_runtime_dir)/transport-lock"; xray_bootstrap_unlock' EXIT
+	core_mutation_lock || return 1
+	if [ "${core_task_action:-}" = recover ]; then
+		local phase generation operation boot deadline owner birth from from_version target target_version config_hash
+		local older older_version oldest oldest_version assets reason receipt extra
+		core_read && core_pending || return 1
+		core_worker_bind recover || return 1
+	fi
+	core_recover_locked "$@"
+)
+
+core_watchdog() {
+	local ticks=0
+	while :; do
+		if core_pending && ! core_recover watchdog; then
+			if [ "$ticks" -eq 0 ]; then log 'Core: recovery waiting for locks or verified rollback data'; fi
+			ticks=$(( (ticks+1) % 15 ))
+		else
+			ticks=0
+		fi
+		sleep 2
+	done
+}
+
+core_tx_status() (
+	local recovery=''
+	if ! core_has_journal; then printf '{"phase":"idle"}\n'; return; fi
+	if ! core_read; then printf '{"phase":"blocked"}\n'; return; fi
+	case "$phase" in
+		RESTORING|ROLLED_BACK) recovery=',"remote_channels":"unverified"' ;;
+	esac
+	printf '{"phase":"%s","generation":%s,"operation":"%s","from":"%s","target":"%s","from_sha256":"%s","target_sha256":"%s","reason":"%s","receipt":"%s"%s}\n' \
+		"$phase" "$generation" "$operation" "$from_version" "$target_version" "$from" "$target" "$reason" "$receipt" "$recovery"
+)
+
+core_retained_rollbacks() (
+	printf '['
+	if core_read; then
+		case "$phase" in
+			COMMITTED) core_history_after_commit ;;
+			ROLLED_BACK) ;;
+			*) printf ']'; return ;;
+		esac
+		separator=''
+		for pair in "$older_version:$older" "$oldest_version:$oldest"; do
+			[ "$pair" != '-:-' ] || continue
+			printf '%s{"version":"%s","digest":"%s"}' "$separator" "${pair%:*}" "${pair#*:}"
+			separator=,
+		done
+	fi
+	printf ']'
+)
+
+core_trial_post() (
+	local url token reply
+	url="$(core_hub_url)" && token="$(transport_active_identity)" || return 1
+	printf '%s\n' "$token" | grep -Eq '^[A-Za-z0-9_-]{43}$' || return 1
+	printf 'Authorization: Bearer %s\n' "$token" >"$scratch_dir/auth" || return 1
+	fetch_file "$url/$1" "$scratch_dir/response" "$scratch_dir" 262144 15000 2>/dev/null || return 1
+	reply="$scratch_dir/response"
+	[ "$(jsonfilter -i "$reply" -e '@.ok')" = true ]
+)
+
+core_trial_tuple() {
+	printf '{"id":"%s","operation":"%s","generation":%s,"sha256":"%s"}' "$router" "$operation" "$generation" "$target"
+}
+
+core_receipt() {
+	local path="$scratch_dir/response" key
+	[ "$(jsonfilter -i "$path" -e '@.core_receipt.id')" = "$router" ] &&
+	[ "$(jsonfilter -i "$path" -e '@.core_receipt.operation')" = "$operation" ] &&
+	[ "$(jsonfilter -i "$path" -e '@.core_receipt.generation')" = "$generation" ] &&
+	[ "$(jsonfilter -i "$path" -e '@.core_receipt.sha256')" = "$target" ] || return 1
+	key="$(jsonfilter -i "$path" -e '@.core_receipt.receipt')" || return 1
+	printf '%s\n' "$key" | grep -Eq '^[0-9a-f]{64}$' && printf '%s' "$key"
+}
+
+core_candidate_selection() {
+	local candidate_dir manifest cache
+	cache="${store%/*}"
+	candidate_dir="$cache/candidates/$channel-$version"
+	core_private_dir "$cache/candidates" && core_private_dir "$candidate_dir" || return 1
+	set -- "$candidate_dir"/manifest-*.json
+	[ "$#" = 1 ] && core_manifest "$1" &&
+	[ "$1" = "$candidate_dir/manifest-$(xray_digest "$1").json" ] || return 1
+	candidate="$candidate_dir/xray"
+	core_verify_file "$candidate" || return 1
+	target="$digest"
+	target_version="$version"
+}
+
+core_space() {
+	local reserve="${1:-0}" ram scratch flash state_flash required
+	ram="$(awk '$1=="MemAvailable:" {print $2; exit}' /proc/meminfo)"
+	scratch="$(df -Pk "$runtime" | awk 'NR == 2 {print $4}')"
+	flash="$(df -Pk "$store" | awk 'NR == 2 {print $4}')"
+	state_flash="$(df -Pk "$core_update_dir" | awk 'NR == 2 {print $4}')"
+	required="$(( (source_size + size + 1023) / 1024 ))"
+	[ "${ram:-0}" -ge "$((32768 + required))" ] &&
+	[ "${scratch:-0}" -ge "$((2048 + required))" ] &&
+	[ "${flash:-0}" -ge "$((3072 + reserve))" ] && [ "${state_flash:-0}" -ge 3072 ]
+}
+
+core_history_after_commit() {
+	[ "$from" != "$target" ] || return 0
+	if [ "$older" = "$target" ]; then older="$oldest"; older_version="$oldest_version"; fi
+	oldest="$older"; oldest_version="$older_version"
+	older="$from"; older_version="$from_version"
+}
+
+core_trim() (
+	local path hash current keep1 keep2
+	core_read || return 1
+	store="$(core_store)" || return 1
+	case "$phase" in
+		COMMITTED) current="$target"; core_history_after_commit; keep1="$older"; keep2="$oldest" ;;
+		ROLLED_BACK) current="$from"; keep1="$older"; keep2="$oldest" ;;
+		*) return 1 ;;
+	esac
+	for path in "$store/"*.gz; do
+		[ -f "$path" ] && [ ! -L "$path" ] || continue
+		hash="${path##*/}"; hash="${hash%.gz}"
+		printf '%s\n' "$hash" | grep -Eq '^[0-9a-f]{64}$' || continue
+		case "$hash" in "$current"|"$keep1"|"$keep2") ;; *) rm -f "$path" || return 1 ;; esac
+	done
+	for path in "$(xray_runtime_dir)"/xray-*; do
+		[ -f "$path" ] && [ ! -L "$path" ] || continue
+		hash="${path##*/xray-}"
+		printf '%s\n' "$hash" | grep -Eq '^[0-9a-f]{64}$' || continue
+		[ "$hash" = "$current" ] || rm -f "$path" || return 1
+	done
+	for path in "$store/"/config-*; do
+		[ -f "$path" ] && [ ! -L "$path" ] || continue
+		hash="${path##*/config-}"
+		printf '%s\n' "$hash" | grep -Eq '^[0-9a-f]{64}$' || continue
+		[ "$hash" = "$config_hash" ] || rm -f "$path" || return 1
+	done
+)
+
+core_begin() (
+	local action="$1" version="$2" channel="$3" scratch_dir="$4" cli_pid="$5" cli_birth="$6" id="$7"
+	local phase generation operation boot deadline owner birth from from_version target target_version config_hash
+	local older older_version oldest oldest_version assets reason receipt extra
+	local router runtime cache store config binary candidate digest archive asset size source_size active current previous elf
+	router="$(safe_id "$(uci_get router_id main)")"
+	runtime="$(xray_runtime_dir)"
+	[ "$runtime" = /tmp/owrt-xray ] || die 'Unexpected Xray runtime'
+	core_update_locks || die 'Agent update or boot trial busy'
+	core_persistent_mount "$core_update_dir" overlay || die 'The journal requires persistent storage'
+	xray_bootstrap_lock transport 1 || die 'Transport busy'
+	trap 'XRAY_LOCK="$runtime/transport-lock"; xray_bootstrap_unlock' EXIT
+	core_mutation_lock || die 'Heartbeat or WAN recovery busy'
+	core_other_transaction && die 'Another router transaction is pending'
+	core_pending && die 'Core recovery pending'
+	core_worker_seal || die 'Cannot preserve previous task receipt'
+	xray_bootstrap_lock bootstrap 1 || die 'Bootstrap busy'
+	trap 'xray_bootstrap_unlock; XRAY_LOCK="$runtime/transport-lock"; xray_bootstrap_unlock' EXIT
+	cache="$(xray_cache_dir)" &&
+		[ ! -L "${cache%/*}" ] && [ ! -L "$cache" ] && [ ! -L "$cache/core" ] &&
+		mkdir -p "$cache/core" && chmod 700 "$cache/core" &&
+		store="$(core_store)" || die 'Persistent core storage unavailable'
+	elf="$(core_elf_identity /bin/sh platform)" || die 'Unsupported userspace ELF'
+	config="$(core_tx_config)" && core_secure_transport "$config" || die 'Owned config and secure transport required'
+	binary="$(xray_bin_path)" || die 'Owned Xray unavailable'
+	case "$binary" in "$runtime"/xray|"$runtime"/xray_softfloat|"$runtime"/xray-*|/etc/owrt-remote/xray-boot/xray-*) ;;
+		*) die 'An orchestrator-managed Xray binary is required';;
+	esac
+	[ ! -L "$binary" ] || die 'Unsafe binary'
+	active="$(core_active_snapshot)" || die 'Owned procd Xray unavailable'
+	from="$(xray_digest "$binary")" && from_version="$(core_version "$binary")" || die 'Active binary identity unavailable'
+	printf '%s\n' "$from_version" | grep -Eq '^v[0-9]{1,4}\.[0-9]{1,3}\.[0-9]{1,3}$' || die 'Unexpected active version'
+	assets="$(tr '\000' '\n' <"/proc/${active%% *}/environ" | sed -n 's/^XRAY_LOCATION_ASSET=//p')"
+	[ -n "$assets" ] || assets="${binary%/*}"
+	core_asset_path "$assets" || die 'Unsafe Xray asset path'
+	generation=0; older=-; older_version=-; oldest=-; oldest_version=-
+	if core_has_journal; then
+		current="$from:$from_version"; previous="$assets"
+		core_read || die 'Invalid journal'
+		[ "$operation" != "$id" ] || die 'Journal operation ID already used'
+		case "$phase" in
+			COMMITTED)
+				[ "$current" = "$target:$target_version" ] || die 'Active core differs from journal'
+				core_history_after_commit ;;
+			ROLLED_BACK) [ "$current" = "$from:$from_version" ] || die 'Active core differs from journal' ;;
+			*) die 'Core recovery pending' ;;
+		esac
+		from="${current%:*}"; from_version="${current#*:}"; assets="$previous"
+	fi
+	case "$action" in
+		restart) target="$from"; target_version="$from_version"; candidate="$binary"; size="$(wc -c <"$binary")" ;;
+		rollback)
+			if [ "$version" = "$older_version" ] && [ "$version" = "$oldest_version" ] &&
+				[ "$older" != "$oldest" ]; then die 'Requested rollback version is ambiguous'; fi
+			case "$version" in
+				"$older_version") target="$older" ;;
+				"$oldest_version") target="$oldest" ;;
+				*) die 'Requested rollback version is absent' ;;
+			esac
+			target_version="$version"; candidate="$scratch_dir/rollback-xray"
+			core_archive_ok "$store/$target.gz" "$target" || die 'Retained rollback damaged'
+			size="$(gzip -dc "$store/$target.gz" | head -c 67108865 | wc -c)"
+			[ "$size" -gt 0 ] && [ "$size" -le 67108864 ] || die 'Invalid rollback size' ;;
+		*) core_candidate_selection || die 'Candidate or retained manifest failed integrity checks' ;;
+	esac
+	[ -z "${core_task_digest:-}" ] || [ "$target" = "$core_task_digest" ] || die 'Pinned digest mismatch'
+
+	case "$action" in
+		activate) [ "$from" != "$target" ] || die 'Candidate already active';;
+		upgrade|downgrade)
+			awk -v a="${from_version#v}" -v b="${target_version#v}" -v action="$action" 'BEGIN {
+				split(a,old,"."); split(b,new,".")
+				for (i=1;i<=3;i++) if (old[i]+0 != new[i]+0)
+					exit (action == "upgrade" ? new[i]<=old[i] : new[i]>=old[i])
+				exit 1
+			}' || die 'Version direction does not match action' ;;
+	esac
+	source_size="$(wc -c <"$binary")"
+	[ "$source_size" -le 67108864 ] && core_space "$(( (source_size + size + 1023) / 1024 ))" ||
+		die 'Insufficient RAM, scratch or persistent storage for trial and rollback'
+	if [ "$action" = rollback ]; then core_unpack "$store/$target.gz" "$target" "$candidate" || die 'Retained rollback damaged'; fi
+	core_check_elf "$candidate" || die 'Candidate ELF/ABI mismatch'
+	version="$target_version"
+	config_hash="${active##* }"
+	cp "$config" "$scratch_dir/config.json" && [ "$(xray_digest "$scratch_dir/config.json")" = "$config_hash" ] &&
+		core_test_candidate "$candidate" "$assets" || die 'Candidate version or config test failed'
+	core_save_archive "$binary" "$from" && core_save_archive "$candidate" "$target" || die 'Verified persistent boot copies unavailable'
+	core_snapshot_config "$scratch_dir/config.json" "$store/config-$config_hash" "$config_hash" || die 'Cannot retain config'
+	case "$action" in
+		activate|upgrade|downgrade)
+			previous="$target:$target_version"
+			core_candidate_selection && [ "$target:$target_version" = "$previous" ] ||
+				die 'Candidate manifest changed during preparation' ;;
+	esac
+	printf '{"id":"%s"}\n' "$router" >"$scratch_dir/request" &&
+		core_trial_post api/agent/core-preflight || die 'HUB policy or current reverse-channel checks rejected the trial'
+	core_space && core_watchdog_running || die 'Recovery resources or watchdog unavailable'
+	[ "$(xray_digest "$binary")" = "$from" ] && [ "$(xray_digest "$candidate")" = "$target" ] &&
+		[ "$(core_active_snapshot)" = "$active" ] && ! core_other_transaction || die 'Active instance or candidate changed'
+	[ "$generation" -lt 999999999999 ] || die 'Journal generation exhausted'
+	generation=$((generation+1)); operation="$id"; boot="$(core_boot_id)"; deadline=$(( $(core_now) + 75 ))
+	owner="$cli_pid"; birth="$cli_birth"; reason=pending; receipt=-; phase=SWITCHING
+	core_worker_bind "$action" || die 'Cannot bind task to journal'
+	core_write || die 'Cannot persist switch intent'
+	xray_bootstrap_unlock
+	trap 'XRAY_LOCK="$runtime/transport-lock"; xray_bootstrap_unlock' EXIT
+	set -- $active
+	core_procd_stop "$1" "$2" || die 'Owned procd instance failed to stop'
+	phase=TRIAL
+	core_write && core_procd start || die 'Owned procd trial failed to start'
+)
+
+core_snapshot_config() (
+	local temp
+	temp="$(mktemp "${2%/*}/.config.XXXXXX")" || return 1
+	trap 'rm -f "$temp"' EXIT
+	cp "$1" "$temp" && [ "$(xray_digest "$temp")" = "$3" ] && mv -f "$temp" "$2" && sync
+)
+
+core_trial_snapshot() (
+	local binary config snapshot other other_birth other_version
+	binary="$(core_runtime_bin "$target")"
+	config="$(core_tx_config)" || return 1
+	snapshot="$(core_active_snapshot)" && [ "${snapshot##* }" = "$config_hash" ] &&
+		[ "$(xray_digest "$binary")" = "$target" ] || return 1
+	set -- $snapshot
+	read -r other other_birth other_version <"$(xray_runtime_dir)/core-version" &&
+		[ "$1:$2:${target_version#v}" = "$other:$other_birth:$other_version" ] || return 1
+	printf '%s' "$snapshot"
+)
+
+core_commit() (
+	local expected="$1" evidence="$2" accepted="$3"
+	core_update_locks && xray_bootstrap_lock transport 1 || return 1
+	trap 'XRAY_LOCK="$(xray_runtime_dir)/transport-lock"; xray_bootstrap_unlock' EXIT
+	core_read && [ "$phase:$operation:$boot" = "TRIAL:$expected:$(core_boot_id)" ] &&
+		[ "$(core_now)" -lt "$deadline" ] && [ "$(core_trial_snapshot)" = "$evidence" ] || return 1
+	phase=COMMITTED; reason=accepted; receipt="$accepted"
+	core_write || return 1
+	core_worker_seal || log 'Core: task receipt persistence deferred'
+	core_trim || log 'Core: retained cache maintenance deferred'
+)
+
+core_manager() (
+	umask 077
+	local action="${1:-}" version='' channel='' confirm='' runtime scratch_dir router id cli_pid cli_birth
+	local phase generation operation boot deadline owner birth from from_version target target_version config_hash
+	local older older_version oldest oldest_version assets reason receipt extra snapshot accepted startup_deadline
+	[ "$#" -gt 0 ] || die 'Core action required'
+	shift
+	case "$action" in
+		status) [ "$#" = 0 ] || die 'status takes no options'; core_tx_status; return ;;
+		recover) [ "$#" = 1 ] && [ "$1" = --confirm ] || die 'recover requires --confirm'
+			[ "$(id -u)" = 0 ] && [ -r /etc/openwrt_release ] || die 'OpenWrt root required'
+			core_recover manual && core_tx_status; return ;;
+		activate|upgrade|downgrade|restart|rollback) ;;
+		*) die 'Invalid core action' ;;
+	esac
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+			--confirm) [ -z "$confirm" ] || die 'Duplicate confirmation'; confirm=1; shift ;;
+			--version|--channel)
+				[ "$#" -ge 2 ] && [ -n "$2" ] || die 'Missing option value'
+				case "$1" in
+					--version) [ -z "$version" ] || die 'Duplicate version'; version="$2";;
+					--channel) [ -z "$channel" ] || die 'Duplicate channel'; channel="$2";;
+				esac
+				shift 2 ;;
+			*) die 'Invalid core option' ;;
+		esac
+	done
+	[ "$confirm" = 1 ] || die 'Explicit --confirm required'
+	case "$action" in
+		restart) [ -z "$version$channel" ] || die 'restart accepts only --confirm' ;;
+		rollback) [ -z "$channel" ] || die 'rollback selects a retained version without a channel' ;;
+	esac
+	[ "$action" = restart ] || printf '%s\n' "$version" | grep -Eq '^v[0-9]{1,4}\.[0-9]{1,3}\.[0-9]{1,3}$' ||
+		die 'A pinned vX.Y.Z version is required'
+	channel="${channel:-stable}"
+	case "$channel" in stable|testing) ;; *) die 'Invalid channel';; esac
+	[ "$(id -u)" = 0 ] && core_stage_available || die 'OpenWrt root and core dependencies required'
+	core_watchdog_running || die 'The supervised core watchdog must be running'
+	runtime="$(xray_runtime_dir)"
+	[ "$runtime" = /tmp/owrt-xray ] && mkdir -p "$runtime" && core_private_dir "$runtime" || die 'Unsafe runtime'
+	scratch_dir="$(mktemp -d "$runtime/.core-trial.XXXXXX")" || die 'Scratch unavailable'
+	trap 'rm -f "$scratch_dir/"*; rmdir "$scratch_dir"' EXIT
+	trap 'exit 1' HUP INT TERM
+	read -r cli_pid extra </proc/self/stat && cli_birth="$(xray_process_start "$cli_pid")" &&
+		id="${core_task_operation:-$(cat /proc/sys/kernel/random/uuid)}" || die 'Cannot create operation identity'
+	xray_valid_uuid "$id" || die 'Invalid operation identity'
+	router="$(safe_id "$(uci_get router_id main)")"
+	if core_begin "$action" "$version" "$channel" "$scratch_dir" "$cli_pid" "$cli_birth" "$id" &&
+		core_read && [ "$phase:$operation" = "TRIAL:$id" ]; then
+		startup_deadline=$((deadline - 50))
+		while [ "$(core_now)" -lt "$deadline" ]; do
+			if snapshot="$(core_trial_snapshot)"; then
+				startup_deadline="$deadline"
+				heartbeat_json '' bound "$(core_trial_tuple)" >"$scratch_dir/request" &&
+					core_trial_post api/heartbeat && accepted="$(core_receipt)" &&
+					core_commit "$operation" "$snapshot" "$accepted" && { core_tx_status; return 0; }
+			elif [ "$(core_now)" -ge "$startup_deadline" ]; then
+				break
+			fi
+			sleep 2
+		done
+	fi
+	# Only recover this invocation's journal. Another CLI may have won admission.
+	if core_read && [ "$operation" = "$id" ]; then core_recover failed "$id" || true; fi
+	core_tx_status
+	return 1
+)
+
+# A task ledger entry is written before invoking the C2/C3 operation. A
+# restarted worker only reconciles that entry with the C3 journal.
+core_worker_capacity() (
+	local count=0 local_count=0 entry
+	for entry in "$1"/[0-9a-f]* "$1"/local-[0-9a-f][0-9a-f][0-9a-f]*; do
+		[ -f "$entry" ] || continue
+		count=$((count + 1))
+		case "${entry##*/}" in local-*) local_count=$((local_count + 1)) ;; esac
+	done
+	[ "$count" -lt 128 ] &&
+		{ [ "${2:-remote}" != local ] || [ "$local_count" -lt 127 ]; }
+)
+
+core_worker_space() {
+	local free
+	free="$(df -Pk "$1" | awk 'NR == 2 {print $4}')"
+	[ "${free:-0}" -ge 3072 ]
+}
+
+# These records live on the journal filesystem. Never change a bound record
+# without holding the C3 update locks, shared by CLI, LuCI, worker and watchdog.
+core_worker_write() (
+	umask 077
+	local path="$1" temp="${1%/*}/.receipt-next" lock="${1%/*}/.receipt-lock"
+	shift
+	[ ! -L "$lock" ] && [ ! -L "$temp" ] || return 1
+	exec 9>>"$lock"
+	flock -x -w 1 9 || return 1
+	trap 'rm -f "$temp"' EXIT
+	printf '%s\n' "$*" >"$temp" && sync && mv -f "$temp" "$path" && sync
+)
+
+core_worker_record() {
+	core_worker_write "$record" "$1" "$2" "$action" "${version:--}" "${channel:--}" "${digest:--}" \
+		"$router" "${saved_generation:--}" "${saved_target:--}"
+}
+
+core_worker_bind() (
+	[ -n "${core_task_record:-}" ] || return 0
+	local state id task_action version channel digest router bound_generation bound_target
+	read -r state id task_action version channel digest router bound_generation bound_target <"$core_task_record" || return 1
+	[ "$bound_generation:$bound_target" = -:- ] || return 1
+	[ "$state:$id:$task_action:$router" = "reserved:$core_task_operation:$1:$(safe_id "$(uci_get router_id main)")" ] || return 1
+	if [ "$task_action" != recover ]; then
+		[ "$id" = "$operation" ] && { [ "$digest" = - ] || [ "$digest" = "$target" ]; } || return 1
+		[ "$version" = - ] || [ "$version" = "$target_version" ] || return 1
+	fi
+	core_worker_write "$core_task_record" intent "$operation" "$task_action" "$version" "$channel" "$digest" "$router" "$generation" "$target"
+)
+
+core_worker_reconcile() (
+	local journal="$1" gen="${2:--}" hash="${3:--}" task_action="${4:-}" task_digest="${5:--}"
+	local phase generation operation boot deadline owner birth from from_version target target_version config_hash
+	local older older_version oldest oldest_version assets reason receipt extra
+	# C4 formerly wrote "-" for a recovery that never selected a journal.
+	if [ "$task_action:$journal:$gen" = recover:-:- ]; then printf failed; return; fi
+	core_has_journal || { printf unknown; return; }
+	core_read || { printf unknown; return; }
+	if [ "$operation" != "$journal" ]; then
+		# Binding is durable before SWITCHING. Its predecessor is evidence
+		# that SWITCHING never became durable, even after a reboot.
+		if [ "$gen" != - ] && [ "$task_action" != recover ] &&
+			[ "$generation" = "$((gen - 1))" ] &&
+			{ [ "$phase" = COMMITTED ] || [ "$phase" = ROLLED_BACK ]; }; then
+			printf failed
+		else
+			printf unknown
+		fi
+		return
+	fi
+	if { [ "$gen" != - ] && [ "$generation" != "$gen" ]; } ||
+		{ [ "$hash" != - ] && [ "$target" != "$hash" ]; } ||
+		{ [ "$task_digest" != - ] && [ "$target" != "$task_digest" ]; }; then
+		printf unknown
+		return
+	fi
+	case "$phase" in
+		SWITCHING) printf switching ;;
+		TRIAL) printf trial ;;
+		RESTORING) printf restoring ;;
+		COMMITTED)
+			if [ "$task_action" = recover ]; then printf failed; else printf committed; fi ;;
+		ROLLED_BACK) printf rolled_back ;;
+		*) printf unknown ;;
+	esac
+)
+
+# Called under the journal locks, including before any new generation can
+# replace the old one. A crash after the terminal journal is safe at this gate.
+core_worker_seal() (
+	local ledger="$core_update_dir/core-tasks" record saved journal action version channel digest
+	local router saved_generation saved_target status request identity blocked=0
+	[ -e "$ledger" ] || return 0
+	core_private_dir "$ledger" || return 1
+	identity="$(safe_id "$(uci_get router_id main)")"
+	for record in "$ledger"/[0-9a-f]* "$ledger"/local-[0-9a-f][0-9a-f][0-9a-f]*; do
+		[ -f "$record" ] || continue
+		[ ! -L "$record" ] &&
+			read -r saved journal action version channel digest router saved_generation saved_target <"$record" || return 1
+		[ "$saved" = intent ] || continue
+		case "$action" in prepare|catalog) continue ;; esac
+		request="${record##*/}"; request="${request#local-}"
+		core_worker_owner || return 1
+		status="$(core_worker_reconcile "$journal" "$saved_generation" "$saved_target" "$action" "$digest")"
+		case "$status" in
+			committed|rolled_back|failed) core_worker_record "$status" "$journal" || return 1 ;;
+			*) blocked=1 ;;
+		esac
+	done
+	[ "$blocked" = 0 ]
+)
+
+core_worker_operation() {
+	printf '%s' "$1" | sed 's/^\(........\)\(....\)\(....\)\(....\)/\1-\2-\3-\4-/'
+}
+
+core_worker_owner() {
+	printf '%s\n' "$request" | grep -Eq '^[0-9a-f]{32}$' || return 1
+	if [ -z "$router" ]; then
+		[ -z "$saved_generation$saved_target" ] || return 1
+	else
+		[ "$router" = "$identity" ] || return 1
+	fi
+	router="$identity"
+	saved_generation="${saved_generation:--}"; saved_target="${saved_target:--}"
+	printf '%s\n' "$saved_generation" | grep -Eq '^(-|[1-9][0-9]{0,11})$' &&
+		printf '%s\n' "$saved_target" | grep -Eq '^(-|[0-9a-f]{64})$' || return 1
+	if [ "$saved_generation" = - ]; then
+		[ "$saved_target" = - ] || return 1
+	else
+		[ "$saved_target" != - ] && { [ "${digest:--}" = - ] || [ "$digest" = "$saved_target" ]; } || return 1
+	fi
+	(
+		[ "$version" != - ] || version=''
+		[ "$channel" != - ] || channel=''
+		[ "$digest" != - ] || digest=''
+		core_task_parameters
+	) || return 1
+	[ "$journal" = "$(core_worker_operation "$request")" ] ||
+		{ [ "$action" = recover ] && { xray_valid_uuid "$journal" || [ "$journal:$saved_generation" = -:- ]; }; }
+}
+
+core_local_task() (
+	umask 077
+	local ledger="$core_update_dir/core-tasks" id action version channel digest old state router now boot stamp cutoff
+	[ -d "$ledger" ] && core_private_dir "$ledger" || return 1
+	case "$1:$#" in
+		status:1)
+			local record request journal identity saved_generation saved_target
+			id="$(jsonfilter -i "$ledger/local-inbox" -e '@.task.request_id' 2>/dev/null)" || return 1
+			[ "${#id}" = 32 ] && printf '%s\n' "$id" | grep -Eq '^[0-9a-f]{32}$' || return 1
+			state=queued
+			record="$ledger/local-$id"; request="$id"
+			if read -r state journal action version channel digest router saved_generation saved_target <"$record" 2>/dev/null; then
+				if [ "$state" = intent ]; then
+					identity="$(safe_id "$(uci_get router_id main)")"
+					core_worker_owner || return 1
+					state="$(core_worker_reconcile "$journal" "$saved_generation" "$saved_target" "$action" "$digest")"
+					case "$state" in
+						switching|trial|restoring|unknown) ;;
+						*) state=preparing ;;
+					esac
+				fi
+			else
+				state=queued
+			fi
+			printf '%s %s\n' "$id" "$state"
+			return ;;
+		catalog:1)
+			[ -f "$ledger/local-catalog" ] && cat "$ledger/local-catalog"
+			return ;;
+		submit:6) ;;
+		*) return 1 ;;
+	esac
+	id="$2"; action="$3"; version="$4"; channel="$5"; digest="$6"
+	[ "${#id}" = 32 ] && printf '%s\n' "$id" | grep -Eq '^[0-9a-f]{32}$' || return 1
+	core_task_parameters || return 1
+	router="$(safe_id "$(uci_get router_id main)")"
+	printf '%s\n' "$router" | grep -Eq '^[A-Za-z0-9_.-]{1,64}$' || return 1
+	[ ! -L "$ledger/local-lock" ] || return 1
+	exec 4>>"$ledger/local-lock"
+	flock -nx 4 || return 1
+	if [ "$action" = catalog ]; then
+		core_worker_write "$ledger/.catalog-request" pending
+		return
+	fi
+	cutoff="$(core_local_cutoff "$ledger")" || return 1
+	stamp="$(core_local_stamp "$id")" || return 1
+	now="$(date +%s)" || return 1
+	[ "$stamp" -gt "$cutoff" ] && [ "$stamp" -le "$now" ] || return 1
+	if [ "$stamp" -le "$((now - 300))" ]; then
+		core_worker_write "$ledger/.local-cutoff" "$((now - 300))"
+		return 1
+	fi
+	core_local_prune "$ledger" || return 1
+	if [ -r "$ledger/local-inbox" ]; then
+		old="$(jsonfilter -i "$ledger/local-inbox" -e '@.task.request_id')" || return 1
+		printf '%s\n' "$old" | grep -Eq '^[0-9a-f]{32}$' || return 1
+		read -r state old <"$ledger/local-$old" || return 1
+		case "$state" in committed|rolled_back|failed) ;; *) return 1 ;; esac
+	fi
+	[ ! -e "$ledger/local-$id" ] || return 1
+	core_worker_capacity "$ledger" local && core_worker_space "$ledger" || return 1
+	now="$(core_now)" && boot="$(core_boot_id)" || return 1
+	printf '{"task":{"router_id":"%s","request_id":"%s","ttl":300,"expires":%s,"boot":"%s","action":"%s","version":"%s","channel":"%s","digest":"%s"}}\n' \
+		"$router" "$id" "$((now + 300))" "$boot" "$action" "$version" "$channel" "$digest" >"$ledger/.local-inbox" &&
+		sync && mv -f "$ledger/.local-inbox" "$ledger/local-inbox" && sync
+)
+
+core_local_stamp() {
+	printf '%s\n' "$1" | grep -Eq '^[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$' || return 1
+	local prefix="${1%????????????????????}"
+	printf '%s\n' "$((0x$prefix))"
+}
+
+core_local_cutoff() (
+	local file="$1/.local-cutoff" cutoff=0
+	if [ -e "$file" ] || [ -L "$file" ]; then
+		[ -f "$file" ] && [ ! -L "$file" ] && read -r cutoff <"$file" || return 1
+		printf '%s\n' "$cutoff" | grep -Eq '^(0|[1-9][0-9]{0,11})$' || return 1
+	fi
+	printf '%s\n' "$cutoff"
+)
+
+core_local_prune() (
+	local ledger="$1" cutoff current record request stamp state now changed=0
+	cutoff="$(core_local_cutoff "$ledger")" && now="$(date +%s)" || return 1
+	current=''
+	if [ -e "$ledger/local-inbox" ]; then
+		current="$(jsonfilter -i "$ledger/local-inbox" -e '@.task.request_id')" || return 1
+		printf '%s\n' "$current" | grep -Eq '^[0-9a-f]{32}$' || return 1
+	fi
+	for record in "$ledger"/local-[0-9a-f][0-9a-f][0-9a-f]*; do
+		[ -f "$record" ] && [ ! -L "$record" ] || continue
+		request="${record##*/local-}"
+		[ "$request" != "$current" ] || continue
+		read -r state _ <"$record" || return 1
+		case "$state" in committed|rolled_back|failed) ;; *) continue ;; esac
+		stamp="$(core_local_stamp "$request")" || stamp=0
+		if [ "$stamp" -gt "$cutoff" ]; then
+			[ "$stamp" -le "$((now - 300))" ] || continue
+			cutoff=$((now - 300))
+			core_worker_write "$ledger/.local-cutoff" "$cutoff" || return 1
+		fi
+		rm -f "$record" || return 1
+		changed=1
+	done
+	[ "$changed" = 0 ] || sync
+)
+
+core_task_parameters() {
+	case "$action" in
+		prepare|activate|upgrade|downgrade|rollback)
+			case "$version" in *[!v0-9.]*) return 1 ;; esac
+			[ "${#digest}" = 64 ] || return 1
+			printf '%s\n' "$version" | grep -Eq '^v[0-9]{1,4}\.[0-9]{1,3}\.[0-9]{1,3}$' &&
+				printf '%s\n' "$digest" | grep -Eq '^[0-9a-f]{64}$' || return 1
+			if [ "$action" = rollback ]; then
+				[ -z "$channel" ]
+			else
+				case "$channel" in stable|testing) return 0 ;; *) return 1 ;; esac
+			fi ;;
+		restart|recover) [ -z "$version$channel$digest" ] ;;
+		catalog) [ "${local_task:-1}" = 1 ] && [ -z "$version$channel$digest" ] ;;
+		*) return 1 ;;
+	esac
+}
+
+core_worker_finish() (
+	core_update_locks && core_worker_seal
+)
+
+core_worker_poll() (
+	local ledger="$1" router="$2" scratch_dir="$3" local_task="${4:-0}" started request action version channel
+	local digest ttl operation status record saved sequence journal manifest expires remaining claimed identity="$2"
+	local saved_action saved_version saved_channel saved_digest saved_router saved_generation saved_target
+	started="$(core_now)" || return
+	if [ "$local_task" = 1 ]; then
+		cp "$ledger/local-inbox" "$scratch_dir/response" || return
+	else
+		# A full or unwritable ledger must not turn an offered task into an
+		# irrevocable claim. Polling is read-only until its record is durable.
+		printf '{"id":"%s","protocol":2}\n' "$router" >"$scratch_dir/request" || return
+		core_trial_post api/agent/core-task || return 2
+		# A successful empty offer proves any leftover unstarted offer can
+		# be dropped. A failed poll supplies no such evidence.
+		core_worker_drop_offers "$(jsonfilter -i "$scratch_dir/response" -e '@.task.request_id')" || return 1
+	fi
+	request="$(jsonfilter -i "$scratch_dir/response" -e '@.task.request_id')" || return 2
+	[ -n "$request" ] && [ "$request" != null ] || return 2
+	printf '%s\n' "$request" | grep -Eq '^[0-9a-f]{32}$' || return 1
+	[ "$(jsonfilter -i "$scratch_dir/response" -e '@.task.router_id')" = "$router" ] || return
+	record="$ledger/$request"
+	if [ "$local_task" = 1 ]; then record="$ledger/local-$request"; fi
+	operation="$(core_worker_operation "$request")"
+	action="$(jsonfilter -i "$scratch_dir/response" -e '@.task.action')"
+	version="$(jsonfilter -i "$scratch_dir/response" -e '@.task.version')"
+	channel="$(jsonfilter -i "$scratch_dir/response" -e '@.task.channel')"
+	digest="$(jsonfilter -i "$scratch_dir/response" -e '@.task.digest')"
+	[ "$version" != null ] || version=''
+	[ "$channel" != null ] || channel=''
+	[ "$digest" != null ] || digest=''
+	core_task_parameters || return 1
+	ttl="$(jsonfilter -i "$scratch_dir/response" -e '@.task.ttl')"
+	printf '%s\n' "$ttl" | grep -Eq '^(0|[1-9][0-9]{0,2})$' && [ "$ttl" -le 300 ] || return
+	if [ "$local_task" = 1 ]; then
+		expires="$(jsonfilter -i "$scratch_dir/response" -e '@.task.expires')"
+		case "$expires" in ''|*[!0-9]*) return 1 ;; esac
+		remaining=$((expires - started))
+		if [ "$remaining" -le 0 ] ||
+			[ "$(jsonfilter -i "$scratch_dir/response" -e '@.task.boot')" != "$(core_boot_id)" ]; then
+			ttl=0
+		elif [ "$remaining" -lt "$ttl" ]; then
+			ttl="$remaining"
+		fi
+	fi
+	if [ ! -e "$record" ] && [ ! -L "$record" ]; then
+		if [ "$action" != catalog ]; then
+			if [ "$local_task" = 1 ]; then core_worker_capacity "$ledger" local || return 1
+			else core_worker_capacity "$ledger" || return 1
+			fi
+		fi
+		if [ "$local_task" != 1 ]; then
+			claimed="$(jsonfilter -i "$scratch_dir/response" -e '@.task.claimed')" || return 1
+			# An already claimed task without its reservation has lost
+			# evidence. Keep it unknown and do not start it again.
+			[ "$claimed" = 0 ] || return 1
+			core_worker_space "$ledger" || return 1
+		fi
+		core_worker_record offered "$operation" || return 1
+	fi
+	[ ! -L "$record" ] && [ -f "$record" ] &&
+		read -r saved journal saved_action saved_version saved_channel saved_digest saved_router saved_generation saved_target <"$record" || return 1
+	[ "$saved_action:$saved_version:$saved_channel:$saved_digest" = "$action:${version:--}:${channel:--}:${digest:--}" ] || return 1
+	(router="$saved_router"; version="$saved_version"; channel="$saved_channel"; digest="$saved_digest"; core_worker_owner) || return 1
+	case "$saved" in
+		offered)
+			if [ "$local_task" != 1 ]; then
+				claimed="$(jsonfilter -i "$scratch_dir/response" -e '@.task.claimed')" || return 1
+				case "$claimed" in
+					0) core_worker_space "$ledger" && core_worker_record offered "$operation" || return 1 ;;
+					1) ;;
+					*) return 1 ;;
+				esac
+				printf '{"id":"%s","claim":"%s"}\n' "$router" "$request" >"$scratch_dir/request" &&
+					core_trial_post api/agent/core-task || return 1
+				[ "$(jsonfilter -i "$scratch_dir/response" -e '@.task.request_id')" = "$request" ] &&
+					[ "$(jsonfilter -i "$scratch_dir/response" -e '@.task.claimed')" = 1 ] || return 1
+				expires="$(jsonfilter -i "$scratch_dir/response" -e '@.task.ttl')"
+				printf '%s\n' "$expires" | grep -Eq '^(0|[1-9][0-9]{0,2})$' || return 1
+				[ "$expires" -ge "$ttl" ] || ttl="$expires"
+			fi
+			status=failed
+			if [ "$(core_now)" -lt "$((started + ttl))" ]; then
+				core_worker_record reserved "$operation" || return 1
+				local core_task_operation="$operation" core_task_digest="$digest" core_task_action="$action" core_task_record="$record"
+				case "$action" in
+					catalog)
+						if core_stage catalog >"$ledger/.local-catalog" 2>/dev/null; then
+							sync && mv -f "$ledger/.local-catalog" "$ledger/local-catalog" && sync && status=committed
+						fi ;;
+					prepare)
+						printf '{"id":"%s"}\n' "$router" >"$scratch_dir/request" &&
+							core_trial_post api/agent/core-preflight &&
+							core_stage prepare --version "$version" --channel "$channel" >/dev/null 2>&1 || true ;;
+					recover) core_manager recover --confirm >/dev/null 2>&1 || true ;;
+					restart) core_manager restart --confirm >/dev/null 2>&1 || true ;;
+					rollback) core_manager rollback --version "$version" --confirm >/dev/null 2>&1 || true ;;
+					*) core_manager "$action" --version "$version" --channel "$channel" --confirm >/dev/null 2>&1 || true ;;
+				esac
+				case "$action" in
+					catalog) ;;
+					*) status='';;
+				esac
+			fi
+			if [ -n "$status" ]; then
+				[ "$status" != unknown ] || return 1
+				core_worker_record "$status" "$operation" || return 1
+			fi ;;
+	esac
+	# Re-read after the manager/watchdog has possibly sealed the receipt.
+	core_worker_finish || true
+	read -r saved journal saved_action saved_version saved_channel saved_digest saved_router saved_generation saved_target <"$record" || return 1
+	case "$saved" in
+		reserved)
+			# The serialized worker never retries an invocation. Binding
+			# always precedes the first journal write, including recovery.
+			core_worker_record failed "$journal" || return 1
+			status=failed ;;
+		publishing)
+			[ "$action" = prepare ] || return 1
+			manifest="$(core_task_publication="$operation" core_stage status --version "$version" --channel "$channel" 2>/dev/null)" || return 1
+			if [ "$(printf '%s' "$manifest" | jsonfilter -e '@.xray.sha256')" = "$digest" ]; then
+				status=committed
+			elif [ "$(printf '%s' "$manifest" | jsonfilter -e '@.status')" = absent ]; then
+				status=failed
+			else
+				return 1
+			fi
+			core_worker_record "$status" "$journal" || return 1 ;;
+		intent)
+			case "$action" in prepare|catalog) return 1 ;; esac
+			status="$(core_worker_reconcile "$journal" "$saved_generation" "$saved_target" "$action" "${digest:--}")"
+			# Terminal results must already have been sealed under lock.
+			case "$status" in switching|trial|restoring) ;; *) return 1 ;; esac ;;
+		committed|rolled_back|failed) status="$saved" ;;
+		*) return 1 ;;
+	esac
+	[ "$local_task" != 1 ] || return 0
+	case "$status" in switching) sequence=1 ;; trial) sequence=2 ;; restoring) sequence=3 ;; *) sequence=4 ;; esac
+	core_worker_ack "$status" "$sequence"
+)
+
+core_worker_ack() {
+	[ "$2" != 4 ] || sync || return 1
+	printf '{"id":"%s","request_id":"%s","sequence":%s,"state":"%s","protocol":2,"binding":{"action":"%s","digest":"%s","operation":"%s","generation":"%s","target":"%s"}}\n' \
+		"$router" "$request" "$2" "$1" "$action" "${digest:--}" "$journal" \
+		"${saved_generation:--}" "${saved_target:--}" >"$scratch_dir/request" &&
+		core_trial_post api/agent/core-task || return 1
+	[ "$2" != 4 ] || { rm -f "$ledger/$request" && sync; }
+}
+
+core_worker_drop_offers() {
+	local path state
+	for path in "$ledger"/[0-9a-f]*; do
+		[ -f "$path" ] && [ ! -L "$path" ] || continue
+		[ "${path##*/}" != "$1" ] || continue
+		read -r state _ <"$path" || return 1
+		[ "$state" = offered ] || continue
+		rm -f "$path" && sync || return 1
+	done
+}
+
+core_worker_drain() (
+	local ledger="$1" router="$2" scratch_dir="$3" identity="$2" record request state
+	local journal action version channel digest saved_generation saved_target
+	core_worker_finish || true
+	for record in "$ledger"/[0-9a-f]*; do
+		[ -f "$record" ] || continue
+		[ ! -L "$record" ] &&
+			read -r state journal action version channel digest router saved_generation saved_target <"$record" || return 1
+		case "$state" in committed|rolled_back|failed) ;; *) continue ;; esac
+		request="${record##*/}"
+		core_worker_owner && core_worker_ack "$state" 4 || return 1
+	done
+)
+
+core_worker_remote_pending() (
+	local record
+	for record in "$1"/[0-9a-f]*; do
+		[ -e "$record" ] || [ -L "$record" ] || continue
+		return 0
+	done
+	return 1
+)
+
+core_worker_cycle() (
+	local ledger="$1" router="$2" scratch_dir="$3" local_status remote_status=0 drain_status=0
+	[ ! -L "$ledger/local-lock" ] || return 1
+	exec 4>>"$ledger/local-lock"
+	flock -nx 4 || return 1
+	core_local_prune "$ledger" || log 'Core: local task history maintenance deferred'
+	core_worker_drain "$ledger" "$router" "$scratch_dir" || drain_status=$?
+	local_status=''
+	if [ -e "$ledger/local-inbox" ]; then
+		local_status="$(core_local_task status 2>/dev/null)" || return 1
+	fi
+	case "${local_status##* }" in
+		queued|offered)
+			# Recovery only works on the existing journal under the C3
+			# locks. It can resolve the very task blocking a remote claim.
+			if core_pending &&
+				[ "$(jsonfilter -i "$ledger/local-inbox" -e '@.task.action')" = recover ]; then
+				core_worker_poll "$ledger" "$router" "$scratch_dir" 1
+				return
+			fi ;;
+		''|committed|rolled_back|failed) ;;
+		*) core_worker_poll "$ledger" "$router" "$scratch_dir" 1; return ;;
+	esac
+	[ "$drain_status" = 0 ] || return 1
+	core_worker_poll "$ledger" "$router" "$scratch_dir" || remote_status=$?
+	[ "$remote_status" = 2 ] && ! core_worker_remote_pending "$ledger" || return 0
+	case "${local_status##* }" in
+		queued|offered) core_worker_poll "$ledger" "$router" "$scratch_dir" 1 ;;
+		*)
+			[ -f "$ledger/.catalog-request" ] || return 0
+			core_stage catalog >"$ledger/.local-catalog" 2>/dev/null &&
+				sync && mv -f "$ledger/.local-catalog" "$ledger/local-catalog" &&
+				rm -f "$ledger/.catalog-request" && sync ;;
+	esac
+)
+
+core_worker() (
+	umask 077
+	local ledger="$core_update_dir/core-tasks" runtime router scratch_dir
+	core_stage_available && [ "$(id -u)" = 0 ] || return 1
+	router="$(safe_id "$(uci_get router_id main)")"
+	printf '%s\n' "$router" | grep -Eq '^[A-Za-z0-9_.-]{1,64}$' || return 1
+	runtime="$(xray_runtime_dir)"
+	[ "$runtime" = /tmp/owrt-xray ] && mkdir -p "$runtime" && core_private_dir "$runtime" || return 1
+	[ ! -L "$runtime/core-worker.lock" ] || return 1
+	exec 5>>"$runtime/core-worker.lock"
+	flock -nx 5 || return 1
+	(core_update_locks && core_persistent_mount "$core_update_dir" overlay) || return 1
+	[ ! -L "$ledger" ] && mkdir -p "$ledger" && core_private_dir "$ledger" || return 1
+	scratch_dir="$runtime/core-worker"
+	[ ! -L "$scratch_dir" ] && mkdir -p "$scratch_dir" && core_private_dir "$scratch_dir" || return 1
+	while :; do
+		core_worker_cycle "$ledger" "$router" "$scratch_dir" || true
+		sleep 10
+	done
+)
+
+core_guarded_pilot() (
+	xray_bootstrap_lock transport || return 1
+	trap 'xray_bootstrap_unlock' EXIT
+	if [ -r /etc/openwrt_release ]; then core_mutation_lock || return 1; fi
+	core_pending && return 1
+	[ ! -e "$transport_dir/offline-journal" ] || return 1
+	pilot_start
+)
+
+core_mutation_lock() {
+	local path
+	path="$(xray_runtime_dir)"
+	[ -d "$path" ] && core_private_dir "$path" || return 1
+	[ ! -L "$path/core-mutation.lock" ] || return 1
+	exec 6>>"$path/core-mutation.lock"
+	if [ "$#" = 0 ]; then flock -nx 6; else flock -x -w "$1" 6; fi
+}
+
+core_run_config() (
+	local config config_inode current_boot
+	core_read || return 1
+	case "$phase" in
+		TRIAL|RESTORING)
+			config="$(core_tx_config)" && [ "$(xray_digest "$config")" = "$config_hash" ] || return 1
+			if [ "$phase" = RESTORING ]; then
+				current_boot="$(core_boot_id)" &&
+					config_inode="$(stat -c '%d:%i' "$config")" && core_recovery_ready || return 1
+			fi
+			printf '%s' "$config" ;;
+		COMMITTED|ROLLED_BACK) transport_active_config ;;
+		*) return 1 ;;
+	esac
+)
+
+core_record_recovery_launch() (
+	local current_boot config_inode config="$2"
+	core_read || return 1
+	[ "$phase" = RESTORING ] || return 0
+	[ "$1" = "$(core_runtime_bin "$from")" ] && [ "$config" = "$(core_tx_config)" ] &&
+		[ "$(xray_digest "$config")" = "$config_hash" ] &&
+		current_boot="$(core_boot_id)" && config_inode="$(stat -c '%d:%i' "$config")" &&
+		core_recovery_ready || return 1
+	printf '%s\n' "$operation:$current_boot:$3:$4:$config_inode" >"$(core_recovery_record launch)"
+)
+
+core_watchdog_running() {
+	ubus -t 3 call service list '{"name":"owrt-remote"}' |
+		jsonfilter -e '@["owrt-remote"].instances.core_watchdog.running' | grep -Fxq true
+}
+
+core_asset_path() {
+	printf '%s\n' "$1" | grep -Eq '^/[a-zA-Z0-9_./-]{1,240}$' &&
+		case "$1/" in */../*|*/./*|*//*) false;; *) true;; esac
+}
+
+core_record_version() (
+	local binary="$1" version marker runtime
+	command -v timeout >/dev/null 2>&1 || return 0
+	# The supervising shell is the one that will exec Xray.
+	runtime="$(xray_runtime_dir)"
+	mkdir -p "$runtime" || return 0
+	version="$(core_timeout -s KILL 3 "$binary" version 2>/dev/null | awk 'NR == 1 && $1 == "Xray" && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+$/ {print $2}')"
+	[ -n "$version" ] || return 0
+	marker="$(mktemp "$runtime/.core-version.XXXXXX")" || return 0
+	if printf '%s %s %s\n' "$2" "$3" "$version" >"$marker"; then
+		mv -f "$marker" "$runtime/core-version" || rm -f "$marker"
+	else
+		rm -f "$marker"
+	fi
+)
+
 heartbeat_json() {
-	local router_id router_name role public_url hub_url xray_state service_state ssh_state event heartbeat_interval
+	local router_id router_name role public_url hub_url xray_state service_state ssh_state event heartbeat_interval rollback_target core fields history
 	event="${1:-}"
+	rollback_target=''
+	if [ -n "${2:-}" ] && [ -s "$transport_dir/last-good.json" ]; then
+		rollback_target="$(transport_ref "$transport_dir/last-good.json")" || rollback_target=''
+	fi
+	core=''
+	[ -z "${2:-}" ] || core="$(core_inventory 2>/dev/null)" || core=''
+	fields=''
+	[ -z "$rollback_target" ] || fields=', "transport_rollback_target":'"$rollback_target"
+	[ -z "$core" ] || fields="$fields"', "core_inventory":'"$core"
+	[ -z "${2:-}" ] || fields="$fields"', "transport_health":'"$(transport_health_report)"
+	if [ -n "${2:-}" ]; then
+		history="$(transport_history_recent | paste -sd, -)"
+		[ -z "$history" ] || fields="$fields"', "transport_history":['"$history"']'
+	fi
+	[ -z "${3:-}" ] || fields="$fields"', "core_trial":'"$3"
 	router_id="$(safe_id "$(uci_get router_id main)")"
 	router_name="$(uci_get router_name "$router_id")"
 	role="$(uci_get role node)"
 	public_url="$(uci_get public_url '')"
 	hub_url="$(uci_get hub_url '')"
-	heartbeat_interval="$(safe_num "$(uci_get heartbeat_interval 30)" 30)"
-	[ "$heartbeat_interval" -lt 10 ] && heartbeat_interval=10
+	heartbeat_interval="$(transport_heartbeat_interval)"
 
 	if xray_running; then
 		xray_state="running"
@@ -852,7 +3659,7 @@ heartbeat_json() {
   "xray": $(json_string "$xray_state"),
   "ssh": $(json_string "$ssh_state"),
   "event": $(json_string "$event"),
-  "service": $(json_string "$service_state")
+  "service": $(json_string "$service_state")$fields
 }
 EOF
 }
@@ -900,13 +3707,15 @@ remote_curl_metrics() {
 }
 
 remote_curl_post() (
+	umask 077
 	local url token file mode dir rc hop origin next_origin redirect code dns tcp tls first total target device resolve started remaining resolver_started resolver_ms dns_ms dns_source OWRT_REMOTE_DNS_STATS_FILE
 	url="$1"; token="$2"; file="$3"; mode="${4:-normal}"
 	origin="$(remote_url_origin "$url")" || return 3
 	dir="$(mktemp -d "${TMPDIR:-/tmp}/owrt-remote-http.XXXXXX")" || return 1
 	chmod 700 "$dir"
-	trap 'rm -f "$dir/body" "$dir/stats" "$dir/error" "$dir/dns"; rmdir "$dir" 2>/dev/null || true' EXIT
+	trap 'rm -f "$dir/body" "$dir/stats" "$dir/error" "$dir/dns" "$dir/auth"; rmdir "$dir" 2>/dev/null || true' EXIT
 	trap 'exit 1' INT TERM
+	printf 'Authorization: Bearer %s\n' "$token" >"$dir/auth" || return 1
 	started="$(remote_clock_ms)"; hop=0
 	while :; do
 		resolver_ms=0; dns_ms=''; dns_source=curl
@@ -929,7 +3738,7 @@ remote_curl_post() (
 		# drops Bearer auth on an origin change, including HTTP -> HTTPS.
 		curl "$@" --max-time "$remaining" -o "$dir/body" \
 			-w '%{http_code} %{time_namelookup} %{time_connect} %{time_appconnect} %{time_starttransfer} %{time_total} %{redirect_url}\n' \
-			-H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+			-H "@$dir/auth" -H 'Content-Type: application/json' \
 			--data-binary "@$file" "$url" >"$dir/stats" 2>"$dir/error" || rc=$?
 		remote_curl_metrics "$dir/stats" "${url%%:*}" "$resolver_ms" "$hop" "$dns_ms" "$dns_source"
 		if [ "$rc" != 0 ]; then cat "$dir/error" >&2; return "$rc"; fi
@@ -1158,8 +3967,9 @@ heartbeat_set_url_if_changed() {
 	uci_set_if_changed "$key" "$next"
 }
 
-heartbeat_apply_hub_update() {
-	local response_file fallback_base next_hub_url next_public_url next_vps_host changed old_vps_host mode ignored_file ignored
+heartbeat_apply_hub_update() (
+	core_pending && return 0
+	local response_file fallback_base identity_origin next_hub_url next_public_url next_vps_host changed old_vps_host mode ignored_file ignored
 	# A WSS pilot uses byte-exact UCI snapshots for guarded confirmation and
 	# automatic rollback. Updating hub_url/public_url while the transaction
 	# is pending invalidates a healthy WSS cutover. Defer heartbeat-driven
@@ -1170,6 +3980,7 @@ heartbeat_apply_hub_update() {
 	fi
 	response_file="$1"
 	fallback_base="$2"
+	identity_origin="${3:-}"
 	next_hub_url="$(json_extract_object_string "$response_file" hub_update hub_url)"
 	next_public_url="$(json_extract_object_string "$response_file" hub_update public_url)"
 	next_vps_host="$(json_extract_object_string "$response_file" hub_update vps_host)"
@@ -1180,6 +3991,12 @@ heartbeat_apply_hub_update() {
 		next_hub_url="$fallback_base"
 	fi
 	changed=0
+	if [ -n "$identity_origin" ] && [ "$(remote_url_origin "$next_hub_url")" != "$identity_origin" ]; then
+		next_hub_url=''
+	fi
+	if [ -r /etc/openwrt_release ]; then core_mutation_lock || return 0; fi
+	core_pending && return 0
+	[ ! -e "$transport_dir/offline-journal" ] || return 0
 	if heartbeat_set_url_if_changed hub_url "$next_hub_url"; then
 		changed=1
 	fi
@@ -1204,9 +4021,9 @@ heartbeat_apply_hub_update() {
 	if [ "$mode" = auto ] && [ -n "$next_vps_host" ] && [ "$old_vps_host" != "$next_vps_host" ]; then
 		log "heartbeat updated vps_host: old=$old_vps_host new=$next_vps_host reason=hub_update mode=auto"
 		# The running Xray keeps its old address until it is restarted.
-		( sleep 2; /etc/init.d/owrt-remote restart >/dev/null 2>&1 ) </dev/null >/dev/null 2>&1 &
+		( sleep 2; core_pending && exit 0; /etc/init.d/owrt-remote restart >/dev/null 2>&1 ) </dev/null >/dev/null 2>&1 &
 	fi
-}
+)
 
 heartbeat_failure_reason() {
 	case "$1|$2" in
@@ -1231,13 +4048,93 @@ heartbeat_diagnostics() {
 	if [ -r "$state" ]; then cat "$state"; else printf 'Замеров пока нет; выполни owrt-remote heartbeat.\n'; fi
 }
 
+transport_active_identity() {
+	local stored_origin identity
+	if [ ! -e "$transport_dir/identity" ]; then
+		uci_get transport_identity ''
+		return
+	fi
+	read -r stored_origin identity <"$transport_dir/identity" || return 1
+	[ "$stored_origin" = "$(remote_url_origin "$(uci_get hub_url '')")" ] || return 1
+	printf '%s' "$identity"
+}
+
+# Call with the identity lock held. A committed HUB rotation is retried with
+# the same candidate after an ambiguous response or a local write failure.
+transport_confirm_identity() (
+	umask 077
+	local pending="$transport_dir/identity-pending" origin identity url payload response
+	[ -e "$pending" ] || return 0
+	read -r origin identity <"$pending" || return 1
+	url="$(uci_get hub_url '')"
+	[ "$origin" = "$(remote_url_origin "$url")" ] || return 1
+	case "$origin" in https://*) ;; *) return 1 ;; esac
+	command -v curl >/dev/null 2>&1 || return 1
+	payload="$(mktemp "${TMPDIR:-/tmp}/owrt-identity-request.XXXXXX")" || return 1
+	trap 'rm -f "$payload"' EXIT
+	printf '{"id":"%s"}\n' "$(safe_id "$(uci_get router_id main)")" >"$payload" || return 1
+	response="$(post_json "${url%/}/api/agent/transport-identity" "$identity" "$payload" 2>/dev/null)" || return 1
+	[ "$(printf '%s' "$response" | jsonfilter -e '@.ok')" = true ] || return 1
+	case "$(printf '%s' "$response" | jsonfilter -e '@.identity_accepted')" in
+		true) transport_store "$pending" "$transport_dir/identity" || return 1 ;;
+		false) rm -f "$pending" && sync || return 1; return 2 ;;
+		*) return 1 ;;
+	esac
+	rm -f "$pending" && sync
+)
+
+transport_retry_identity() (
+	[ -e "$transport_dir/identity-pending" ] || return 0
+	[ ! -e "$transport_dir/offline-journal" ] || return 1
+	xray_bootstrap_lock identity || return 1
+	trap 'xray_bootstrap_unlock' EXIT
+	if [ -r /etc/openwrt_release ]; then core_mutation_lock || return 1; fi
+	core_pending && return 1
+	trap 'exit 1' INT TERM
+	transport_confirm_identity
+)
+
+transport_bind_identity() (
+	umask 077
+	local identity origin scratch='' rc=0
+	command -v curl >/dev/null 2>&1 || die "transport identity requires curl"
+	origin="$(remote_url_origin "$(uci_get hub_url '')")" || return 1
+	case "$origin" in https://*) ;; *) die "transport identity requires HTTPS" ;; esac
+	IFS= read -r identity || die "transport identity is required on stdin"
+	printf '%s\n' "$identity" | LC_ALL=C grep -Eq '^[A-Za-z0-9_-]{43}$' || die "invalid transport identity"
+	[ ! -L "$transport_dir" ] && mkdir -p "$transport_dir" && chmod 700 "$transport_dir" || return 1
+	xray_bootstrap_lock identity || return 1
+	trap '[ -z "$scratch" ] || rm -f "$scratch"; xray_bootstrap_unlock' EXIT
+	if [ -r /etc/openwrt_release ]; then core_mutation_lock || return 1; fi
+	core_pending && return 1
+	[ ! -e "$transport_dir/offline-journal" ] || return 1
+	trap 'exit 1' INT TERM
+	if [ -e "$transport_dir/identity-pending" ]; then
+		transport_confirm_identity || rc=$?
+		[ "$rc" -ne 1 ] || die "transport identity confirmation remains pending"
+	fi
+	scratch="$(mktemp "$transport_dir/.identity.XXXXXX")" || return 1
+	printf '%s %s\n' "$origin" "$identity" >"$scratch" &&
+		transport_store "$scratch" "$transport_dir/identity-pending" || return 1
+	transport_confirm_identity
+)
+
 send_heartbeat() {
-	local hub_url token endpoint tmp response event used fallback_base errors rc dir metrics http attempt max_attempts reason previous previous_reason safe_endpoint elapsed started diagnostic
+	local hub_url token identity identity_origin endpoint tmp response event used fallback_base errors rc dir metrics http attempt max_attempts reason previous previous_reason safe_endpoint elapsed started diagnostic
 	(
 	event="${1:-}"
+	identity_origin=''
 	hub_url="$(uci_get hub_url '')"
 	token="$(uci_get hub_token '')"
+	transport_retry_identity || true
+	identity="$(transport_active_identity)" || return 1
 	[ -n "$hub_url" ] || die "hub_url пустой"
+	if [ -n "$identity" ]; then
+		command -v curl >/dev/null 2>&1 || die "transport identity requires curl"
+		identity_origin="$(remote_url_origin "$hub_url")" || return 1
+		case "$identity_origin" in https://*) ;; *) return 1 ;; esac
+		token="$identity"
+	fi
 	[ -n "$token" ] || die "hub_token пустой"
 	if truthy "$(uci_get wan_direct 0)"; then
 		command -v wan_prepare >/dev/null 2>&1 || die "WAN helper missing: $WAN_HELPER"
@@ -1253,12 +4150,13 @@ send_heartbeat() {
 	errors="$response.error"
 	metrics="$dir/metrics"
 	export OWRT_REMOTE_HTTP_METRICS="$metrics"
-	heartbeat_json "$event" >"$tmp"
+	heartbeat_json "$event" "${identity:+bound}" >"$tmp" || return 1
 	used=0
 	previous=''; previous_reason=''
 	for endpoint in $(heartbeat_candidate_endpoints); do
 		used=1
 		safe_endpoint="$(remote_url_origin "$endpoint")" || { log 'Heartbeat: ошибка; reason=invalid_endpoint'; continue; }
+		[ -z "$identity" ] || [ "$safe_endpoint" = "$identity_origin" ] || continue
 		if [ -n "$previous" ]; then
 			log "Heartbeat: fallback; from=$previous; to=$safe_endpoint; reason=$previous_reason; предыдущие попытки исчерпаны"
 		fi
@@ -1276,7 +4174,7 @@ send_heartbeat() {
 			mv -f "$dir/last" "${TMPDIR:-/tmp}/owrt-remote-heartbeat-last"
 			if [ "$rc" = 0 ] && grep -Eq '"ok"[[:space:]]*:[[:space:]]*true' "$response"; then
 				fallback_base="$(heartbeat_base_from_endpoint "$endpoint")"
-				if ! heartbeat_apply_hub_update "$response" "$fallback_base"; then
+				if ! heartbeat_apply_hub_update "$response" "$fallback_base" "${identity_origin:-}"; then
 					log 'Heartbeat: Hub ответил, но обновление настроек не применилось'
 					return 1
 				fi
@@ -1284,7 +4182,14 @@ send_heartbeat() {
 				# fresh timings are available separately in network-diagnostics.
 				printf '%s\n' "endpoint=$safe_endpoint; attempt=$attempt/$max_attempts; rc=0; reason=ok; elapsed_ms=$elapsed; $(tail -n 1 "$metrics")" >"$dir/last"
 				mv -f "$dir/last" "${TMPDIR:-/tmp}/owrt-remote-heartbeat-last"
-				cat "$response"
+				if [ "${OWRT_REMOTE_HEARTBEAT_TASKS:-}" = 1 ]; then
+					if [ -n "$identity" ]; then
+						transport_policy_apply "$response" "$tmp" || log 'Transport: fallback policy could not be saved'
+						jsonfilter -i "$response" -e '@.transport_task_waiting' 2>/dev/null
+					fi
+				else
+					cat "$response"
+				fi
 				log "Heartbeat: OK; Hub=$safe_endpoint; WAN_direct=$(uci_get wan_direct 0); WAN_active=$(cat "$WAN_STATE/active-interface" 2>/dev/null)"
 				return 0
 			fi
@@ -1310,6 +4215,7 @@ send_heartbeat() {
 }
 
 wan_reconcile_xray() {
+	core_pending && return 0
 	local config bound device
 	truthy "$(uci_get enabled 0)" || return 0
 	device="$(wan_device)" || return 1
@@ -1328,6 +4234,13 @@ wan_recover_xray() {
 	local lock owner rest state running heartbeat now last attempt
 	(
 	umask 077
+	if [ -r /etc/openwrt_release ]; then core_mutation_lock || return 0; fi
+	if [ "${1:-}" != transport ] && [ -s "$transport_dir/offline-journal" ]; then
+		local recovery_phase
+		read -r _ recovery_phase _ <"$transport_dir/offline-journal" || return 0
+		case "$recovery_phase" in admission|trial|rolled_back) return 0 ;; esac
+	fi
+	core_pending && return 0
 	lock="${TMPDIR:-/tmp}/owrt-remote-xray-recovery"
 	# A stopped procd instance cannot be revived by sending it a signal.
 	# Serialize re-registration; do not interrupt the healthy heartbeat instance.
@@ -1350,7 +4263,9 @@ wan_recover_xray() {
 	if [ -r /proc/self/stat ]; then read -r owner rest </proc/self/stat || owner=$$; fi
 	printf '%s\n' "$owner" >"$lock/pid"
 	truthy "$(uci_get enabled 0)" || return 0
-	wan_select_interface >/dev/null || return 0
+	if [ "${1:-}" != transport ]; then
+		wan_select_interface >/dev/null || return 0
+	fi
 	xray_running && return 0
 	state="$(ubus call service list '{"name":"owrt-remote"}' 2>/dev/null)" || return 1
 	running="$(printf '%s' "$state" | jsonfilter -e '@["owrt-remote"].instances.xray.running' 2>/dev/null)"
@@ -1413,6 +4328,8 @@ wan_reconnect_xray() {
 		trap 'rm -f "$restart_lock/pid"; rmdir "$restart_lock" 2>/dev/null || true' EXIT
 		trap 'exit 1' INT TERM
 		sleep 1
+		if [ -r /etc/openwrt_release ]; then core_mutation_lock || exit 0; fi
+		core_pending && exit 0
 		/etc/init.d/owrt-remote restart >/dev/null 2>&1 || log 'WAN failover tunnel restart failed'
 	) </dev/null >/dev/null 2>&1 &
 	printf '%s' "$!" >"$restart_lock/pid"
@@ -1422,7 +4339,9 @@ heartbeat_mark_ok() {
 	rm -f "${TMPDIR:-/tmp}/owrt-remote-heartbeat.fail"
 }
 
-heartbeat_self_heal() {
+heartbeat_self_heal() (
+	if [ -r /etc/openwrt_release ]; then core_mutation_lock || return 0; fi
+	core_pending && return 0
 	local fail_file restart_file fails now last_restart threshold cooldown
 	fail_file="${TMPDIR:-/tmp}/owrt-remote-heartbeat.fail"
 	restart_file="${TMPDIR:-/tmp}/owrt-remote-heartbeat.restart"
@@ -1457,19 +4376,30 @@ heartbeat_self_heal() {
 		sleep 1
 		/etc/init.d/owrt-remote restart >/dev/null 2>&1
 	) &
-}
+)
 
 heartbeat_loop() {
-	local interval
-	interval="$(safe_num "$(uci_get heartbeat_interval 30)" 30)"
-	[ "$interval" -lt 10 ] && interval=10
+	local interval task_waiting
+	interval="$(transport_heartbeat_interval)"
 	log "Heartbeat: цикл запущен; интервал=${interval}s"
 	while :; do
-		if send_heartbeat >/dev/null 2>&1; then
+		task_waiting=''
+		if task_waiting="$(OWRT_REMOTE_HEARTBEAT_TASKS=1 send_heartbeat 2>/dev/null)"; then
 			heartbeat_mark_ok
-		else
+		elif [ ! -s "$transport_dir/active.json" ] && [ ! -s "$transport_dir/pending.json" ] &&
+		     [ ! -e "$transport_dir/offline-journal" ]; then
 			heartbeat_self_heal
 		fi
+		if [ -n "$(transport_active_identity)" ]; then
+			if [ "$task_waiting" = true ] || [ -e "$transport_dir/task-journal" ]; then
+				transport_manager run-task || log 'Transport: task acknowledgement unavailable'
+			elif transport_fallback_enabled; then
+				transport_manager tick >/dev/null 2>&1 || true
+			elif [ -s "$transport_dir/pending.json" ] || [ -e "$transport_dir/offline-journal" ]; then
+				transport_manager recover >/dev/null 2>&1 || true
+			fi
+		fi
+		interval="$(transport_heartbeat_interval)"
 		sleep "$interval"
 	done
 }
@@ -1536,7 +4466,9 @@ doctor() {
 # Keep the executable in RAM, but retain one compressed, verified boot copy.
 # Cache writes happen only when the executable changes, never per Heartbeat.
 xray_runtime_dir() { printf '%s' "${OWRT_REMOTE_XRAY_RUNTIME:-/tmp/owrt-xray}"; }
-xray_process_start() { awk '{print $22}' "/proc/$1/stat" 2>/dev/null; }
+xray_process_start() {
+	awk '{ sub(/^.*\) /, ""); print $20 }' "/proc/$1/stat" 2>/dev/null
+}
 xray_process_identity() {
 	local rest
 	read -r XRAY_SELF_PID rest </proc/self/stat || return 1
@@ -1544,8 +4476,10 @@ xray_process_identity() {
 	[ -n "$XRAY_SELF_BIRTH" ]
 }
 xray_bootstrap_lock() {
-	local owner attempt current saved
-	XRAY_LOCK="$(xray_runtime_dir)/bootstrap-lock"
+	local owner attempt current saved limit=150
+	XRAY_LOCK="$(xray_runtime_dir)/${1:-bootstrap}-lock"
+	[ "${1:-}" != transport ] || limit=12
+	[ "${2:-}" != 1 ] || limit=1
 	mkdir -p "$(xray_runtime_dir)" || return 1
 	xray_process_identity || return 1
 	attempt=0
@@ -1559,7 +4493,7 @@ xray_bootstrap_lock() {
 			*) [ "$(xray_process_start "$owner")" = "$current" ] || current=stale ;;
 		esac
 		if [ "$current" = stale ]; then xray_bootstrap_reap "$saved" "$attempt"; fi
-		attempt=$((attempt+1)); [ "$attempt" -lt 150 ] || { log 'Xray: загрузчик уже работает; повтор будет выполнен позже'; return 1; }
+		attempt=$((attempt+1)); [ "$attempt" -lt "$limit" ] || { log 'Xray: загрузчик уже работает; повтор будет выполнен позже'; return 1; }
 		sleep 1
 	done
 	printf '%s %s\n' "$XRAY_SELF_PID" "$XRAY_SELF_BIRTH" >"$XRAY_LOCK/owner" || { rmdir "$XRAY_LOCK" 2>/dev/null || true; return 1; }
@@ -1638,7 +4572,11 @@ xray_cache_save() (
 	digest="$(xray_digest "$bin")" || return 1
 	target="$store/$asset.$digest.gz"
 	# An existing valid copy requires no Flash writes, including after reboot.
-	if [ -s "$target" ] && gzip -t "$target" 2>/dev/null; then return 0; fi
+	# Recognize an identical cache regardless of the old release asset prefix.
+	for cached in "$store/"*."$digest".gz; do
+		[ -f "$cached" ] && [ ! -L "$cached" ] && [ -s "$cached" ] || continue
+		if gzip -t "$cached" 2>/dev/null; then return 0; fi
+	done
 	umask 077
 	mkdir -p "$store" || return 1
 	chmod 700 "$store" || return 1
@@ -1668,31 +4606,41 @@ xray_cache_save() (
 )
 xray_cache_restore() (
 	store="$(xray_cache_dir)" || return 1
-	asset="$(xray_release_asset)" || return 1
 	dir="$(xray_runtime_dir)"; mkdir -p "$dir" || return 1
+	# A confirmed local boot copy may have been produced by an older agent,
+	# a different release provider, or a manually selected softfloat binary.
+	# The archive filename's release asset is not the binary's identity.
+	# Recover only an unambiguous cache, never choose an arbitrary version.
+	count=0; cache=''
+	for item in "$store/"*.gz; do
+		[ -f "$item" ] && [ ! -L "$item" ] && [ -s "$item" ] || continue
+		count=$((count+1)); cache="$item"
+	done
+	[ "$count" = 1 ] || { [ "$count" = 0 ] || log 'Xray: несколько загрузочных копий; требуется явный выбор'; return 1; }
+	name="${cache##*/}"; digest="${name%.gz}"; digest="${digest##*.}"
+	case "$digest" in ''|*[!0-9a-f]*) return 1;; esac
+	[ "${#digest}" = 64 ] && [ "$(wc -c <"$cache")" -le 16777216 ] || return 1
+	configured="$(uci_get xray_bin /usr/bin/xray)"
+	case "$configured" in
+		"$dir/xray"|"$dir/xray_softfloat") target="$configured";;
+		*) target="$dir/xray";;
+	esac
 	temp="$(mktemp "$dir/.restore.XXXXXX")" || return 1
 	trap 'rm -f "$temp"' EXIT
 	trap 'exit 1' INT TERM
-	for cache in "$store/$asset."*.gz; do
-		[ -s "$cache" ] || continue
-		[ "$(wc -c <"$cache")" -le 16777216 ] || continue
-		digest="${cache#"$store/$asset."}"; digest="${digest%.gz}"
-		case "$digest" in ''|*[!0-9a-f]*) continue ;; esac
-		[ "${#digest}" = 64 ] || continue
-		# Bound even an invalid compressed file; verify bytes before execution.
-		gzip -t "$cache" 2>/dev/null || { log 'Xray: повреждён постоянный кэш; требуется повторная загрузка'; continue; }
-		gzip -dc "$cache" | head -c 67108865 >"$temp"
-		size="$(wc -c <"$temp")"
-		[ "$size" -le 67108864 ] && [ "$(xray_digest "$temp")" = "$digest" ] || continue
-		chmod 755 "$temp" && "$temp" version >/dev/null 2>&1 || continue
-		mv -f "$temp" "$dir/xray" || return 1
-		if [ "$(uci_get xray_bin '')" != "$dir/xray" ]; then
-			uci set "$CONFIG.$SECTION.xray_bin=$dir/xray" && uci commit "$CONFIG" || return 1
-		fi
-		log 'Xray: восстановлен из постоянного кэша без загрузки из интернета'
-		return 0
-	done
-	return 1
+	# One bounded decompression; the full executable hash detects truncated
+	# or corrupted output before execution. Do not decompress twice at boot.
+	gzip -dc "$cache" | head -c 67108865 >"$temp"
+	size="$(wc -c <"$temp")"
+	[ "$size" -gt 0 ] && [ "$size" -le 67108864 ] &&
+		[ "$(xray_digest "$temp")" = "$digest" ] || { log 'Xray: повреждена загрузочная копия'; return 1; }
+	chmod 755 "$temp" && "$temp" version >/dev/null 2>&1 || return 1
+	mv -f "$temp" "$target" || return 1
+	if [ "$configured" != "$target" ]; then
+		uci set "$CONFIG.$SECTION.xray_bin=$target" && uci commit "$CONFIG" || return 1
+	fi
+	log 'Xray: восстановлен из постоянного кэша без загрузки из интернета'
+	return 0
 )
 
 # Keep a finite wait even without BusyBox's optional timeout applet. The
@@ -1721,7 +4669,7 @@ xray_native_fetch() (
 # Bound one complete download, including redirects. In WAN mode use the
 # selected resolver on every HTTPS hop, retaining hostname verification/SNI.
 fetch_file() (
-	url="$1"; dst="$2"; rm -f "$dst"
+	url="$1"; dst="$2"; request_dir="${3:-}"; maximum="${4:-33554432}"; budget="${5:-120000}"; rm -f "$dst"
 	stats=''
 	trap 'result=$?; rm -f "$stats"; [ "$result" = 0 ] || rm -f "$dst"' EXIT
 	trap 'exit 1' INT TERM
@@ -1732,28 +4680,36 @@ fetch_file() (
 		while [ "$hop" -le 5 ]; do
 			origin="$(remote_url_origin "$url")" || return 3
 			case "$origin" in https://*) ;; *) log 'Xray: отклонена загрузка без HTTPS'; return 3 ;; esac
-			set -- -q -fsS --connect-timeout 10 --noproxy '*' --proto '=https' --max-filesize 33554432
+			set -- -q -fsS --connect-timeout 10 --noproxy '*' --proto '=https' --max-filesize "$maximum"
+			if [ -n "$request_dir" ]; then
+				set -- "$@" -H "@$request_dir/auth" -H 'Content-Type: application/json' \
+					--data-binary "@$request_dir/request"
+			fi
 			if truthy "$(uci_get wan_direct 0)"; then
 				host="${origin#https://}"; port="${host##*:}"; host="${host%:*}"
 				device="$(wan_device)" || return 1
 				ip="$(wan_resolve_host "$host")" || return 6
 				set -- "$@" --interface "$device" --resolve "$host:$port:$ip"
 			fi
-			remaining=$((120000 - $(remote_clock_ms) + started))
+			remaining=$((budget - $(remote_clock_ms) + started))
 			[ "$remaining" -gt 0 ] || return 28
 			remaining="$(LC_ALL=C awk -v ms="$remaining" 'BEGIN { printf "%.3f", ms/1000 }')"
 			rc=0
-			curl "$@" --max-time "$remaining" -o "$dst" -w '%{http_code} %{redirect_url}\n' "$url" >"$stats" || rc=$?
+			(
+				if [ -n "$request_dir" ]; then ulimit -f "$(((maximum + 511) / 512))" || exit 1; fi
+				curl "$@" --max-time "$remaining" -o "$dst" -w '%{http_code} %{redirect_url}\n' "$url" >"$stats"
+			) || rc=$?
 			[ "$rc" = 0 ] || return "$rc"
 			code=''; redirect=''; read -r code redirect <"$stats" || true
 			case "$code" in
-				301|302|303|307|308) rc=47; [ -n "$redirect" ] || return 47; url="$redirect"; hop=$((hop+1)) ;;
-				200) [ -s "$dst" ] || { rc=1; return 1; }; return 0 ;;
+				301|302|303|307|308) rc=47; [ -z "$request_dir" ] && [ -n "$redirect" ] || return 47; url="$redirect"; hop=$((hop+1)) ;;
+				200) [ -s "$dst" ] && [ "$(wc -c <"$dst")" -le "$maximum" ] || return 1; return 0 ;;
 				*) rc=22; return 22 ;;
 			esac
 		done
 		return 47
 	fi
+	[ -z "$request_dir" ] || return 1
 	# Minimal images without curl keep bounded native HTTPS clients. These do
 	# not offer curl's per-host resolver override.
 	if truthy "$(uci_get wan_direct 0)"; then log 'Xray: curl отсутствует; загрузчик использует системный DNS'; fi
@@ -1820,6 +4776,7 @@ install_xray_tmp() (
 	xray_bootstrap_lock || return 1
 	trap 'xray_bootstrap_unlock' EXIT
 	trap 'exit 1' INT TERM
+	core_has_journal && die 'Core Manager owns boot selection'
 	install_xray_tmp_locked
 )
 xray_package_extract_binary() (
@@ -1926,8 +4883,19 @@ install_xray_tmp_locked() (
 )
 
 ensure_xray_available() {
-	local configured candidate found
+	if core_has_journal; then core_managed_boot; return; fi
+	local configured candidate found pinned
 	configured="$(uci_get xray_bin /usr/bin/xray)"
+	case "$configured" in
+		/etc/owrt-remote/xray-boot/xray-*)
+			pinned="${configured##*/xray-}"
+			case "$pinned" in ''|*[!0-9a-f]*) log 'Xray: некорректный SHA256 закреплённого ядра'; return 1;; esac
+			[ "${#pinned}" = 64 ] && [ -f "$configured" ] && [ ! -L "$configured" ] && [ -x "$configured" ] &&
+				[ "$(xray_digest "$configured")" = "$pinned" ] ||
+				{ log 'Xray: закреплённое ядро отсутствует или повреждено; автоматическая смена версии запрещена'; return 1; }
+			return 0
+			;;
+	esac
 	if [ -x "$configured" ]; then
 		return 0
 	fi
@@ -1958,15 +4926,18 @@ prepare_xray_tmp() (
 	xray_bootstrap_lock || return 1
 	trap 'xray_bootstrap_unlock' EXIT
 	trap 'exit 1' INT TERM
+	if core_has_journal; then core_managed_boot locked; return; fi
 	# Recheck after acquiring the lock: a concurrent installer may have finished.
 	configured="$(uci_get xray_bin /usr/bin/xray)"
 	[ ! -x "$configured" ] || return 0
+	case "$configured" in /etc/owrt-remote/xray-boot/xray-*) return 1 ;; esac
 	xray_cache_restore && return 0
 	log 'Xray: загрузочной копии нет; требуется загрузка из сети'
 	install_xray_tmp_locked
 )
 prepare_xray() (
 	ensure_xray_available || return 1
+	core_has_journal && return 0
 	bin="$(xray_bin_path)"
 	case "$bin" in
 		/tmp/*|"$(xray_runtime_dir)"/*)
@@ -2019,24 +4990,43 @@ wait_for_selected_wan() {
 }
 
 run_xray() {
-	local enabled xray_bin xray_config
+	local enabled xray_bin xray_config run_arg=
 	enabled="$(uci_get enabled 0)"
 	truthy "$enabled" || die "service disabled: set option enabled '1'"
 
 	# Missing WAN is a temporary condition, not a failed Xray configuration.
 	# Stay supervised instead of exhausting procd's six startup attempts.
 	wait_for_selected_wan || return 1
+	# After a reboot the transient pilot process is gone. Reap stale state
+	# before starting the primary procd Xray; never promote implicitly.
+	if ! core_pending; then pilot_stop >/dev/null 2>&1 || true; fi
 	ensure_xray_available_with_retry || die "cannot prepare Xray for tunnel"
 	xray_bin="$(xray_bin_path)"
-	xray_config="$(render_client_config)" || die "cannot create Xray configuration"
+	if core_has_journal; then
+		xray_config="$(core_run_config)" || die "Cannot load selected core configuration"
+		XRAY_LOCATION_ASSET="$(core_read && printf '%s' "$assets")" || return 1
+		export XRAY_LOCATION_ASSET
+	else
+		xray_config="$(transport_active_config)" || die "cannot create Xray configuration"
+	fi
 	[ -n "$xray_config" ] && [ -s "$xray_config" ] || die "Xray configuration is missing or empty"
 	[ -x "$xray_bin" ] || die "xray not found or not executable: $xray_bin"
+	if core_has_journal; then
+		if core_timeout -k 2 5 "$xray_bin" help 2>/dev/null | grep -q 'run'; then run_arg=run; fi
+	elif "$xray_bin" help 2>/dev/null | grep -q 'run'; then
+		run_arg=run
+	fi
+	if xray_process_identity; then
+		core_record_version "$xray_bin" "$XRAY_SELF_PID" "$XRAY_SELF_BIRTH" || true
+		if core_has_journal; then
+			core_record_recovery_launch "$xray_bin" "$xray_config" "$XRAY_SELF_PID" "$XRAY_SELF_BIRTH" || return 1
+		fi
+	elif core_has_journal; then
+		return 1
+	fi
 	log "Xray: запуск туннеля; config=$xray_config; VPS=$(uci_get vps_host ''):$(uci_get vps_port 8443); WAN_direct=$(uci_get wan_direct 0); WAN_selected=$(uci_get wan_interface wan)"
 
-	if "$xray_bin" help 2>/dev/null | grep -q 'run'; then
-		exec "$xray_bin" run -config "$xray_config"
-	fi
-	exec "$xray_bin" -config "$xray_config"
+	exec "$xray_bin" ${run_arg:+run} -config "$xray_config"
 }
 
 cmd="${1:-help}"
@@ -2048,6 +5038,31 @@ case "$cmd" in
 		;;
 	status)
 		status
+		;;
+	core-inventory)
+		[ "$#" -eq 0 ] || exit 2
+		core_inventory
+		;;
+	core)
+		core_manager "$@"
+		;;
+	core-local-task)
+		shift
+		core_local_task "$@"
+		;;
+	core-worker)
+		core_worker
+		;;
+	core-watchdog)
+		[ "$#" = 0 ] || exit 2
+		core_watchdog
+		;;
+	core-boot-recover)
+		[ "$#" = 0 ] || exit 2
+		core_recover boot
+		;;
+	core-stage)
+		core_stage "$@"
 		;;
 	doctor)
 		doctor
@@ -2072,7 +5087,30 @@ case "$cmd" in
 		prepare_xray
 		;;
 	stop-xray)
+		xray_bootstrap_lock transport || exit $?
+		trap 'xray_bootstrap_unlock' EXIT
 		stop_xray
+		;;
+	transport-preflight)
+		transport_preflight || exit $?
+		;;
+	transport-bind-identity)
+		transport_bind_identity || exit $?
+		;;
+	transport-stage|transport-probe|transport-activate|transport-rollback|transport-recover)
+		transport_manager "${cmd#transport-}" "${1:-0}" || exit $?
+		;;
+	transport-pilot-start)
+		core_guarded_pilot || exit $?
+		;;
+	transport-pilot-stop)
+		pilot_stop || exit $?
+		;;
+	transport-pilot-expire)
+		pilot_expire "$1" "$2" || exit $?
+		;;
+	transport-pilot-status)
+		pilot_status || exit $?
 		;;
 	render-client)
 		xray_apply_trace render-client

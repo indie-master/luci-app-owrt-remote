@@ -104,6 +104,16 @@ printf '%s\n' "$stamp" >"$STAMP_FILE"
 	sleep 2
 	[ "$(cat "$STAMP_FILE" 2>/dev/null)" = "$stamp" ] || exit 0
 
+	# The supervised startup already retries while WAN/DNS is coming up.
+	# Do not kill it (or start a competing bootstrap) during cold boot.
+	boot_age="$(awk 'NR==1 {print int($1)}' /proc/uptime 2>/dev/null)"
+	case "$boot_age" in ''|*[!0-9]*) ;; *)
+		if [ "$boot_age" -lt 180 ]; then
+			log "WAN event $ACTION: startup recovery owns first 180s; restart skipped"
+			exit 0
+		fi ;;
+	esac
+
 	if [ "$direct_wan" = 1 ]; then
 		# Heartbeat prepares the selected uplink and reconnects Xray only if its
 		# binding changed. A restored primary must not interrupt a healthy backup.
@@ -123,9 +133,20 @@ printf '%s\n' "$stamp" >"$STAMP_FILE"
 		exit 0
 	fi
 
+	core_runtime=/tmp/owrt-xray
+	if [ -d "$core_runtime" ] && command -v flock >/dev/null 2>&1; then
+		[ ! -L "$core_runtime" ] && [ ! -L "$core_runtime/core-mutation.lock" ] || exit 0
+		exec 6>>"$core_runtime/core-mutation.lock"
+		flock -nx 6 || exit 0
+	fi
+	core_journal=/etc/router-orchestrator/upgrade/core.journal
+	if [ -e "$core_journal" ] || [ -L "$core_journal" ]; then
+		/usr/sbin/owrt-remote core status | grep -Eq '^\{"phase":"(COMMITTED|ROLLED_BACK)",' || exit 0
+	fi
 	printf '%s\n' "$now" >"$LAST_RESTART_FILE"
 	log "WAN event $ACTION on ${INTERFACE:-unknown}/${DEVICE:-unknown}, restarting reverse tunnel"
 	if /etc/init.d/owrt-remote restart >/dev/null 2>&1; then
+		exec 6>&-
 		/usr/sbin/owrt-remote heartbeat wan-reconnect >/dev/null 2>&1 || true
 	else
 		log "restart failed"

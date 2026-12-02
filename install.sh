@@ -110,16 +110,21 @@ make_key() {
 	key_dir="$(target_path etc/owrt-remote)"
 	key_file="$key_dir/web.key"
 	mkdir -p "$key_dir"
+	[ ! -L "$key_dir" ] && [ ! -L "$key_file" ] || die "unsafe web key path"
 	if [ ! -s "$key_file" ]; then
 		if command -v hexdump >/dev/null 2>&1; then
 			key="$(dd if=/dev/urandom bs=16 count=1 2>/dev/null | hexdump -v -e '16/1 "%02x"')"
+		elif command -v od >/dev/null 2>&1; then
+			key="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 		else
-			key="$(date +%s)-$$"
+			die "cannot generate a secure web key: hexdump or od required"
 		fi
-		printf '%s\n' "$key" >"$key_file"
+		case "$key" in *[!0-9a-f]*|'') die "secure web key generation failed" ;; esac
+		[ "${#key}" -eq 32 ] || die "secure web key generation failed"
+		(umask 077; set -C; printf '%s\n' "$key" >"$key_file") ||
+			die "cannot create web key"
 	fi
 	chmod 0600 "$key_file"
-	cat "$key_file"
 }
 
 router_ip() {
@@ -257,6 +262,35 @@ install_xray_runtime() {
 # Abort before changing any installed component if transport state is unsafe.
 transport_preflight
 
+# The journal requires a kernel lock. Do not replace the installed agent
+# on systems without the necessary command or silently use unsafe PID locks.
+if [ "${ROOT%/}" = "" ] && ! command -v flock >/dev/null 2>&1; then
+	info "Installing required journal lock utility: flock"
+	install_packages flock || die "failed to install flock; existing client retained"
+	command -v flock >/dev/null 2>&1 || die "flock unavailable; existing client retained"
+fi
+
+if [ "${ROOT%/}" = "" ]; then
+	update=/etc/router-orchestrator/upgrade
+	[ ! -L "${update%/*}" ] && [ ! -L "$update" ] && mkdir -p "$update" ||
+		die "Unsafe router update directory"
+	for lock in "$update/boot-trial.lock" "$update/client.lock"; do
+		[ ! -L "$lock" ] && { [ ! -e "$lock" ] || [ -f "$lock" ]; } ||
+			die "Unsafe router update lock"
+	done
+	exec 7>>"$update/boot-trial.lock" 8>>"$update/client.lock"
+	flock -nx 7 && flock -nx 8 || die "Router transaction busy"
+	if [ -e "$update/core.journal" ] || [ -L "$update/core.journal" ]; then
+		installed="$(target_path usr/sbin/owrt-remote)"
+		[ -f "$update/core.journal" ] && [ ! -L "$update/core.journal" ] &&
+			[ -x "$installed" ] &&
+			"$installed" core status | grep -Eq '^\{"phase":"(COMMITTED|ROLLED_BACK)",' ||
+			die "Core transaction requires recovery before agent update"
+	fi
+	transport_preflight
+fi
+make_key
+
 # Stop the old log writer before replacing its storage code. Its bounded legacy
 # archive is migrated by the new log service, without moving any other /tmp data.
 if [ "${ROOT%/}" = "" ] && [ -x /etc/init.d/owrt-remote-logs ]; then
@@ -295,7 +329,6 @@ fi
 
 install_xray_runtime
 
-key="$(make_key)"
 ip="$(router_ip)"
 ui_version="$(installed_ui_version)"
 owrt_version="$(openwrt_version)"
@@ -308,6 +341,6 @@ if [ -n "$ui_version" ]; then
 	info "UI:     $ui_version"
 fi
 info "LuCI:   Службы -> OpenWrt Remote"
-info "Панель: http://$ip/cgi-bin/owrt-remote?key=$key"
+info "Панель: http://$ip/cgi-bin/owrt-remote (ключ хранится в /etc/owrt-remote/web.key)"
 info "CLI:    owrt-remote doctor"
 info "Xray:   если пишет 'нет Xray', нажми в панели 'Поставить Xray в /tmp' или выполни: owrt-remote install-xray-tmp"

@@ -512,7 +512,7 @@ render_client_config --stdout
             if core_version:
                 fake_xray.write_text("#!/bin/sh\necho 'Xray " + core_version + " test'\n")
                 fake_xray.chmod(0o700)
-            result = subprocess.run(["sh", "-c", script], capture_output=True,
+            result = subprocess.run(["sh"], input=script, capture_output=True,
                                     text=True,
                                     env={**os.environ, "TMPDIR": tmp,
                                          "TEST_XRAY_BIN": str(fake_xray)}, timeout=20)

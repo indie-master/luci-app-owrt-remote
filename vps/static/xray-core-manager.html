@@ -1,0 +1,783 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Router Orchestrator · Xray Core Manager</title>
+<style>
+:root{color-scheme:dark;font:15px system-ui,sans-serif;background:#10151d;color:#eef1f7}
+*{box-sizing:border-box}body{max-width:980px;margin:0 auto;padding:24px}a{color:#9bbfff}
+.panel{background:#19232f;border:1px solid #364457;border-radius:12px;padding:20px;margin:18px 0}
+h1{font-size:24px}h2{font-size:18px}.muted{color:#a2afbf}
+button,select,input{background:#294974;color:#fff;border:1px solid #53677f;padding:11px;border-radius:8px;font:inherit}
+button{cursor:pointer}button.danger{background:#5f3037}button:disabled{opacity:.45}
+.actions{display:flex;flex-wrap:wrap;gap:9px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0c121b;padding:16px;border-radius:8px}
+.warning{border-left:3px solid #e9ae59;background:#2b261d;padding:12px 16px}
+.fleet-list{display:grid;gap:8px;max-height:25rem;overflow:auto;margin:12px 0}
+.fleet-list label,.fleet-list div{padding:6px;overflow-wrap:anywhere}
+.fleet-list label{display:flex;gap:8px;align-items:start}
+.fleet-list input{flex:none}
+#fleetCore .actions{margin:12px 0}
+#fleetCore .actions label{display:grid;gap:4px;max-width:100%}
+#fleetCore input[type=number]{width:6em}
+#fleetCore select{max-width:100%}
+[hidden]{display:none!important}
+:root[data-theme=light]{color-scheme:light;background:#f2f5fa;color:#192936}
+:root[data-theme=light] .panel{background:#fff;border-color:#becadb}
+:root[data-theme=light] pre{background:#edf2f9}
+:root[data-theme=light] .muted{color:#43556c}
+:root[data-theme=light] a{color:#2c527d}
+:root[data-theme=light] .warning{background:#fff5e2}
+@media(prefers-color-scheme:light){
+ :root[data-theme=system]{color-scheme:light;background:#f2f5fa;color:#192936}
+ :root[data-theme=system] .panel{background:#fff;border-color:#becadb}
+ :root[data-theme=system] pre{background:#edf2f9}
+ :root[data-theme=system] .muted{color:#43556c}
+ :root[data-theme=system] a{color:#2c527d}
+ :root[data-theme=system] .warning{background:#fff5e2}
+}
+</style></head>
+<body data-csrf="__CSRF_TOKEN__" data-router-core-csrf="__ROUTER_CORE_CSRF__">
+<a href="/">← Router Orchestrator</a>
+<select id="language" aria-label="Language" style="float:right"><option value="ru">RU</option><option value="en">EN</option></select>
+<h1>Xray Core Manager</h1>
+<section class="panel" __CORE_OWNER_HIDDEN__>
+<h2 data-text="state"></h2><p id="running" class="muted"></p><p id="maintenance" role="status"></p>
+<div class="actions"><button id="refresh" data-text="refresh"></button><button data-action="start" disabled></button><button class="danger" data-action="stop" disabled></button><button class="danger" data-action="restart" disabled></button></div>
+</section>
+<section class="panel" __CORE_OWNER_HIDDEN__>
+<h2 data-text="releases"></h2>
+<p id="releaseStatus" class="muted" role="status"></p>
+<div class="actions">
+<select id="channel" aria-label="Release channel"><option value="stable">Stable</option><option value="testing">Testing</option></select>
+<select id="version" aria-label="Xray version" disabled></select>
+<button data-action="prepare" disabled></button><button class="danger" data-action="upgrade" disabled></button><button class="danger" data-action="downgrade" disabled></button>
+</div>
+<p id="updates" class="muted"></p><p id="prepared" role="status"></p>
+<div class="actions"><select id="rollback" aria-label="Rollback image" disabled></select><button class="danger" data-action="rollback" disabled></button></div>
+</section>
+<section class="panel" __CORE_OWNER_HIDDEN__><h2 data-text="operation"></h2><pre id="job" aria-live="polite"></pre>
+<h2 data-text="history"></h2><div id="history"></div></section>
+<section class="panel" id="routerCore" hidden>
+<h2 data-text="routerCore"></h2>
+<div class="actions">
+<label><span data-text="routerCore"></span> <select id="coreRouter"></select></label>
+<label><span data-text="theme"></span> <select id="coreTheme"><option value="system" data-text="system"></option><option value="dark" data-text="dark"></option><option value="light" data-text="light"></option></select></label>
+</div>
+<p id="routerCoreStatus" role="status"></p>
+<pre id="routerInventory"></pre>
+<p><span data-text="routerChannels"></span> <span id="routerChannels"></span></p>
+<div class="actions"><button id="routerCatalogLoad" data-text="releases"></button>
+<select id="routerCatalog" aria-label="Xray releases"></select>
+<button id="routerDigestLoad" data-text="inspectDigest"></button>
+<label><span data-text="selectRollback"></span> <select id="routerRetained"></select></label></div>
+<form id="routerCoreForm">
+<div class="actions">
+<label><span data-text="operation"></span> <select id="routerCoreAction">
+<option value="prepare" data-text="prepare"></option><option value="activate" data-text="activate"></option>
+<option value="upgrade" data-text="upgrade"></option><option value="downgrade" data-text="downgrade"></option>
+<option value="restart" data-text="restart"></option><option value="rollback" data-text="rollback"></option>
+<option value="recover" data-text="recover"></option></select></label>
+<label id="routerVersionField">Xray <input id="routerVersion" placeholder="v26.10.21" size="12" maxlength="14"></label>
+<label id="routerChannelField">Stable / Testing <select id="routerChannel"><option value="stable">Stable</option><option value="testing">Testing</option></select></label>
+<label id="routerDigestField">SHA-256 <input id="routerDigest" size="20" maxlength="64"></label>
+<button id="routerCoreSubmit" disabled data-text="submit"></button>
+</div>
+</form>
+<p id="routerCoreWatch" role="status"></p>
+<h2 data-text="history"></h2><pre id="routerCoreHistory"></pre>
+</section>
+<section class="panel" id="fleetCore" hidden>
+<h2 data-text="fleetCore"></h2>
+<label><span data-text="theme"></span> <select id="fleetTheme"><option value="system" data-text="system"></option><option value="dark" data-text="dark"></option><option value="light" data-text="light"></option></select></label>
+<form id="fleetCoreForm">
+<div class="actions">
+<label><span data-text="fleetGroup"></span> <select id="fleetGroup"></select></label>
+<button type="button" id="fleetGroupToggle" data-text="fleetGroupToggle"></button>
+</div>
+<p id="fleetSelected" aria-live="polite"></p>
+<div id="fleetRouters" class="fleet-list"></div>
+<p id="fleetInventoryTime" class="muted"></p>
+<div class="actions">
+<label><span data-text="operation"></span> <select id="fleetAction">
+<option value="upgrade" data-text="upgrade"></option><option value="downgrade" data-text="downgrade"></option>
+<option value="restart" data-text="restart"></option><option value="rollback" data-text="rollback"></option></select></label>
+<label><span data-text="fleetCanary"></span> <select id="fleetCanary" required></select></label>
+<label><span data-text="fleetBatch"></span> <input id="fleetBatch" type="number" min="1" max="50" value="5" required></label>
+<label><span data-text="fleetParallel"></span> <input id="fleetParallel" type="number" min="1" max="10" value="2" required></label>
+</div>
+<div class="actions" id="fleetReleaseControls">
+<button id="fleetCatalog" type="button" data-text="releases"></button>
+<label><span data-text="selectVersion"></span> <select id="fleetVersion"></select></label>
+<a id="fleetSource" href="https://github.com/XTLS/Xray-core/releases" target="_blank" rel="noopener noreferrer">XTLS/Xray-core</a>
+</div>
+<p id="fleetReleaseNotice" class="muted"></p>
+<p class="warning" data-text="fleetConsequences"></p>
+<button id="fleetSubmit" disabled data-text="fleetSubmit"></button>
+</form>
+<button id="fleetRetry" type="button" hidden data-text="fleetRetry"></button>
+<p id="fleetMessage" role="status"></p>
+<h2 data-text="history"></h2>
+<div class="actions">
+<label><span data-text="fleetCampaign"></span> <select id="fleetHistory"></select></label>
+<button id="fleetStop" type="button" class="danger" disabled data-text="fleetStop"></button>
+</div>
+<p id="fleetProgress" role="status"></p>
+<progress id="fleetProgressBar" aria-labelledby="fleetProgress" hidden></progress>
+<div id="fleetResults" class="fleet-list"></div>
+</section>
+<script>
+const byId=id=>document.getElementById(id);
+const csrf=document.body.dataset.csrf,version=byId('version'),rollback=byId('rollback'),job=byId('job'),info=byId('running');
+const buttons=[...document.querySelectorAll('[data-action]')];
+const words={
+ routerCore:['Ядро роутера','Router core'],theme:['Тема','Theme'],system:['Системная','System'],
+ dark:['Тёмная','Dark'],light:['Светлая','Light'],activate:['Активировать','Activate'],
+ recover:['Восстановить','Recover'],submit:['Отправить','Submit'],
+ routerDisconnect:['Операция может прервать LuCI и SSH на выбранном роутере. Продолжить?',
+                   'This operation may interrupt LuCI and SSH on the selected router. Continue?'],
+ inspectDigest:['Проверить SHA-256','Verify SHA-256'],
+ routerWatch:['Проверяется запрос','Checking request'],
+ routerChannels:['Удалённые LuCI и SSH','Remote LuCI and SSH'],
+ trialVerified:['Проверены во время испытания','Verified during trial'],
+ unverified:['Не подтверждены','Unverified'],
+ 'Secure router required':['Требуется защищённый роутер без Legacy','Secure router required'],
+ 'Router core tasks unsupported':['Агент не поддерживает операции с ядром','Router core tasks unsupported'],
+ 'Fresh authenticated heartbeat required':['Требуется свежий аутентифицированный heartbeat','Fresh authenticated heartbeat required'],
+ 'Individual router identity required':['Требуется индивидуальное удостоверение роутера','Individual router identity required'],
+ 'Router transport task pending':['Выполняется операция транспорта','Router transport task pending'],
+ 'Core operations are held':['Операции заблокированы HOLD','Core operations are held'],
+ 'Router core task pending':['Выполняется операция с ядром','Router core task pending'],
+ queued:['В очереди','Queued'],preparing:['Подготовка','Preparing'],validating:['Проверка','Validating'],
+ switching:['Переключение','Switching'],trial:['Испытание','Trial'],restoring:['Восстановление','Restoring'],
+ committed:['Зафиксировано','Committed'],rolled_back:['Откачено','Rolled back'],
+ unknownResult:['Результат неизвестен','Result unknown'],
+ state:['Текущее состояние','Current state'],refresh:['Обновить сведения','Refresh status'],
+ start:['Запустить','Start'],stop:['Остановить','Stop'],restart:['Перезапустить','Restart'],
+ releases:['Релизы Xray','Xray releases'],prepare:['Подготовить','Prepare'],upgrade:['Повысить версию','Upgrade'],
+ downgrade:['Понизить версию','Downgrade'],rollback:['Откатить','Rollback'],
+ operation:['Операция','Operation'],history:['История','History'],active:['Работает','Running'],
+ stopped:['Намеренно остановлен','Intentionally stopped'],inactive:['Недоступен','Unavailable'],
+ held:['Действует HOLD','Maintenance HOLD'],recovery:['Ожидается восстановление','Recovery pending'],
+ closed:['Срок запроса истёк. Запуск по этому ID закрыт. Проверьте текущее состояние и историю.',
+         'The request window has closed. This ID can no longer start a job. Check current state and history.'],
+ rejected:['Запрос отклонён','Request rejected'],
+ storage:['Не удалось сохранить ID запроса. Операция не отправлена.',
+          'Could not save the request ID. The operation was not submitted.'],
+ failedRefresh:['Ошибка обновления сведений','Status refresh failed'],
+ cached:['Последняя успешная проверка','Last successful check'],
+ network:['Проверка релизов не удалась','Release check failed'],empty:['Нет данных','No data'],
+ updates:['Доступные обновления','Available updates'],confirm:['Подтвердить операцию?','Confirm operation?'],
+ disconnect:['Остановка Xray прервёт связь с роутерами. Подтвердить потерю связи?',
+             'Stopping Xray will disconnect routers. Confirm loss of connectivity?'],
+ unknown:['Ответ о запуске не получен. Проверяется журнал задания.',
+          'Submission response unavailable. Checking the job journal.'],
+ pending:['В очереди','Queued'],running:['Выполняется','Running'],success:['Завершено','Succeeded'],
+ failed:['Ошибка','Failed'],passed:['Проверено','Passed'],restored:['Восстановлено','Restored'],
+ 'not-run':['Не выполнялась','Not run'],checks:['Проверки','Checks'],error:['Причина','Reason'],
+ previous:['Предыдущий образ','Previous image'],target:['Целевой образ','Target image'],
+ result:['Итоговый образ','Resulting image'],submitted:['Создано','Created'],started:['Начато','Started'],
+ finished:['Завершено','Finished'],selectVersion:['Выберите версию','Select version'],
+ prepared:['Образ подготовлен','Image prepared'],
+ selectRollback:['Выберите образ отката','Select rollback image']
+};
+let lang=(navigator.language||'ru').startsWith('ru')?'ru':'en';
+try{lang=localStorage.getItem('ro-core-language')||lang}catch{}
+const t=key=>words[key]?.[lang==='ru'?0:1]??key;
+let capabilities={}, statusKnown=false, held=true, sending=false, watching=null, currentJob=null, legacyPrepared=null;
+let legacyVersions=[], releaseError=false, requestClock=null;
+function controls(){
+ const busy=sending||Boolean(watching)||Boolean(capabilities.active_job);
+ for(const button of buttons){
+  const action=button.dataset.action,selected=capabilities.releases?.find(entry=>entry.version===version.value);
+  const allowed=action==='rollback'&&!Array.isArray(capabilities.rollbacks)
+   ?capabilities.may_restart:capabilities['may_'+action];
+  button.disabled=busy||!statusKnown||held||capabilities.recovery_pending||allowed!==true||
+   (action==='prepare'&&!version.value)||(action==='rollback'&&Array.isArray(capabilities.rollbacks)&&!rollback.value)||
+   (action==='upgrade'&&(selected?!selected.prepared||!selected.update:!version.value||legacyPrepared!==version.value))||
+   (action==='downgrade'&&(!selected?.prepared||selected.update||version.value==='v'+capabilities.version));
+ }
+ version.disabled=busy||version.options.length<2;
+ rollback.disabled=busy||rollback.options.length<2;
+ byId('channel').disabled=busy||!Array.isArray(capabilities.releases);
+ byId('prepared').textContent=(capabilities.releases?.some(entry=>entry.version===version.value&&entry.prepared)||
+  legacyPrepared===version.value)?t('prepared'):'';
+
+}
+async function api(path,options,timeout=15000){
+ const deadline=new AbortController();
+ const timer=setTimeout(()=>deadline.abort(),timeout);
+ try{
+  const response=await fetch(path,{credentials:'same-origin',cache:'no-store',signal:deadline.signal,...options});
+  const data=await response.json();
+  if(!response.ok||!data.ok){
+   throw Object.assign(Error(data.error||String(response.status)),{requestState:data.request_state,status:response.status});
+  }
+  return data;
+ }finally{clearTimeout(timer)}
+}
+const date=value=>value?new Date(typeof value==='number'?value*1000:value).toLocaleString(lang):t('empty');
+function renderJob(state){
+ const checks=Object.entries(state.checks||{}).map(([key,value])=>key+' '+t(value)).join(' · ');
+ return [t(state.action)+' · '+t(state.status),state.version,state.id,
+  state.created_unix&&t('submitted')+' · '+date(state.created_unix),
+  state.started_unix&&t('started')+' · '+date(state.started_unix),
+  state.finished_unix&&t('finished')+' · '+date(state.finished_unix),
+  state.previous_image&&t('previous')+' · '+state.previous_image,
+  state.target_image&&t('target')+' · '+state.target_image,
+  state.new_image&&t('result')+' · '+state.new_image,
+  checks&&t('checks')+' · '+checks,state.error&&t('error')+' · '+state.error].filter(Boolean).join('\n');
+}
+function render(){
+ const s=capabilities;
+ if(statusKnown)info.textContent=[t(s.active?'active':s.intentionally_stopped?'stopped':'inactive'),
+  s.version&&'Xray '+s.version,s.architecture,s.image].filter(Boolean).join(' · ');
+ byId('maintenance').textContent=held&&statusKnown?t('held'):s.recovery_pending?t('recovery'):'';
+ const entries=s.releases?.filter(entry=>byId('channel').value==='testing'||!entry.testing);
+ const selected=version.value,previous=rollback.value;
+ version.replaceChildren(new Option(t('selectVersion'),''),
+  ...(entries?.map(entry=>new Option(entry.version+' · '+date(entry.published_at)+(entry.testing?' · Testing':''),entry.version))||
+      legacyVersions.map(tag=>new Option(tag,tag))));
+ if([...version.options].some(option=>option.value===selected))version.value=selected;
+ rollback.replaceChildren(new Option(t('selectRollback'),''),
+  ...(s.rollbacks||[]).map(entry=>new Option(entry.version?entry.version+' · '+entry.image_id.slice(0,19):entry.image_id,entry.image_id)));
+ if([...rollback.options].some(option=>option.value===previous))rollback.value=previous;
+ byId('releaseStatus').textContent=(s.last_success?t('cached')+' · '+date(s.last_success):t('empty'))+
+  (s.release_check_failed||releaseError?' · '+t('network'):'');
+ byId('updates').textContent=entries?t('updates')+' · '+(entries.filter(entry=>entry.update).map(entry=>entry.version).join(', ')||t('empty')):'';
+ const rows=(s.history||[]).map(state=>{
+  const row=document.createElement('details'),title=document.createElement('summary'),body=document.createElement('pre');
+  title.textContent=[t(state.action),state.version,t(state.status),date(state.created_unix)].filter(Boolean).join(' · ');
+  body.textContent=renderJob(state);row.append(title,body);return row;
+ });
+ byId('history').replaceChildren(...rows);
+ if(currentJob)job.textContent=renderJob(currentJob);
+ else if(!watching)job.textContent=t('empty');
+ controls();
+}
+async function refreshStatus(){
+ statusKnown=false;controls();
+ try{
+  const s=await api('/api/xray/core/info');
+  held=s.maintenance_hold!==false;capabilities=s;statusKnown=true;
+  requestClock=Number.isSafeInteger(s.request_time_ms)?[s.request_time_ms,performance.now()]:null;
+  render();
+  if(s.active_job&&!watching&&!sending)void watch(s.active_job.id);
+ }catch(e){info.textContent=t('failedRefresh')+' · '+e.message;controls()}
+}
+async function refreshVersions(){
+ if(Array.isArray(capabilities.releases))return;
+ try{legacyVersions=(await api('/api/xray/core/versions')).versions;releaseError=false}
+ catch{releaseError=true}
+ render();
+}
+async function refresh(){await refreshStatus();if(statusKnown)await refreshVersions()}
+const receiptKey='ro-core-pending-request';
+function clearReceipt(id){
+ try{if(localStorage.getItem(receiptKey)===id)localStorage.removeItem(receiptKey)}catch{}
+}
+async function watch(id,accepted=null){
+ watching=id;currentJob=accepted;controls();
+ if(currentJob)job.textContent=renderJob(currentJob);
+ while(watching===id){
+  try{
+   const response=await api('/api/xray/core/job/'+encodeURIComponent(id));
+   const state=response.job;
+   if(!state){
+    if(response.request_state==='closed'){
+     clearReceipt(id);watching=null;await refreshStatus();
+     if(!watching)job.textContent=t('closed')+' · '+id;
+     return;
+    }
+    job.textContent=currentJob?renderJob(currentJob):t('unknown')+' · '+id;
+   }else{
+    currentJob=state;job.textContent=renderJob(state);
+    if(['success','failed'].includes(state.status)){
+     if(state.action==='prepare'&&state.status==='success')legacyPrepared=state.version;
+     clearReceipt(id);watching=null;await refreshStatus();return;
+    }
+   }
+  }catch{
+   job.textContent=currentJob?renderJob(currentJob):t('unknown')+' · '+id;
+  }
+  await new Promise(resolve=>setTimeout(resolve,2000));
+ }
+}
+function requestId(clock=requestClock){
+ const [serverTime, observedAt]=clock;
+ const timestamp=BigInt(serverTime+Math.floor(performance.now()-observedAt));
+ const bytes=crypto.getRandomValues(new Uint8Array(16));
+ for(let index=0;index<6;index++)bytes[index]=Number((timestamp>>BigInt(40-index*8))&255n);
+ bytes[6]=(bytes[6]&15)|112;
+ bytes[8]=(bytes[8]&63)|128;
+ return [...bytes].map((byte,index)=>([4,6,8,10].includes(index)?'-':'')+byte.toString(16).padStart(2,'0')).join('');
+}
+byId('refresh').onclick=refresh;
+byId('channel').onchange=render;
+version.onchange=rollback.onchange=controls;
+function translate(){
+ document.documentElement.lang=lang;byId('language').value=lang;
+ document.querySelectorAll('[data-text]').forEach(node=>node.textContent=t(node.dataset.text));
+ buttons.forEach(button=>button.textContent=t(button.dataset.action));
+ render();
+}
+byId('language').onchange=()=>{
+ lang=byId('language').value;
+ try{localStorage.setItem('ro-core-language',lang)}catch{}
+ translate();
+};
+buttons.forEach(button=>button.onclick=async()=>{
+ if(button.disabled)return;
+ const action=button.dataset.action;
+ if(action!=='prepare'&&!confirm(t('confirm')))return;
+ if(action==='stop'&&!confirm(t('disconnect')))return;
+ const unified=Array.isArray(capabilities.releases);
+ let id=null;
+ if(unified){
+  if(!requestClock){await refreshStatus();if(!requestClock||button.disabled)return}
+  try{
+   const existing=localStorage.getItem(receiptKey);
+   if(existing){void watch(existing);return}
+   id=requestId();
+   localStorage.setItem(receiptKey,id);
+  }catch{job.textContent=t('storage');return}
+ }
+ const v=action==='rollback'&&unified?rollback.value:['prepare','upgrade','downgrade'].includes(action)?version.value:'';
+ sending=true;controls();
+ try{
+  const payload={action,confirmed:action!=='prepare',version:v};
+  if(unified)Object.assign(payload,{request_id:id,channel:byId('channel').value,confirm_disconnect:action==='stop'});
+  const result=await api('/api/xray/core/start',{method:'POST',headers:{'Content-Type':'application/json','X-Core-Action-CSRF':csrf},body:JSON.stringify(payload)});
+  const accepted=result.job_id===(id||result.job_id)&&['pending','running'].includes(result.status)
+   ?{id:result.job_id,action,status:result.status,version:v}:null;
+  void watch(id||result.job_id,accepted);
+ }catch(e){
+  if(id&&e.requestState!=='rejected')void watch(id);
+  else{
+   if(id)clearReceipt(id);
+   await refreshStatus();
+   if(!watching)job.textContent=(id?t('rejected')+' · ':'')+e.message;
+  }
+ }finally{sending=false;controls()}
+});
+translate();
+let stored=null;
+try{stored=localStorage.getItem(receiptKey)}catch{}
+if(csrf&&stored&&/^[0-9a-f-]{36}$/.test(stored))void watch(stored);
+if(csrf)refresh();
+
+function initRouterCore(){
+ const token=document.body.dataset.routerCoreCsrf;
+ if(!csrf||!token||token.startsWith('__'))return;
+ const path='/api/router-core/tasks',key='ro-router-core-request';
+ const router=byId('coreRouter'),action=byId('routerCoreAction'),submit=byId('routerCoreSubmit');
+ const state=byId('routerCoreStatus'),watchStatus=byId('routerCoreWatch');
+ const theme=byId('coreTheme');
+ let draft=null,blocked=true,posting=false;
+ const terminal=new Set(['committed','rolled_back','failed']);
+ try{
+  draft=JSON.parse(localStorage.getItem(key)||'null');
+  theme.value=localStorage.getItem('ro-core-theme')||'system';
+ }catch{}
+ document.documentElement.dataset.theme=theme.value;
+ theme.onchange=()=>{
+  document.documentElement.dataset.theme=theme.value;
+  try{localStorage.setItem('ro-core-theme',theme.value)}catch{}
+ };
+ function controls(){
+  const pinned=!['restart','recover'].includes(action.value);
+  byId('routerVersionField').hidden=byId('routerDigestField').hidden=!pinned;
+  byId('routerChannelField').hidden=!pinned||action.value==='rollback';
+  submit.disabled=posting||!router.value||(blocked&&!draft);
+  router.disabled=Boolean(draft)||posting;
+ }
+ action.onchange=controls;
+ const catalog=byId('routerCatalog'),routerVersion=byId('routerVersion'),routerChannel=byId('routerChannel'),routerDigest=byId('routerDigest');
+ let releases=[];
+ const retained=byId('routerRetained');
+ retained.onchange=()=>{
+  if(!retained.value)return;
+  const [version,digest]=retained.value.split(' ');
+  action.value='rollback';routerVersion.value=version;routerDigest.value=digest;controls();
+ };
+ function phaseLabel(phase){return phase==='unknown'?t('unknownResult'):t(phase)}
+ function releaseOptions(){
+  catalog.replaceChildren();
+  for(const release of releases.filter(row=>row.channel===routerChannel.value)){
+   const option=document.createElement('option');option.value=release.version;
+   option.textContent=release.version+' · '+release.router_asset_status;
+   catalog.append(option);
+  }
+ }
+ byId('routerCatalogLoad').onclick=async()=>{
+  const id=router.value;
+  if(!id)return;
+  try{
+   const data=await api('/api/router-core/catalog?'+new URLSearchParams({router_id:id}));
+   if(id!==router.value)return;
+   releases=data.releases;releaseOptions();
+   if(catalog.value){routerVersion.value=catalog.value;routerDigest.value=''}
+  }catch(e){watchStatus.textContent=e.message}
+ };
+ catalog.onchange=()=>{routerVersion.value=catalog.value;routerDigest.value=''};
+ routerChannel.onchange=()=>{releaseOptions();routerVersion.value=catalog.value;routerDigest.value=''};
+ routerVersion.oninput=()=>{routerDigest.value=''};
+ byId('routerDigestLoad').onclick=async()=>{
+  const id=router.value,version=routerVersion.value,channel=routerChannel.value;
+  if(!id||!version)return;
+  try{
+   const data=await api('/api/router-core/manifest',{method:'POST',
+    headers:{'Content-Type':'application/json','X-Unified-Xray-CSRF':token},
+    body:JSON.stringify({router_id:id,version,channel})});
+   if(id===router.value&&version===routerVersion.value&&channel===routerChannel.value)routerDigest.value=data.digest;
+  }catch(e){watchStatus.textContent=e.message}
+ };
+ let routerClock=null;
+ async function read(){
+  const id=router.value;
+  if(!id)return;
+  const request=draft?.request_id||'';
+  try{
+   const data=await api(path+'?'+new URLSearchParams({router_id:id,request_id:request}));
+   if(router.value!==id||(draft?.request_id||'')!==request)return;
+   routerClock=Number.isSafeInteger(data.request_time_ms)?[data.request_time_ms,performance.now()]:null;
+   blocked=Boolean(data.blocker);
+   state.textContent=t(data.blocker);
+   byId('routerInventory').textContent=JSON.stringify(data.inventory,null,2);
+   const transaction=data.inventory.core_transaction;
+   byId('routerChannels').textContent=t(transaction?.phase==='COMMITTED'?'trialVerified':'unverified');
+   const selection=retained.value;
+   retained.replaceChildren(new Option(t('selectRollback'),''));
+   for(const row of data.inventory.retained_rollbacks||[])retained.append(new Option(row.version,row.version+' '+row.digest));
+   if(selection&&[...retained.options].some(option=>option.value===selection))retained.value=selection;
+   byId('routerCoreHistory').textContent=data.tasks.map(row=>[t(row.action),row.version,phaseLabel(row.state),row.request_id].filter(Boolean).join(' · ')).join('\n');
+   if(draft){
+    watchStatus.textContent=[draft.request_id,data.watch?phaseLabel(data.watch.state):t('routerWatch')].join(' · ');
+    if(data.watch){
+     blocked=true;
+     if(terminal.has(data.watch.state)){
+      try{localStorage.removeItem(key);draft=null;blocked=Boolean(data.blocker)}catch{}
+     }
+    }
+   }
+   controls();
+   if(draft&&data.watch)submit.disabled=true;
+  }catch(e){blocked=true;state.textContent=e.message;controls()}
+ }
+ byId('routerCoreForm').onsubmit=async event=>{
+  event.preventDefault();
+  if(posting)return;
+  if(!draft){
+   const op=action.value,pinned=!['restart','recover'].includes(op);
+   const version=pinned?byId('routerVersion').value.trim():null;
+   const digest=pinned?byId('routerDigest').value.trim():null;
+   if(pinned&&(!/^v[0-9]{1,4}\.[0-9]{1,3}\.[0-9]{1,3}$/.test(version)||!/^([0-9a-f]{64})$/.test(digest))){
+    watchStatus.textContent=t('rejected');return;
+   }
+   if(!confirm(t(op==='prepare'?'confirm':'routerDisconnect')+' '+router.value))return;
+   try{
+    const id=requestId(routerClock).replace(/-/g,'');
+    const payload={request_id:id,router_id:router.value,action:op,version,digest,
+                   channel:pinned&&op!=='rollback'?byId('routerChannel').value:null,confirmed:true};
+    localStorage.setItem(key,JSON.stringify(payload));draft=payload;
+   }catch{watchStatus.textContent=t('storage');return}
+  }
+  posting=true;controls();
+  try{
+   await api(path,{method:'POST',headers:{'Content-Type':'application/json','X-Unified-Xray-CSRF':token},
+                   body:JSON.stringify(draft)});
+  }catch(e){
+   if(e.requestState==='rejected'){
+    try{localStorage.removeItem(key);draft=null}catch{}
+   }
+   watchStatus.textContent=e.message;
+  }finally{posting=false;void read()}
+ };
+ byId('routerCore').hidden=false;
+ router.onchange=()=>{blocked=true;releases=[];retained.replaceChildren();releaseOptions();routerVersion.value='';routerDigest.value='';controls();void read()};
+ api(path).then(data=>{
+  for(const row of data.routers){
+   const option=document.createElement('option');option.value=row.id;option.textContent=row.name+' · '+row.id;
+   router.append(option);
+  }
+  if(draft)router.value=draft.router_id;
+  controls();void read();
+  setInterval(read,5000);
+ }).catch(e=>{state.textContent=e.message});
+}
+initRouterCore();
+</script>
+<script>
+Object.assign(words,{
+ fleetCore:['Групповое управление ядром','Fleet core management'],
+ fleetGroup:['Группа','Group'],fleetGroupToggle:['Выбрать или снять группу','Toggle group selection'],
+ fleetSelected:['Выбрано устройств','Devices selected'],fleetCanary:['Первый canary','First canary'],
+ fleetBatch:['Размер партии','Batch size'],fleetParallel:['Параллельных операций','Parallel operations'],
+ fleetSubmit:['Подтвердить кампанию','Confirm campaign'],fleetRetry:['Повторить отправку запроса','Retry submission'],
+ fleetCampaign:['Кампания','Campaign'],fleetStop:['Остановить кампанию','Stop campaign'],
+ fleetStopConfirm:['Остановить запуск новых операций? Уже принятые операции завершатся или выполнят локальный откат.',
+                   'Stop scheduling new operations? Claimed operations will finish or roll back locally.'],
+ fleetConsequences:['LuCI и SSH могут прерываться. Сначала по одному устройству для каждой комбинации платформы, версии и транспорта. При ошибке новые операции останавливаются.',
+                    'LuCI and SSH may be interrupted. One router per platform, version and transport combination goes first. A failure stops new operations.'],
+ fleetCatalogNotice:['Подходящие официальные артефакты. Кампания проверит SHA-256, ABI и рабочие каналы.',
+                     'Matching official artifacts. The campaign checks SHA-256, ABI and working channels.'],
+ fleetNoVersions:['Нет общей версии для выбранных роутеров','No common version for the selected routers'],
+ fleetLoading:['Загрузка…','Loading…'],fleetStale:['Данные устарели','Data is stale'],
+ fleetFinished:['завершено','finished'],fleetCanaries:['Canary','Canary'],fleetWave:['Партия','Batch'],
+ fleetSeen:['Данные инвентаря обновлены','Inventory refreshed'],fleetNone:['Нет доступных роутеров','No accessible routers'],
+ waiting:['Ожидает проверку или партию','Awaiting verification or batch'],skipped:['Пропущено','Skipped'],
+ stopping:['Остановка · ожидаются принятые операции','Stopping · waiting for claimed tasks'],
+ failing:['Остановка после ошибки · ожидаются принятые операции','Halting after failure · waiting for claimed tasks'],
+ fleetStopped:['Остановлена','Stopped'],fleetUnknown:['Исход неизвестен','Unknown outcome'],
+ 'Stopped by operator':['Остановлено оператором','Stopped by operator'],
+ 'Campaign permission revoked':['Право на кампанию отозвано','Campaign permission revoked'],
+ 'Campaign deadline elapsed':['Срок кампании истёк','Campaign deadline elapsed'],
+ 'Claim deadline elapsed':['Агент не принял задачу вовремя','Claim deadline elapsed'],
+ 'Claimed operation has no conclusive receipt':['Итог принятой операции не подтверждён','Claimed operation has no conclusive receipt'],
+ 'Router rejected the operation':['Агент отклонил операцию','Router rejected the operation'],
+ 'Router failed before switching core':['Ошибка на роутере до переключения ядра','Router failed before switching core'],
+ 'Router restored the previous core':['Роутер восстановил предыдущее ядро','Router restored the previous core'],
+ 'An active managed core is required':['Требуется запущенное управляемое ядро','An active managed core is required'],
+ 'Core recovery pending':['Ожидается локальное восстановление','Core recovery pending'],
+ 'Insufficient RAM, scratch or flash':['Недостаточно RAM, временного места или flash','Insufficient RAM, scratch or flash'],
+ 'Rollback image missing or ambiguous':['Образ отката отсутствует или неоднозначен','Rollback image missing or ambiguous'],
+ 'Version direction does not match action':['Целевая версия не соответствует действию','Version direction does not match action'],
+ 'Router platform or active version changed':['Платформа или активная версия изменилась','Router platform or active version changed'],
+ 'Official artifact checksum or ABI verification unavailable':['Проверка SHA-256 или ABI официального файла не удалась','Official artifact checksum or ABI verification unavailable'],
+ 'Core platform or preflight verification failed':['Проверка платформы или готовности не удалась','Core platform or preflight verification failed'],
+ 'Core control status unavailable':['Статус управления ядром недоступен','Core control status unavailable'],
+ 'Persistent router storage unavailable':['Постоянное хранилище роутера недоступно','Persistent router storage unavailable'],
+ 'Router core task storage limit reached':['Исчерпан лимит индивидуальных задач','Router core task storage limit reached'],
+ 'Fleet core management permission required':['Требуется право управления ядром роутера','Fleet core management permission required'],
+ 'Fleet core operation unavailable':['Операция недоступна','Fleet core operation unavailable'],
+ 'Campaign not found':['Кампания не найдена','Campaign not found'],
+ 'Campaign request ID expired or in the future':['Срок запроса истёк или время запроса опережает HUB','Campaign request ID expired or in the future'],
+ 'invalid CSRF or origin':['Проверка CSRF или Origin отклонена','Invalid CSRF or origin'],
+ journal_timeout:['Истёк срок испытания','Trial timed out'],journal_failed:['Ошибка испытания','Trial failed'],
+ journal_interrupted:['Испытание прервано','Trial interrupted'],journal_boot:['Восстановление при загрузке','Restored at boot'],
+ journal_manual:['Откат запрошен локально','Rollback requested locally'],
+});
+function initFleetCore(){
+ const token=document.body.dataset.routerCoreCsrf;
+ if(!token||token.startsWith('__'))return;
+ const path='/api/router-core/campaigns',key='ro-fleet-core-request';
+ const group=byId('fleetGroup'),canary=byId('fleetCanary'),history=byId('fleetHistory');
+ const action=byId('fleetAction'),release=byId('fleetVersion'),list=byId('fleetRouters');
+ const message=byId('fleetMessage'),submit=byId('fleetSubmit'),stop=byId('fleetStop');
+ const batch=byId('fleetBatch'),parallel=byId('fleetParallel'),theme=byId('fleetTheme');
+ const section=byId('fleetCore'),selected=new Set();
+ let routers=[],groups=[],campaigns=[],clock=null,pending=null,working=false,refreshing=false;
+ let watched='',detail=null,releases=[],catalogKey='',inventoryTime=null,loadingCatalog=false;
+ const final=new Set(['committed','failed','rolled_back','unknown','skipped']);
+ const stateLabel=state=>t(state==='unknown'?'fleetUnknown':state==='stopped'?'fleetStopped':state);
+ const errorLabel=error=>{
+  const [prefix,...rest]=error.split(': ');
+  return rest.length?prefix+' · '+t(rest.join(': ')):t(error);
+ };
+ try{
+  pending=JSON.parse(localStorage.getItem(key)||'null');
+  theme.value=localStorage.getItem('ro-core-theme')||'system';
+ }catch{}
+ function setTheme(){
+  document.documentElement.dataset.theme=theme.value;
+  byId('coreTheme').value=theme.value;
+ }
+ setTheme();
+ theme.onchange=()=>{
+  setTheme();
+  try{localStorage.setItem('ro-core-theme',theme.value)}catch{}
+ };
+ function post(suffix,payload){
+  return api(path+suffix,{method:'POST',headers:{'Content-Type':'application/json','X-Unified-Xray-CSRF':token},
+   body:JSON.stringify(payload)},suffix==='/catalog'?45000:15000);
+ }
+ function options(node,entries,placeholder=''){
+  const prev=node.value;
+  node.replaceChildren(new Option(placeholder,''));
+  for(const [label,value] of entries)node.append(new Option(label,value));
+  if(entries.some(([,value])=>value===prev))node.value=prev;
+ }
+ function selectedRows(){return routers.filter(row=>selected.has(row.id))}
+ function catalogSelection(){return JSON.stringify([action.value,[...selected].sort()])}
+ function renderReleases(){
+  const official=['upgrade','downgrade'].includes(action.value);
+  byId('fleetReleaseControls').hidden=action.value==='restart';
+  byId('fleetCatalog').hidden=byId('fleetSource').hidden=!official;
+  byId('fleetCatalog').disabled=!selected.size||selected.size>500||working||loadingCatalog;
+  let entries=[];
+  if(official&&catalogKey===catalogSelection()){
+   entries=releases.map(row=>[row.version+' · '+(row.testing?'Testing':'Stable')+' · '+date(row.published_at),row.version]);
+  }else if(action.value==='rollback'&&selected.size){
+   const rows=selectedRows().map(router=>router.inventory.retained_rollbacks||[]);
+   entries=[...new Set(rows[0].map(r=>r.version))].filter(v=>rows.every(retained=>
+    new Set(retained.filter(r=>r.version===v).map(r=>r.digest)).size===1)).map(v=>[v,v]);
+  }
+  options(release,entries,t('selectVersion'));
+  byId('fleetReleaseNotice').textContent=official&&entries.length?t('fleetCatalogNotice'):
+   ((official&&catalogKey===catalogSelection())||action.value==='rollback')&&!entries.length&&selected.size?t('fleetNoVersions'):'';
+ }
+ function controls(){
+  const rows=selectedRows();
+  submit.disabled=working||Boolean(pending)||!clock||!rows.length||rows.length>500||
+   rows.some(row=>row.busy)||!canary.value||(!release.value&&action.value!=='restart');
+  byId('fleetRetry').hidden=!pending;
+  byId('fleetRetry').disabled=working;
+  byId('fleetGroupToggle').disabled=!group.value;
+  stop.disabled=working||detail?.campaign.state!=='running'||!clock;
+ }
+ function selectionChanged(){
+  const rows=selectedRows();
+  options(canary,rows.map(row=>[row.name+' · '+row.id,row.id]),t('fleetCanary'));
+  if(!canary.value&&rows.length)canary.value=rows[0].id;
+  byId('fleetSelected').textContent=t('fleetSelected')+' '+rows.length+' / 500';
+  renderReleases();controls();
+ }
+ function renderRouters(){
+  const focused=document.activeElement?.dataset?.router;
+  options(group,groups.map(row=>[row.name,row.id]),t('fleetGroup'));
+  const groupNames=new Map(groups.map(row=>[row.id,row.name]));
+  list.replaceChildren();
+  for(const row of routers){
+   const label=document.createElement('label'),checkbox=document.createElement('input');
+   checkbox.type='checkbox';checkbox.checked=selected.has(row.id);
+   checkbox.dataset.router=row.id;
+   checkbox.onchange=()=>{
+    if(checkbox.checked)selected.add(row.id);else selected.delete(row.id);
+    selectionChanged();
+   };
+   const inv=row.inventory,text=document.createElement('span');
+   text.textContent=[row.name+' · '+row.id,groupNames.get(row.group_id),inv.version?'v'+inv.version:t('fleetUnknown'),
+    inv.openwrt_arch,inv.transport,date(row.last_seen),row.busy?t('Router core task pending'):''].filter(Boolean).join(' · ');
+   label.append(checkbox,text);list.append(label);
+   if(focused===row.id)checkbox.focus();
+  }
+  if(!routers.length)list.textContent=t('fleetNone');
+  byId('fleetInventoryTime').textContent=inventoryTime?t('fleetSeen')+' '+date(inventoryTime):'';
+  selectionChanged();
+ }
+ group.onchange=controls;
+ byId('fleetGroupToggle').onclick=()=>{
+  const rows=routers.filter(r=>r.group_id===group.value);
+  const remove=rows.every(r=>selected.has(r.id));
+  for(const row of rows){if(remove)selected.delete(row.id);else selected.add(row.id)}
+  renderRouters();
+ };
+ action.onchange=()=>{renderReleases();controls()};
+ canary.onchange=release.onchange=controls;
+ batch.oninput=()=>{parallel.max=Math.min(10,Number(batch.value))};
+ byId('fleetCatalog').onclick=async()=>{
+  if(loadingCatalog)return;
+  const snapshot=catalogSelection();
+  loadingCatalog=true;renderReleases();
+  message.textContent=t('fleetLoading');
+  try{
+   const data=await post('/catalog',{router_ids:[...selected],action:action.value});
+   if(snapshot===catalogSelection()){releases=data.releases;catalogKey=snapshot}
+   message.textContent='';
+  }catch(err){message.textContent=errorLabel(err.message)}
+  finally{loadingCatalog=false;renderReleases();controls()}
+ };
+ function renderDetail(){
+  const target=byId('fleetResults'),progress=byId('fleetProgress'),bar=byId('fleetProgressBar');
+  target.replaceChildren();
+  bar.hidden=!detail;
+  if(!detail){progress.textContent='';controls();return}
+  const {campaign,members}=detail,plan=campaign.plan;
+  const done=members.filter(m=>final.has(m.state)).length;
+  bar.max=members.length;bar.value=done;
+  progress.textContent=[t(plan.action),plan.version,stateLabel(campaign.state),errorLabel(campaign.reason),
+    done+'/'+members.length+' '+t('fleetFinished'),date(campaign.created),
+    campaign.finished?date(campaign.finished):''].filter(Boolean).join(' · ');
+  for(const row of members){
+   const item=document.createElement('div');
+   item.textContent=[row.name+' · '+row.router_id,row.wave?t('fleetWave')+' '+row.wave:t('fleetCanaries'),
+    stateLabel(row.state),errorLabel(row.reason),row.journal_reason&&words['journal_'+row.journal_reason]?t('journal_'+row.journal_reason):'',
+    row.remote_channels?t('routerChannels')+' · '+t(row.remote_channels):'',row.digest].filter(Boolean).join(' · ');
+   target.append(item);
+  }
+  controls();
+ }
+ function renderHistory(){
+  options(history,campaigns.map(c=>{
+   const plan=c.plan;
+   return [[date(c.created),t(plan.action),plan.version,stateLabel(c.state),plan.router_ids.length, c.id].filter(Boolean).join(' · '),c.id];
+  }),t('fleetCampaign'));
+  history.value=watched;
+ }
+ async function read(){
+  if(refreshing)return;
+  refreshing=true;
+  try{
+   const data=await api(path);
+   clock=[data.request_time_ms,performance.now()];inventoryTime=data.request_time_ms/1000;
+   routers=data.routers;groups=data.groups;campaigns=data.campaigns;
+   const allowed=new Set(routers.map(r=>r.id));
+   for(const id of selected)if(!allowed.has(id))selected.delete(id);
+   if(pending&&campaigns.some(c=>c.id===pending.id)){
+    watched=pending.id;pending=null;try{localStorage.removeItem(key)}catch{}
+   }
+   if(!watched)watched=campaigns[0]?.id||'';
+   renderRouters();renderHistory();
+   const id=watched;
+   if(id){
+    try{
+     const data=await api(path+'?'+new URLSearchParams({id}));
+     if(id===watched){detail=data;renderDetail()}
+    }catch(err){
+     if(err.status!==404||id!==watched)throw err;
+     watched='';detail=null;renderHistory();renderDetail();
+    }
+   }
+  }catch(err){
+   if([401,403].includes(err.status)){
+    routers=[];groups=[];campaigns=[];selected.clear();watched='';detail=null;
+    renderRouters();renderHistory();renderDetail();
+   }
+   clock=null;controls();
+   byId('fleetInventoryTime').textContent=t('fleetStale')+' · '+errorLabel(err.message);
+  }finally{refreshing=false}
+ }
+ history.onchange=()=>{
+  watched=history.value;detail=null;renderDetail();void read();
+ };
+ async function send(){
+  if(working||!pending)return;
+  working=true;controls();
+  try{
+   const data=await post('',pending);
+   watched=data.id;detail=null;pending=null;
+   try{localStorage.removeItem(key)}catch{}
+   message.textContent='';
+  }catch(err){
+   if(err.requestState==='rejected'){pending=null;try{localStorage.removeItem(key)}catch{}}
+   message.textContent=errorLabel(err.message);
+  }finally{working=false;controls();void read()}
+ }
+ byId('fleetCoreForm').onsubmit=event=>{
+  event.preventDefault();
+  if(submit.disabled)return;
+  const op=action.value,version=op==='restart'?null:release.value;
+  const router_ids=selectedRows().map(row=>row.id);
+  if(Number(parallel.value)>Number(batch.value)){parallel.reportValidity();return}
+  if(!confirm([t('fleetConsequences'),t(op),version,t('fleetSelected')+' '+router_ids.length,
+    t('fleetCanary')+' '+canary.value,t('fleetBatch')+' '+batch.value,
+    t('fleetParallel')+' '+parallel.value].filter(Boolean).join('\n')))return;
+  try{
+   const payload={id:requestId(clock).replace(/-/g,''),router_ids,canary:canary.value,action:op,version,
+    channel:op==='restart'||op==='rollback'?null:releases.find(r=>r.version===version)?.testing?'testing':'stable',
+    batch_size:Number(batch.value),parallelism:Number(parallel.value),confirmed:true};
+   localStorage.setItem(key,JSON.stringify(payload));pending=payload;
+   void send();
+  }catch{message.textContent=t('storage')}
+ };
+ byId('fleetRetry').onclick=send;
+ stop.onclick=async()=>{
+  if(stop.disabled||!confirm(t('fleetStopConfirm')))return;
+  working=true;controls();
+  try{await post('/stop',{id:detail.campaign.id,confirmed:true});message.textContent=''}
+  catch(err){message.textContent=errorLabel(err.message)}
+  finally{working=false;controls();void read()}
+ };
+ byId('language').addEventListener('change',()=>{renderRouters();renderHistory();renderDetail()});
+ section.hidden=false;translate();void read();setInterval(read,5000);
+}
+initFleetCore();
+</script>
+</body></html>
