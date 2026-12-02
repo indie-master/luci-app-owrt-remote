@@ -4780,6 +4780,8 @@ def heartbeat(conn, payload, *, commit=True):
         entry_port = int(payload.get("entry_port") or 0) if str(payload.get("entry_port", "")).isdigit() else 0
         ssh_entry_port = 0
     ssh_port = normalize_internal_ssh_port(payload.get("ssh_port") or 22, entry_port, ssh_entry_port)
+    if DOCKER_RUNTIME and row and not payload.get("ssh_port"):
+        ssh_port = None  # An omitted telemetry field must not change the retained endpoint.
     if not row:
         row = upsert_router(
             conn,

@@ -143,7 +143,7 @@ def config(stack, belt, rows, directory):
     base = belt.make_server_xray_config(rows, listen_host="127.0.0.1", listen_port=TCP_PORT)
     cert, key = directory / "cert.pem", directory / "key.pem"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
-                    "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                    "-subj", "/CN=belt.example.test", "-addext", "subjectAltName=DNS:belt.example.test",
                     "-keyout", key, "-out", cert], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     wss = next(item for item in base["inbounds"] if item["tag"] == "owrt-remote-wss")
     wss["port"] = 18444
@@ -173,7 +173,7 @@ def config(stack, belt, rows, directory):
             stream = out.get("streamSettings", {})
             if stream.get("security") == "tls":
                 stream["tlsSettings"].update(
-                    serverName="localhost",
+                    serverName="belt.example.test",
                     certificates=[{"certificateFile": str(cert), "usage": "verify"}],
                 )
         client_path = write(directory / (row["id"] + ".json"), client)
@@ -312,8 +312,8 @@ def main():
             app_process(old, "old-hub", BELT)
             await_test(lambda: health(BELT))
             for row in rows:
-                assert json.loads(request("/api/heartbeat", {"id": row["id"], "name": row["name"]},
-                                          bearer=credentials))["ok"]
+                assert json.loads(request("/api/heartbeat", {"id": row["id"], "name": row["name"],
+                                                            "ssh_port": row["ssh_port"]}, bearer=credentials))["ok"]
                 assert direct_reverse(row)
         with closing(sqlite3.connect(STATE / "hub.db")) as db:
             expected_log, = db.execute("select content from router_logs where router_id='wss'").fetchone()
@@ -337,6 +337,7 @@ def main():
             env = dict(os.environ)
             assert handler.prepare_ssh_askpass(env, PASSWORD) is None
             assert subprocess.check_output([env["SSH_ASKPASS"]], text=True, env=env).strip() == PASSWORD
+            exported_profiles = {}
             for row in rows:
                 legacy_reply = json.loads(request("/api/heartbeat", {"id": row["id"]}, bearer=credentials))
                 assert legacy_reply["ok"] and not legacy_reply["heartbeat_ignored"] and not legacy_reply["xray_command"]
@@ -358,6 +359,19 @@ def main():
                 assert outbound["settings"]["reverse"]["tag"] == "reverse-in"
                 assert outbound["settings"]["port"] == row["vless_port"]
                 assert outbound["streamSettings"]["security"] == ("tls" if row["vps_transport"] == "ws" else "none")
+                assert f"ssh_port='{row['ssh_port']}'".encode() in uci
+                assert next(entry for entry in exported['outbounds'] if entry['tag'] == 'router-ssh')[
+                    'settings']['redirect'] == f"127.0.0.1:{row['ssh_port']}"
+                if row["vps_transport"] == "ws":
+                    for entry in exported["outbounds"]:
+                        if entry.get("protocol") == "vless":
+                            transport = entry["streamSettings"]
+                            assert transport["tlsSettings"]["serverName"] == "belt.example.test"
+                            assert transport["tlsSettings"]["allowInsecure"] is False
+                            assert transport["wsSettings"] == {"path": "/owrt-ws/", "host": "belt.example.test"}
+                            transport["tlsSettings"]["certificates"] = [
+                                {"certificateFile": str(directory / "cert.pem"), "usage": "verify"}]
+                exported_profiles[row['id']] = write(directory / ("exported-" + row['id'] + ".json"), exported)
             reply = json.loads(request("/api/heartbeat", {"id": offline["id"]}, bearer=credentials))
             assert reply["router"]["online"] and not reply["heartbeat_ignored"]
             assert request("/api/router/wss/logs/download", cookie=cookie) == expected_log
@@ -436,6 +450,14 @@ def main():
                 query = f"select {','.join(keys)} from routers where id=?"
                 assert db.execute(query, (row["id"],)).fetchone() == tuple(row[k] for k in keys)
         assert archive.exists() and config_path.read_bytes() == before_xray
+        for index, row in enumerate(rows, start=1):
+            children[index].terminate()
+            children[index].wait(timeout=5)
+            binary = XRAY if row['vps_transport'] == 'ws' else LEGACY_XRAY
+            children[index] = process(resources, "exported-" + row['id'], binary, "run", "-config",
+                                      exported_profiles[row['id']])
+            await_test(lambda: direct_reverse(row))
+        print("Exported TCP and WSS JSON: configured LuCI and SSH ports PASS", flush=True)
         with ExitStack() as restored:
             app_process(restored, "restart-test-hub", HUB)
             await_test(lambda: health(HUB))
