@@ -1,0 +1,90 @@
+name: Belt upstream sync
+on:
+  schedule:
+    - cron: '19 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      create_draft:
+        description: Push the isolated import branch and open a draft PR
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: belt-upstream-sync
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      candidate: ${{ steps.inspect.outputs.candidate }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: feature/upstream-v126-r10-docker
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify release signatures and prepare a quarantined source delta
+        id: inspect
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/upstream"
+          python3 scripts/belt-upstream-sync.py --result "$RUNNER_TEMP/upstream/candidate.json" 2>&1 | tee "$RUNNER_TEMP/upstream/report.txt"
+          if test -f "$RUNNER_TEMP/upstream/candidate.json"; then
+            sha=$(jq -er .candidate "$RUNNER_TEMP/upstream/candidate.json")
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+            git update-ref refs/heads/quarantined-upstream "$sha"
+            git bundle create "$RUNNER_TEMP/upstream/candidate.bundle" refs/heads/quarantined-upstream
+            echo "candidate=$sha" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: belt-upstream-report
+          path: ${{ runner.temp }}/upstream
+          if-no-files-found: warn
+
+  draft:
+    if: needs.inspect.outputs.candidate != '' && (github.event_name == 'schedule' || inputs.create_draft)
+    needs: inspect
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: feature/upstream-v126-r10-docker
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: belt-upstream-report
+          path: ${{ runner.temp }}/upstream
+      - name: Push only the inspected commit and open a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED: ${{ needs.inspect.outputs.candidate }}
+        run: |
+          set -euo pipefail
+          path="$RUNNER_TEMP/upstream"
+          tag=$(jq -er .tag "$path/candidate.json")
+          upstream=$(jq -er .upstream_sha "$path/candidate.json")
+          base=$(jq -er .base "$path/candidate.json")
+          [[ "$tag" =~ ^v[0-9]+-r[0-9]+$ && "$upstream" =~ ^[0-9a-f]{40}$ && "$EXPECTED" =~ ^[0-9a-f]{40}$ ]]
+          test "$base" = "$(git rev-parse HEAD)"
+          branch="belt-upstream/$tag-${upstream:0:12}"
+          if gh pr list --head "$branch" --state all --json number --jq '.[0].number' | grep -q '[0-9]'; then exit 0; fi
+          git fetch "$path/candidate.bundle" refs/heads/quarantined-upstream
+          test "$EXPECTED" = "$(git rev-parse FETCH_HEAD)"
+          test "$base" = "$(git rev-parse "$EXPECTED^1")"
+          test "$upstream" = "$(git rev-parse "$EXPECTED^2")"
+          git diff --exit-code HEAD "$EXPECTED" -- .github
+          gh auth setup-git
+          git -c core.hooksPath=/dev/null push origin "$EXPECTED:refs/heads/$branch"
+          printf '%s\n' "Verified upstream $tag at $upstream. Candidate tests and maintainer review are required." > "$path/body.md"
+          gh pr create --draft --head "$branch" --base feature/upstream-v126-r10-docker --title "Verify upstream $tag for Belt" --body-file "$path/body.md"
+          gh workflow run belt-docker-hub.yml --ref "$branch"
