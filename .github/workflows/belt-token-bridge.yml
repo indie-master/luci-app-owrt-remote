@@ -1,0 +1,79 @@
+name: Belt agent token rollover
+
+on:
+  push:
+    branches: [feature/belt-token-bridge]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BUSYBOX_IMAGE: busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+
+jobs:
+  docker-rollover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      BELT: 7ff2cf43e2b400f1858d33a497110e2e161b4294
+      V126: fb06ee5c8c4bfbec51b159ea948a2472386a2323
+      UCI: 74f6277aabffc943d026f406df57c22595134c42
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+      - name: Fetch exact Belt, v126 and UCI source
+        run: |
+          git fetch --no-tags --depth=1 origin "$BELT" "$V126"
+          git worktree add --detach "$RUNNER_TEMP/v126" "$V126"
+          git init -q "$RUNNER_TEMP/uci"
+          git -C "$RUNNER_TEMP/uci" fetch --no-tags --depth=1 https://github.com/openwrt/uci.git "$UCI"
+          git -C "$RUNNER_TEMP/uci" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/uci" rev-parse HEAD)" = "$UCI"
+          test "$(git -C "$RUNNER_TEMP/v126" rev-parse HEAD)" = "$V126"
+      - name: Compile OpenWrt UCI CLI
+        working-directory: ${{ runner.temp }}/uci
+        run: |
+          touch uci_config.h
+          gcc -Os -DUCI_PREFIX='"/usr"' -o uci cli.c libuci.c file.c util.c delta.c parse.c -ldl
+      - name: Extract BusyBox ash for the original OpenWrt agent
+        run: |
+          container=$(docker create --platform linux/amd64 "$BUSYBOX_IMAGE")
+          trap 'docker rm "$container" >/dev/null' EXIT
+          docker cp "$container:/bin/busybox" "$RUNNER_TEMP/busybox"
+      - name: Build and verify both HUB images
+        run: |
+          build() {
+            local dir=$1 image=$2 commit=$3 source
+            source=$(sha256sum "$dir/vps/owrt-remote-hub.py" | cut -d' ' -f1)
+            docker build --platform linux/amd64 --build-arg HUB_GIT_SHA="$commit" \
+              --build-arg HUB_SOURCE_SHA256="$source" -f "$dir/docker/hub/Dockerfile" -t "$image" "$dir"
+            test "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$commit"
+            test "$(docker image inspect -f '{{index .Config.Labels "org.router-orchestrator.hub-source-sha256"}}' "$image")" = "$source"
+          }
+          build "$GITHUB_WORKSPACE" belt-rollover-bridge:ci "$GITHUB_SHA"
+          build "$RUNNER_TEMP/v126" belt-rollover-v126:ci "$V126"
+      - name: Rehearse original Belt → bridge → v126 → bridge on isolated TLS
+        run: tests/run_belt_token_rollover.sh belt-rollover-bridge:ci belt-rollover-v126:ci "$RUNNER_TEMP/uci/uci" "$RUNNER_TEMP/busybox"
+
+  legacy-regressions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check transitional code and existing heartbeat and log regressions
+        run: |
+          container=$(docker create --platform linux/amd64 "$BUSYBOX_IMAGE")
+          trap 'docker rm "$container" >/dev/null' EXIT
+          mkdir "$RUNNER_TEMP/openwrt-shell"
+          docker cp "$container:/bin/busybox" "$RUNNER_TEMP/openwrt-shell/busybox"
+          ln -s busybox "$RUNNER_TEMP/openwrt-shell/sh"
+          export PATH="$RUNNER_TEMP/openwrt-shell:$PATH"
+          python3 -m py_compile vps/owrt-remote-hub.py docker/hub/belt_token_bridge.py tools/migrate_belt_agent_tokens.py tests/belt_token_rollover_fixture.py
+          sh -n tools/set_belt_agent_token.sh
+          bash -n tests/run_belt_token_rollover.sh
+          python3 -m unittest discover -s tests -p test_heartbeat_transport.py
+          python3 -m unittest discover -s tests -p test_global_logs.py

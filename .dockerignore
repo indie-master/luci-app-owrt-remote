@@ -6,6 +6,10 @@
 !docker/hub/
 !docker/hub/Dockerfile
 !docker/hub/requirements.lock
+!docker/hub/askpass.sh
+!docker/hub/belt_token_bridge.py
+!docker/transport_profiles.py
+!docker/xray_releases.py
 !vps/
 !vps/owrt-remote-hub.py
 !vps/static/

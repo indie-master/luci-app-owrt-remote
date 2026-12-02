@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# All service ports live in a single private, --network none namespace.
+set -euo pipefail
+
+bridge=${1:?transition HUB image}
+candidate=${2:?v126 HUB image}
+uci=${3:?compiled OpenWrt UCI executable}
+busybox=${4:?BusyBox executable with ash}
+base=7ff2cf43e2b400f1858d33a497110e2e161b4294
+root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+scratch=$(mktemp -d)
+fixture="$scratch/fixture"
+runner=
+hub=
+volume=
+cleanup() {
+  local result=$?
+  trap - EXIT
+  if [[ -n $hub ]]; then
+    if (( result )); then
+      docker inspect -f '{{.State.Status}} {{.State.Error}} {{.State.ExitCode}}' "$hub" >&2 || true
+      docker logs "$hub" >&2 || true
+      docker exec "$runner" ss -lnt >&2 || true
+    fi
+    docker rm -f "$hub" >/dev/null || true
+  fi
+  if [[ -n $runner ]]; then docker rm -f "$runner" >/dev/null || true; fi
+  if [[ -n $volume ]]; then docker volume rm "$volume" >/dev/null || true; fi
+  rm -rf -- "$scratch"
+  exit "$result"
+}
+trap cleanup EXIT
+mkdir -p "$fixture/bin"
+git -C "$root" show "$base:vps/owrt-remote-hub.py" > "$fixture/old.py"
+git -C "$root" show "$base:files/usr/sbin/owrt-remote" > "$fixture/owrt-remote"
+git -C "$root" show "$base:files/usr/lib/owrt-remote/wan.sh" > "$fixture/wan.sh"
+install -m 755 "$uci" "$fixture/bin/uci"
+install -m 755 "$busybox" "$fixture/bin/busybox"
+cp "$root/tests/belt_token_rollover_fixture.py" "$root/tools/"{set_belt_agent_token.sh,migrate_belt_agent_tokens.py} "$fixture"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=127.0.0.1' \
+  -addext 'subjectAltName=IP:127.0.0.1' -keyout "$fixture/key.pem" -out "$fixture/cert.pem" 2>/dev/null
+# The TLS private key here is ephemeral synthetic fixture data.
+chmod -R a+rX "$fixture"
+volume=$(docker volume create)
+common=(--read-only --mount "type=volume,source=$volume,target=/var/lib/owrt-remote"
+  -v "$fixture:/fixture:ro" -e OWRT_REMOTE_RUNTIME=docker
+  -e PYTHONPATH=/opt/owrt-remote -e OWRT_REMOTE_PUBLIC_URL=https://127.0.0.1:18443)
+runner=$(docker run -d --network none --user 0:0 --tmpfs /tmp:mode=1777 --tmpfs /etc/config:mode=0755 \
+  "${common[@]}" --entrypoint sleep "$bridge" infinity)
+docker exec "$runner" python /fixture/belt_token_rollover_fixture.py prepare
+
+run_phase() {
+  local phase=$1 image=$2 source=$3
+  hub=$(docker run -d --network "container:$runner" --tmpfs /tmp:mode=1777 \
+    --cap-drop ALL --security-opt=no-new-privileges "${common[@]}" \
+    "$image" python "$source" serve --host 127.0.0.1 --port 18088 --tls-ports 18443 \
+    --tls-cert /fixture/cert.pem --tls-key /fixture/key.pem)
+  docker exec "$runner" python /fixture/belt_token_rollover_fixture.py "$phase"
+  if [[ $phase == bridge || $phase == rollback ]]; then
+    docker exec "$hub" python /opt/owrt-remote/belt_token_bridge.py status >/dev/null
+  fi
+  docker stop -t 2 "$hub" >/dev/null
+  docker rm "$hub" >/dev/null
+  hub=
+}
+
+run_phase old "$bridge" /fixture/old.py
+run_phase bridge "$bridge" /opt/owrt-remote/owrt-remote-hub.py
+run_phase v126 "$candidate" /opt/owrt-remote/owrt-remote-hub.py
+run_phase rollback "$bridge" /opt/owrt-remote/owrt-remote-hub.py

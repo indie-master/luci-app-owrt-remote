@@ -72,6 +72,7 @@ except Exception:
 
 APP_NAME = os.environ.get("OWRT_REMOTE_APP_NAME", "OpenWrt Remote Hub")
 DOCKER_RUNTIME = os.environ.get("OWRT_REMOTE_RUNTIME", "").strip().lower() == "docker"
+AGENT_TOKEN_BRIDGE = os.environ.get("OWRT_REMOTE_BELT_BRIDGE") == "1"
 RAW_REPO_BASE = os.environ.get("RAW_REPO_BASE", "https://raw.githubusercontent.com/indie-master/luci-app-owrt-remote/feature/wss-reverse-v119").rstrip("/")
 APP_DIR = Path(__file__).resolve().parent
 
@@ -4205,7 +4206,7 @@ def upsert_router(conn, values):
     return get_router(conn, router_id)
 
 
-def heartbeat(conn, payload):
+def heartbeat(conn, payload, *, commit=True):
     router_id = clean_router_id(payload.get("id"))
     row = get_router(conn, router_id)
     ts = now_ts()
@@ -4275,7 +4276,8 @@ def heartbeat(conn, payload):
             router_id,
         ),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     router = row_to_router(get_router(conn, router_id))
     entry_now = int(router.get("entry_port") or 0)
     ssh_entry_now = int(router.get("ssh_entry_port") or 0)
@@ -5020,6 +5022,9 @@ def build_openwrt_config_payload(row, hub_url, vps_host_override="", public_url_
         ),
         "public_url": effective_public_url,
     }
+    if AGENT_TOKEN_BRIDGE:
+        from belt_token_bridge import master_for, scoped
+        payload["hub_token"] = scoped(row, master_for(STATE_DIR))
     return payload
 
 
@@ -5034,7 +5039,7 @@ def build_openwrt_config_lines(payload, mode="manual"):
         f"uci set owrtremote.main.router_name='{sh_quote(payload['name'])}'",
         f"uci set owrtremote.main.role='{sh_quote(payload['role'])}'",
         f"uci set owrtremote.main.hub_url='{sh_quote(payload['hub_url'])}'",
-        f"uci set owrtremote.main.hub_token='{sh_quote(agent_token())}'",
+        f"uci set owrtremote.main.hub_token='{sh_quote(payload['hub_token'] if AGENT_TOKEN_BRIDGE else agent_token())}'",
         "uci set owrtremote.main.heartbeat_interval='30'",
         "if [ -z \"$owrt_saved_xray_bin\" ]; then",
         "  uci set owrtremote.main.xray_bin='/usr/bin/xray'",
@@ -16016,6 +16021,7 @@ class App:
         self.db_path = Path(db_path)
         self.session_token = session
         self.agent_token = agent
+        self.agent_bridge_master = None
         self.public_url = public_url.rstrip("/")
         self.router_state_lock = threading.Lock()
         self.router_state_snapshot = {}
@@ -16238,6 +16244,16 @@ class Handler(BaseHTTPRequestHandler):
         if auth.startswith("Bearer "):
             return secrets.compare_digest(auth[7:].strip(), self.app.agent_token)
         return False
+
+    def authorize_agent_bridge(self, conn, payload):
+        from belt_token_bridge import authorize
+        conn.execute("begin immediate")
+        router_id = payload.get("id") if isinstance(payload, dict) else None
+        https = isinstance(self.request, ssl.SSLSocket)
+        if self.client_address[0] in {"127.0.0.1", "::1"}:
+            https = https or self.request_scheme() == "https"
+        return authorize(conn, router_id, self.headers.get("Authorization", ""),
+                         self.app.agent_token, self.app.agent_bridge_master, https)
 
     def send_bytes(self, status, body, content_type="text/plain; charset=utf-8", extra_headers=None):
         self.close_connection = True
@@ -17571,7 +17587,7 @@ a{{display:inline-flex;margin-top:18px;color:#93c5fd}}
             self.send_json(200, payload)
 
     def receive_router_logs_api(self):
-        if not self.agent_ok():
+        if self.app.agent_bridge_master is None and not self.agent_ok():
             self.send_json(401, {'ok': False, 'error': 'bad agent token'})
             return
         try:
@@ -17581,6 +17597,9 @@ a{{display:inline-flex;margin-top:18px;color:#93c5fd}}
                 return
             payload = self.read_payload()
             with self.app.conn() as conn:
+                if self.app.agent_bridge_master is not None and not self.authorize_agent_bridge(conn, payload)[0]:
+                    self.send_json(401, {'ok': False, 'error': 'bad agent token'})
+                    return
                 reply = receive_router_logs(conn, payload.get('id'), payload.get('batch'), payload.get('state'))
             self.send_json(200, {'ok': True, **reply})
         except Exception as exc:
@@ -19628,26 +19647,41 @@ exit 127
             self.receive_router_logs_api()
             return
         if path == "/api/heartbeat":
-            if not self.agent_ok():
+            bridge = self.app.agent_bridge_master is not None
+            if not bridge and not self.agent_ok():
                 self.send_json(401, {"ok": False, "error": "bad agent token"})
                 return
             try:
+                if bridge and (self.headers.get("Transfer-Encoding")
+                               or not 0 < int(self.headers.get("Content-Length", "0")) <= 131072):
+                    self.send_json(413, {"ok": False, "error": "heartbeat is too large or has no length"})
+                    return
                 payload = self.read_payload()
                 with self.app.conn() as conn:
-                    router = heartbeat(conn, payload)
+                    if bridge:
+                        from belt_token_bridge import confirm
+                        row, scoped = self.authorize_agent_bridge(conn, payload)
+                        if row is None:
+                            self.send_json(401, {"ok": False, "error": "bad agent token"})
+                            return
+                        router = heartbeat(conn, payload, commit=False)
+                        if scoped:
+                            confirm(conn, row)
+                    else:
+                        router = heartbeat(conn, payload)
                     if router and router.get('_became_online'):
                         record_router_connection_log(conn, router['id'], True)
                 if router and router.pop("_became_online", False):
                     notify_router_online(router)
                 xray_reload = None
-                if router and router.pop("_xray_reload_required", False):
+                if router and router.pop("_xray_reload_required", False) and not bridge:
                     try:
                         xray_reload = reload_vps_xray(self.app.db_path)
                     except Exception as exc:
                         self.log_message("heartbeat xray reload error: %s", exc)
                         xray_reload = {"error": str(exc)}
                 xray_restart = None
-                if payload.get("event") == "wan-reconnect":
+                if not bridge and payload.get("event") == "wan-reconnect":
                     try:
                         xray_restart = maybe_restart_vps_xray_after_wan_reconnect(router["id"])
                     except Exception as exc:
@@ -19658,7 +19692,7 @@ exit 127
                     {
                         "ok": True,
                         "router": router,
-                        "hub_update": canonical_router_hub_update(router, self.app.public_url, self.request_origin()),
+                        "hub_update": {} if bridge else canonical_router_hub_update(router, self.app.public_url, self.request_origin()),
                         "xray_reload": xray_reload,
                         "xray_restart": xray_restart,
                     },
@@ -21354,11 +21388,19 @@ def make_http_server(app, host, port, tls_cert="", tls_key=""):
 
 
 def cmd_serve(args):
-    app = App(args.db, session_token(), agent_token(), args.public_url)
+    if AGENT_TOKEN_BRIDGE:
+        from belt_token_bridge import initialize, read_private
+        agent = os.environ.get("OWRT_REMOTE_AGENT_TOKEN") or read_private(AGENT_TOKEN_FILE)
+    else:
+        agent = agent_token()
+    app = App(args.db, session_token(), agent, args.public_url)
     health_host = args.host if args.host not in {'', '0.0.0.0', '::'} else ('::1' if args.host == '::' else '127.0.0.1')
     app.hub_update.health_url = 'http://' + ('[' + health_host + ']' if ':' in health_host else health_host) + ':' + str(args.port) + '/health'
-    with app.conn():
-        pass
+    with app.conn() as conn:
+        if AGENT_TOKEN_BRIDGE:
+            app.agent_bridge_master = initialize(conn, STATE_DIR, app.agent_token)
+        elif conn.execute("select 1 from sqlite_master where name='belt_agent_token_migration_meta'").fetchone():
+            raise RuntimeError("The initialized Belt credential bridge cannot be disabled")
     record_hub_start_event()
     auth = load_auth()
     server = make_http_server(app, args.host, args.port)
