@@ -88,16 +88,19 @@ def health():
 
 
 def heartbeat(identifier, token, accepted=True, *, new=False, ignored=False):
-    # This is the original shell agent, using real curl and TLS verification.
+    # Both shipped shell agents use real curl and TLS verification.
     config = Path("/tmp/fixture-routers") / identifier
     agent = "/fixture/agent-v126" if new else "/fixture/owrt-remote"
+    setting = "OWRT_REMOTE_CONFIG_DIR" if new else "OWRT_REMOTE_UCI_CONFIG_DIR"
+    if new:
+        (config / "delta").mkdir(exist_ok=True)
     result = subprocess.run(["/fixture/bin/busybox", "ash", agent, "heartbeat"],
-                            env=dict(ENV, OWRT_REMOTE_UCI_CONFIG_DIR=str(config)),
+                            env=dict(ENV, **{setting: str(config)}),
                             capture_output=True, text=True, timeout=20)
     if accepted:
         assert result.returncode == 0, result.stderr
         body = json.loads(result.stdout)
-        assert body["ok"] and body["router"]["id"] == identifier
+        assert body["ok"] and body["router"]["id"] == identifier, (identifier, body["router"]["id"])
         assert bool(body.get("heartbeat_ignored")) == ignored
     else:
         assert result.returncode != 0 and "auth_rejected" in result.stderr, result.stderr
@@ -134,6 +137,8 @@ def prepare():
                 entry_port=19081 + index, ssh_entry_port=19091 + index,
                 reverse_tag=f"reverse-{identifier}", ssh_reverse_tag=f"ssh-{identifier}",
                 public_url=HTTPS))
+        db_agent_offline = IDS[1]
+        conn.execute("update routers set last_seen=1 where id=?", (db_agent_offline,))
     (Path("/tmp/fixture-routers")).mkdir(exist_ok=True)
     for identifier in IDS:
         directory = Path("/tmp/fixture-routers") / identifier
@@ -189,7 +194,7 @@ def stage(operator, identifier, token, lose_reply=False):
 
 def old_phase():
     heartbeat(IDS[0], SHARED)
-    assert router(IDS[1])["last_seen"] is None
+    assert router(IDS[1])["last_seen"] == 1
     assert post_log(IDS[0], SHARED, ARCHIVE, 0) == 200
     assert ARCHIVE in log_bytes()
     Path("/tmp/archive").write_bytes(log_bytes())
@@ -315,7 +320,7 @@ def load_operator():
 
 def v126_phase():
     first, offline = IDS
-    assert roster()[offline]["legacy_allowed"] and router(offline)["last_seen"] is None
+    assert roster()[offline]["legacy_allowed"] and router(offline)["last_seen"] == 1
     heartbeat(first, SHARED)
     assert request("/api/heartbeat", {"id": "unregistered"}, SHARED)[0] == 401
     token = credential(first)
