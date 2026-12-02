@@ -149,6 +149,32 @@ apk() { [ "$1" != add ]; }
         with self.assertRaises(fm.FileError) as error:fm.parse_output('info',result.stdout)
         self.assertEqual(error.exception.code,'dependency_install');self.assertEqual(target.read_bytes(),b'preserve')
 
+    @unittest.skipUnless(os.environ.get("OWRT_TEST_BUSYBOX"), "uses the pinned CI BusyBox")
+    def test_dependency_install_uses_busybox_without_a_timeout_command(self):
+        manager = self.root / "apk"
+        manager.write_text('#!/bin/sh\n[ "$1" != add ] || touch "$FM_TEST_READY"\n')
+        manager.chmod(0o755)
+        env = dict(self.env, PATH=str(self.root) + os.pathsep + self.env["PATH"],
+                   FM_TEST_READY=str(self.root / "ready"))
+        prologue = b"""
+command() {
+  case "$1:$2" in
+    -v:timeout) return 1 ;;
+    -v:stat) [ -f "$FM_TEST_READY" ]; return $? ;;
+    -v:busybox) return 0 ;;
+    -v:apk) return 0 ;;
+    -v:*) /bin/sh -c 'command -v "$1"' -- "$2"; return $? ;;
+  esac
+  return 1
+}
+busybox() { "$OWRT_TEST_BUSYBOX" "$@"; }
+"""
+        script = fm.script_for("info", remote_path(self.root), prepare=True)
+        result = subprocess.run([SH, "-s"], input=prologue + script, env=env, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(fm.parse_output("info", result.stdout)["kind"], "directory")
+        self.assertTrue((self.root / "ready").is_file())
+
     @unittest.skipIf(os.name=='nt','native Unix symlinks required')
     def test_symlink_read_resolves_target_and_delete_does_not_follow_it(self):
         target=self.root/'actual';target.mkdir();file=target/'config';file.write_bytes(b'text')

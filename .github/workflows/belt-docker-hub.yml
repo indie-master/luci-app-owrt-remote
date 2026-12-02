@@ -25,6 +25,7 @@ jobs:
     env:
       BELT_SOURCE: 7ff2cf43e2b400f1858d33a497110e2e161b4294
       BRIDGE_SOURCE: daca8a5d35b7dbaf9959a379d19ed986aa942cc2
+      PRODUCTION_BASE: 26257d5060ea2f4cf23f70c60f60ac12b8d41668
       UCI: 74f6277aabffc943d026f406df57c22595134c42
       BUSYBOX_IMAGE: busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
       XRAY: ghcr.io/xtls/xray-core@sha256:447ffc750a0b87d6e4f2c38425f68105bfc8c789e59c22d83b94eb7e1e648c50
@@ -58,7 +59,7 @@ jobs:
           fixture=$(mktemp -d)
           trap 'rm -rf -- "$fixture"' EXIT
           chmod 755 "$fixture"
-          git fetch --no-tags --depth=1 origin "$BELT_SOURCE" "$BRIDGE_SOURCE"
+          git fetch --no-tags --depth=1 origin "$BELT_SOURCE" "$BRIDGE_SOURCE" "$PRODUCTION_BASE"
           git show "$BELT_SOURCE:vps/owrt-remote-hub.py" > "$fixture/belt.py"
           git show "$BRIDGE_SOURCE:vps/owrt-remote-hub.py" > "$fixture/bridge.py"
           git show "$BRIDGE_SOURCE:docker/hub/belt_token_bridge.py" > "$fixture/belt_token_bridge.py"
@@ -90,6 +91,11 @@ jobs:
           docker build --platform linux/amd64 --build-arg HUB_GIT_SHA="$BRIDGE_SOURCE" \
             --build-arg HUB_SOURCE_SHA256="$source" -f "$RUNNER_TEMP/bridge/docker/hub/Dockerfile" \
             -t belt-bridge:ci "$RUNNER_TEMP/bridge"
+          git worktree add --detach "$RUNNER_TEMP/baseline" "$PRODUCTION_BASE"
+          source=$(sha256sum "$RUNNER_TEMP/baseline/vps/owrt-remote-hub.py" | cut -d' ' -f1)
+          docker build --platform linux/amd64 --build-arg HUB_GIT_SHA="$PRODUCTION_BASE" \
+            --build-arg HUB_SOURCE_SHA256="$source" -f "$RUNNER_TEMP/baseline/docker/hub/Dockerfile" \
+            -t belt-baseline:ci "$RUNNER_TEMP/baseline"
           git init -q "$RUNNER_TEMP/uci"
           git -C "$RUNNER_TEMP/uci" fetch --no-tags --depth=1 https://github.com/openwrt/uci.git "$UCI"
           git -C "$RUNNER_TEMP/uci" checkout -q --detach FETCH_HEAD
@@ -102,5 +108,7 @@ jobs:
           busybox=$(docker create --platform linux/amd64 "$BUSYBOX_IMAGE")
           trap 'docker rm "$busybox" >/dev/null' EXIT
           docker cp "$busybox:/bin/busybox" "$RUNNER_TEMP/busybox"
+          OWRT_TEST_BUSYBOX="$RUNNER_TEMP/busybox" PYTHONPATH=tests:vps python3 -m unittest \
+            tests.test_file_manager.FileOperationTests.test_dependency_install_uses_busybox_without_a_timeout_command
           tests/run_belt_token_rollover.sh belt-bridge:ci owrt-v126-ci:"$(git rev-parse HEAD)" \
-            "$RUNNER_TEMP/uci/uci" "$RUNNER_TEMP/busybox"
+            "$RUNNER_TEMP/uci/uci" "$RUNNER_TEMP/busybox" belt-baseline:ci

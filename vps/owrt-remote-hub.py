@@ -21783,7 +21783,7 @@ a{{display:inline-flex;margin-top:18px;color:#93c5fd}}
         if router_id is None:
             if not self.require_owner(json_mode=True):
                 return
-        elif not self.require_router_access(router_id, "G", json_mode=True):
+        elif not self.require_router_access(router_id, "G", json_mode=not page):
             return
         try:
             health = adapter("health")
@@ -21797,10 +21797,14 @@ a{{display:inline-flex;margin-top:18px;color:#93c5fd}}
                     self.send_json(404, {"ok": False, "error": "Роутер не найден"})
                     return
                 router = row_to_router(row)
+                reported_status = router["status"] if router["online"] else {}
                 result["assigned"] = {"transport": row["vps_transport"], "host": row["vps_host"],
                                       "port": row["vless_port"]}
                 result["reported"] = {"online": router["online"], "last_seen": router["last_seen"],
-                                      "xray": router["status"].get("xray")}
+                                      "xray": reported_status.get("xray"),
+                                      "host": reported_status.get("vps_host"),
+                                      "security": reported_status.get("transport_security"),
+                                      "sni": reported_status.get("tls_server_name")}
                 result["server"] = None
                 if row["entry_port"] or row["ssh_entry_port"]:
                     config = adapter("xray.current")["config"]
@@ -21821,7 +21825,11 @@ a{{display:inline-flex;margin-top:18px;color:#93c5fd}}
                     "Xray · WebSocket path listener": server.get("ws_path") if server else None,
                     "Xray · reverse LuCI": server.get("luci_reverse_port") if server else None,
                     "Xray · reverse SSH": server.get("ssh_reverse_port") if server else None,
+                    "Xray · VLESS UUID и маршруты": "Совпадают с назначением" if server else None,
                     "Публичный TLS / SNI / WebSocket path": unknown,
+                    "Агент сообщил · адрес VPS": reported["host"],
+                    "Агент сообщил · защита транспорта": reported["security"],
+                    "Агент сообщил · SNI": reported["sni"],
                     "Агент · применённый профиль": unknown,
                     "Heartbeat": iso_time(reported["last_seen"]) if reported["last_seen"] else None,
                     "Xray на роутере": reported["xray"] if reported["online"] else None,

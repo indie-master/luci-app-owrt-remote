@@ -6,6 +6,7 @@ bridge=${1:?transition HUB image}
 candidate=${2:?v126 HUB image}
 uci=${3:?compiled OpenWrt UCI executable}
 busybox=${4:?BusyBox executable with ash}
+baseline=${5:-}
 base=7ff2cf43e2b400f1858d33a497110e2e161b4294
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 scratch=$(mktemp -d)
@@ -78,5 +79,7 @@ run_phase() {
 }
 
 run_phase old "$bridge" /fixture/old.py
+if [[ -n $baseline ]]; then run_phase baseline "$baseline" /opt/owrt-remote/owrt-remote-hub.py; fi
 run_phase v126 "$candidate" /opt/owrt-remote/owrt-remote-hub.py
+if [[ -n $baseline ]]; then run_phase previous "$baseline" /opt/owrt-remote/owrt-remote-hub.py; fi
 run_phase rollback "$bridge" /opt/owrt-remote/owrt-remote-hub.py

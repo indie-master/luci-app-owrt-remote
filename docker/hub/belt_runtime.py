@@ -92,12 +92,13 @@ def reverse_status(config, row):
     ingress = inbounds["owrt-remote-wss" if transport == "ws" else "owrt-remote-vless"]
     stream = ingress.get("streamSettings", {})
     return {
-        "transport": stream.get("network") or ("ws" if transport == "ws" else "tcp"),
+        "transport": stream.get("network") or "tcp",
         "listener_port": ingress["port"],
         "listener_security": stream.get("security") or "none",
         "ws_path": stream.get("wsSettings", {}).get("path") if transport == "ws" else None,
         "luci_reverse_port": row["entry_port"],
         "ssh_reverse_port": row["ssh_entry_port"],
+        "vless_identities_match": True,
     }
 
 

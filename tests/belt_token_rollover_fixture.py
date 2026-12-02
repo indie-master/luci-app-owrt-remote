@@ -356,12 +356,22 @@ def v126_phase():
     Path("/tmp/archive").write_bytes(log_bytes())
 
 
-def rollback_phase():
+def baseline_phase():
+    assert roster()[IDS[1]]["legacy_allowed"] and router(IDS[1])["last_seen"] == 1
+    heartbeat(IDS[0], SHARED)
+    assert log_bytes() == Path("/tmp/archive").read_bytes()
+
+
+def previous_phase():
     for identifier in (*IDS, NEW):
         heartbeat(identifier, credential(identifier), new=identifier == NEW)
         assert roster()[identifier]["confirmed_at"] and not roster()[identifier]["legacy_allowed"]
         assert request("/api/heartbeat", {"id": identifier}, SHARED)[0] == 401
     assert log_bytes() == Path("/tmp/archive").read_bytes()
+
+
+def rollback_phase():
+    previous_phase()
     assert post_log(IDS[0], credential(IDS[0]), b"resumed\n",
                     len(ARCHIVE + b"legacy on v126\nscoped on v126\n")) == 200
     assert log_bytes().endswith(b"resumed\n")
@@ -373,7 +383,8 @@ if __name__ == "__main__":
         prepare()
     else:
         health()
-        {"old": old_phase, "v126": v126_phase, "rollback": rollback_phase}[phase]()
+        {"old": old_phase, "baseline": baseline_phase, "v126": v126_phase,
+         "previous": previous_phase, "rollback": rollback_phase}[phase]()
         assert identity_snapshot() == json.loads(Path("/tmp/belt-identity.json").read_text())
         assert (STATE / ".xray-maintenance-hold").read_bytes() == HOLD
         assert lookup("pragma integrity_check")[0][0] == "ok"
