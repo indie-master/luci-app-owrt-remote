@@ -23,6 +23,7 @@ MAX_FILE = 32 * 1024 * 1024
 MAX_TEXT = 1024 * 1024
 MAX_JSON = MAX_TEXT * 2 + 8192
 TTL = 900
+DEPENDENCY_PACKAGES = {'coreutils-' + name for name in ('stat', 'base64', 'sha256sum', 'head', 'readlink', 'mktemp', 'timeout')}
 ERRORS = {
     'missing': (404, 'Файл или папка не найдены. Обновите список.'),
     'exists': (409, 'Файл с таким именем уже существует.'),
@@ -39,7 +40,8 @@ ERRORS = {
     'dependency_manager': (502, 'Для подготовки файлового менеджера нужен пакетный менеджер apk или opkg.'),
     'dependency_index': (502, 'Не удалось обновить список пакетов роутера. Проверьте доступ роутера к репозиторию пакетов.'),
     'dependency_install': (502, 'Не удалось установить недостающие команды coreutils. Проверьте свободное место и репозиторий пакетов роутера.'),
-    'dependency_timeout': (502, 'На роутере нужна команда timeout из пакета coreutils-timeout.'),
+    'dependency_timeout': (502, 'На роутере нет timeout и setsid для ограниченной по времени установки.'),
+    'dependency_resources': (507, 'Для подготовки требуется не менее 4 МиБ свободной Flash и 8 МиБ доступной памяти.'),
     'dependency_stat': (502, 'Установленная команда stat не поддерживает формат метаданных. Нужен пакет coreutils-stat.'),
     'dependency_base64': (502, 'Установленная команда base64 не работает. Нужен пакет coreutils-base64.'),
     'payload': (502, 'Роутер не подтвердил целостность переданного файла.'),
@@ -48,9 +50,9 @@ ERRORS = {
 
 
 class FileError(Exception):
-    def __init__(self, status, code, message):
+    def __init__(self, status, code, message, packages=()):
         super().__init__(message)
-        self.status, self.code = status, code
+        self.status, self.code, self.packages = status, code, packages
 
 
 def path_value(value):
@@ -67,7 +69,7 @@ def expected_value(value):
     return value
 
 
-def script_for(action, path, data=b'', expected='missing', recursive=False, prepare=False):
+def script_for(action, path, data=b'', expected='missing', recursive=False, prepare=False, packages=()):
     if action not in {'list', 'info', 'read', 'download', 'write', 'upload', 'mkdir', 'delete'}:
         raise FileError(400, 'action', 'Неизвестная операция с файлами.')
     path = path_value(path)
@@ -77,7 +79,7 @@ def script_for(action, path, data=b'', expected='missing', recursive=False, prep
     if len(data) > (MAX_TEXT if action == 'write' else MAX_FILE):
         raise FileError(413, 'too_large', 'Файл превышает допустимый размер.')
     values = {'op': action, 'path': path, 'limit': str(limit), 'expected': expected,
-              'prepare': '1' if prepare else '0',
+              'prepare': '1' if prepare else '0', 'packages': ','.join(packages),
               'recursive': '1' if recursive else '0', 'payload_size': str(len(data)),
               'payload_sha': hashlib.sha256(data).hexdigest()}
     prefix = '\n'.join(k + '=' + shlex.quote(v) for k, v in values.items()) + '\n'
@@ -96,10 +98,9 @@ def parse_output(action, output):
     if parts[1].startswith(b'ERROR\t'):
         code = parts[1].split(b'\t', 1)[1].decode('ascii', 'replace')
         if code.startswith('missing:'):
-            tools = code.removeprefix('missing:').split(',')
-            allowed = {'stat','base64','sha256sum','head','readlink','mktemp'}
-            if set(tools) <= allowed:
-                raise FileError(502, 'dependencies', 'На роутере не найдены команды: ' + ', '.join(tools) + '. Переподключитесь для автоматической установки.')
+            packages = code.removeprefix('missing:').split(',')
+            if packages and set(packages) <= DEPENDENCY_PACKAGES:
+                raise FileError(409, 'dependencies', 'Требуется установка пакетов: ' + ', '.join(packages), packages)
         status, message = ERRORS.get(code, (502, 'Роутер не выполнил операцию.'))
         raise FileError(status, code, message)
     if parts[1] != b'OK' or not parts[2].startswith(b'PATH\t'):
@@ -343,13 +344,18 @@ unset fm_router fm_uuid fm_identity
             if transfer: self.transfers.release()
             self.slots.release()
 
-    def connect(self, handler, row, session, password, scope='', remember=None, use_saved=False):
+    def connect(self, handler, row, session, password, scope='', remember=None, use_saved=False, packages=None):
         if remember is not None and not isinstance(remember, bool) or not isinstance(use_saved, bool):
             raise FileError(400, 'password', 'Некорректный выбор сохранения пароля.')
         if not isinstance(password, str) or len(password) > 2048 or '\x00' in password or '\n' in password or '\r' in password:
             raise FileError(400, 'password', 'Некорректный SSH-пароль.')
         if use_saved and not password: password = self.saved_password(scope, row) or ''
-        self.execute(handler, row, 'info', '/', password, prepare=True)
+        if packages is not None and (not isinstance(packages, list) or not packages
+                or len(packages) > len(DEPENDENCY_PACKAGES)
+                or any(not isinstance(package, str) or package not in DEPENDENCY_PACKAGES for package in packages)
+                or len(set(packages)) != len(packages)):
+            raise FileError(400, 'dependencies', 'Некорректное подтверждение списка пакетов.')
+        self.execute(handler, row, 'info', '/', password, prepare=bool(packages), packages=packages or ())
         if remember and password: self.saved_password(scope, row, password)
         elif remember is False: self.forget_saved(scope, row, clear_sessions=False)
         with self.lock:
@@ -471,7 +477,7 @@ def dispatch(handler, hub):
             if (data.get('password') or data.get('use_saved')) and handler.request_scheme() != 'https' and handler.request_host_name() not in {'127.0.0.1','localhost','::1'}:
                 raise FileError(403, 'https', 'Для передачи SSH-пароля откройте Hub по HTTPS.')
             result = manager.connect(handler, row, session, data.get('password',''), scope,
-                data.get('remember'), data.get('use_saved', False))
+                data.get('remember'), data.get('use_saved', False), data.get('prepare_packages'))
         elif action == 'forget':
             manager.forget_saved(scope, row);result={'remembered':False,'connected':False}
         elif action == 'disconnect':
@@ -500,7 +506,7 @@ def dispatch(handler, hub):
             handler.log_message('file-manager action=%s router=%s result=success', action, router_id)
     except FileError as error:
         if error.code == 'ssh_auth': manager.forget(session, row)
-        handler.send_json(error.status, {'ok':False,'error':str(error),'code':error.code})
+        handler.send_json(error.status, {'ok':False,'error':str(error),'code':error.code, 'packages':error.packages})
     except (ValueError, UnicodeError, TypeError):
         handler.send_json(400, {'ok':False,'error':'Некорректный запрос файлового менеджера.','code':'body'})
     except Exception:

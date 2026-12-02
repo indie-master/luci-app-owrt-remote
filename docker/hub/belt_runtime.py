@@ -28,50 +28,73 @@ def adapter(operation):
     return result
 
 
-def verify_reverse(config, rows):
+INGRESS_TAGS = {"tcp": "owrt-remote-vless", "ws": "owrt-remote-wss"}
+
+
+def reverse_channels(config, router):
     inbounds = {}
     for inbound in config["inbounds"]:
         tag = inbound["tag"]
         if tag in inbounds:
-            raise RuntimeError("Duplicate Xray inbound")
+            raise RuntimeError(f"Дублирующийся inbound Xray: {tag}")
         inbounds[tag] = inbound
-    clients = {}
-    for tag in ("owrt-remote-wss", "owrt-remote-vless"):
-        pool = {}
-        for client in inbounds[tag]["settings"]["clients"]:
-            email = client["email"]
-            if email in pool:
-                raise RuntimeError("Duplicate Xray client")
-            pool[email] = client
-        clients[tag] = pool
-    rules = config["routing"]["rules"]
+    listeners = {mode: inbounds[tag] for mode, tag in INGRESS_TAGS.items() if tag in inbounds}
+    channels = {}
+    router_id = router["id"]
+    for role, portal, port, identity, suffix in (
+        ("luci", "entry", router["entry_port"], router["vless_uuid"], ""),
+        ("ssh", "ssh", router["ssh_entry_port"], router["ssh_vless_uuid"], "-ssh"),
+    ):
+        tag = f"{portal}-{router_id}"
+        reverse = f"reverse-{router_id}{suffix}"
+        email = f"{router_id}{suffix}@owrt-remote"
+        allowed, errors = [], []
+        for mode, listener in listeners.items():
+            settings = listener.get("settings", {})
+            clients = [client for client in settings.get("clients", []) if client.get("email") == email]
+            if not clients:
+                continue
+            if len(clients) != 1 or clients[0].get("id") != identity:
+                errors.append(f"{mode}: UUID клиента не совпадает или клиент дублируется")
+            elif clients[0].get("reverse", {}).get("tag") != reverse:
+                errors.append(f"{mode}: серверный reverse-тег должен быть {reverse}")
+            elif (listener.get("protocol") != "vless"
+                  or (listener.get("streamSettings", {}).get("network") or "tcp") != mode):
+                errors.append(f"{mode}: тип listener не совпадает")
+            else:
+                allowed.append(mode)
+        portal_config = inbounds.get(tag, {})
+        if not port or (portal_config.get("listen"), portal_config.get("port"), portal_config.get("protocol")) != (
+                "127.0.0.1", port, "tunnel"):
+            errors.append(f"не подтверждён loopback listener {tag}:{port}")
+        routes = [rule for rule in config["routing"]["rules"] if tag in rule.get("inboundTag", [])]
+        if (len(routes) != 1 or routes[0].get("outboundTag") != reverse
+                or set(routes[0]) - {"type", "inboundTag", "outboundTag"}):
+            errors.append(f"не подтверждён маршрут {tag} → {reverse}")
+        if router.get("vps_transport") not in allowed:
+            errors.append("нет клиента на назначенном транспорте")
+        channels[role] = {"allowed_transports": allowed, "port": port, "server_reverse_tag": reverse,
+                          "errors": errors}
+    return channels, listeners
+
+
+def verify_reverse(config, rows, pending_ids=()):
     count = 0
     for row in rows:
         router = dict(row)
         if not router["entry_port"] and not router["ssh_entry_port"]:
             continue
-        rid = router["id"]
-        transport = router.get("vps_transport")
-        selected = {"ws": "owrt-remote-wss", "tcp": "owrt-remote-vless"}.get(transport)
-        if not selected:
-            raise RuntimeError(f"Unverified Belt transport for {rid}")
-        for portal, port, uuid, suffix, field in (
-            ("entry", router["entry_port"], router["vless_uuid"], "", "reverse_tag"),
-            ("ssh", router["ssh_entry_port"], router["ssh_vless_uuid"], "-ssh", "ssh_reverse_tag"),
-        ):
-            tag = f"{portal}-{rid}"
-            email = f"{rid}{suffix}@owrt-remote"
-            reverse = router[field]
-            inbound = inbounds.get(tag, {})
-            client = clients[selected].get(email)
-            if (not port or not uuid or not reverse or not client or
-                any(item["id"] != uuid or item.get("reverse", {}).get("tag") != reverse
-                    for pool in clients.values() if (item := pool.get(email))) or
-                inbound.get("listen") != "127.0.0.1" or inbound.get("port") != port or
-                inbound.get("protocol") != "tunnel" or
-                not any(tag in rule.get("inboundTag", []) and rule.get("outboundTag") == reverse
-                        for rule in rules)):
-                raise RuntimeError(f"Belt reverse mapping differs for {rid} ({portal})")
+        if router["id"] in pending_ids:
+            try:
+                verify_unassigned_reverse(config, router)
+            except ValueError:
+                pass  # A pending card with live resources still requires verification.
+            else:
+                continue
+        status = reverse_status(config, router)
+        for role, channel in status["channels"].items():
+            if channel["errors"]:
+                raise RuntimeError(f"{router['id']} / {role}: " + "; ".join(channel["errors"]))
         count += 1
     return count
 
@@ -81,7 +104,7 @@ def verify_unassigned_reverse(config, row):
     references = {
         f"entry-{router_id}", f"ssh-{router_id}", f"tachyon-{router_id}",
         f"{router_id}@owrt-remote", f"{router_id}-ssh@owrt-remote",
-        row["reverse_tag"], row["ssh_reverse_tag"],
+        f"reverse-{router_id}", f"reverse-{router_id}-ssh",
     } - {"", None}
     identities = {row["vless_uuid"].lower(), row["ssh_vless_uuid"].lower()} - {""}
     ports = {row["entry_port"], row["ssh_entry_port"], row["tachyon_entry_port"]} - {0, None}
@@ -115,29 +138,32 @@ def verify_unassigned_reverse(config, row):
                 raise ValueError("Один из reverse-портов карточки занят слушателем действующего Xray")
 
 
-def restart(rows, state):
+def restart(rows, state, pending_ids=()):
     if os.path.lexists(Path(state) / ".xray-maintenance-hold"):
         raise RuntimeError("Xray maintenance HOLD is active")
-    verify_reverse(adapter("xray.current")["config"], rows)
+    verify_reverse(adapter("xray.current")["config"], rows, pending_ids)
     # The host service verifies the HOLD and its approved restart policy again.
     return adapter("xray.restart")
 
 
 def reverse_status(config, row):
     """Expose the verified mapping without returning client IDs or server keys."""
-    verify_reverse(config, [row])
-    inbounds = {item["tag"]: item for item in config["inbounds"]}
+    row = dict(row)
+    channels, listeners = reverse_channels(config, row)
     transport = row["vps_transport"]
-    ingress = inbounds["owrt-remote-wss" if transport == "ws" else "owrt-remote-vless"]
+    ingress = listeners.get(transport, {})
     stream = ingress.get("streamSettings", {})
     return {
-        "transport": stream.get("network") or "tcp",
-        "listener_port": ingress["port"],
+        "transport": transport,
+        "listener_port": ingress.get("port"),
         "listener_security": stream.get("security") or "none",
         "ws_path": stream.get("wsSettings", {}).get("path") if transport == "ws" else None,
         "luci_reverse_port": row["entry_port"],
         "ssh_reverse_port": row["ssh_entry_port"],
-        "vless_identities_match": True,
+        "allowed_transports": [mode for mode in listeners
+                               if all(mode in channel["allowed_transports"] for channel in channels.values())],
+        "channels": channels,
+        "vless_identities_match": not any(channel["errors"] for channel in channels.values()),
     }
 
 
@@ -150,3 +176,39 @@ def terminal_argv():
         "-o", "GlobalKnownHostsFile=/dev/null", "-o", "ServerAliveInterval=15",
         "-o", "ConnectTimeout=5", "roterm@127.0.0.1",
     ]
+
+
+def export_profile(config, row, public_url):
+    """Return the retained v119 client shape after verifying both server channels."""
+    from urllib.parse import urlsplit
+
+    verify_reverse(config, [row])
+    status = reverse_status(config, row)
+    assigned = row["vps_transport"]
+    port = row["vless_port"]
+    if not status["vless_identities_match"] or not 1 <= port <= 65535:
+        raise ValueError("Профиль клиента не подтверждён сервером")
+    if assigned == "tcp":
+        if status["listener_port"] != port:
+            raise ValueError("Назначенный TCP-порт не совпадает с listener Xray")
+        if status["listener_security"] == "tls" and row["transport_security"] == "tls":
+            return None  # The existing v126 native TLS export.
+        if status["listener_security"] != "none" or row["transport_security"] == "tls":
+            raise ValueError("Защита назначенного TCP-профиля не совпадает с Xray")
+        stream = {"network": "tcp", "security": "none"}
+        sni, path = "", ""
+    elif assigned == "ws":
+        origin = urlsplit(public_url)
+        if (origin.scheme != "https" or not origin.hostname or origin.username or origin.password
+                or (origin.port or 443) != port or status["ws_path"] != "/owrt-ws/"
+                or status["listener_security"] != "none"
+                or status["listener_port"] != 18444):
+            raise ValueError("Публичный WSS не соответствует профилю Belt /owrt-ws/")
+        sni, path = origin.hostname, status["ws_path"]
+        stream = {"network": "ws", "security": "tls",
+                  "tlsSettings": {"serverName": sni, "allowInsecure": False, "alpn": ["http/1.1"]},
+                  "wsSettings": {"path": path, "host": sni}}
+    else:
+        raise ValueError("Транспорт экспорта не подтверждён")
+    return {"vps_transport": assigned, "vps_sni": sni, "vps_ws_path": path, "stream": stream,
+            "public": f"WSS · {sni}:{port}{path}" if sni else f"TCP · {port}"}

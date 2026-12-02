@@ -38,7 +38,7 @@ fm_missing() {
     done
 }
 fm_need=$(fm_missing)
-if [ -n "$fm_need" ] && [ "${prepare:-0}" = 1 ]; then
+if [ -n "$fm_need" ]; then
     if command -v timeout >/dev/null 2>&1 && timeout 2 true >/dev/null 2>&1; then
         fm_timeout() { timeout "$@"; }
     elif command -v busybox >/dev/null 2>&1 && busybox timeout 2 true >/dev/null 2>&1; then
@@ -46,15 +46,39 @@ if [ -n "$fm_need" ] && [ "${prepare:-0}" = 1 ]; then
     elif command -v busybox >/dev/null 2>&1 && busybox timeout -t 2 true >/dev/null 2>&1; then
         fm_timeout() { fm_seconds=$1; shift; busybox timeout -t "$fm_seconds" "$@"; }
     else
-        fm_fail dependency_timeout
+        fm_need="$fm_need timeout"
+        # Bootstrap without timeout. Supervise a separate process group and
+        # only send TERM, letting apk/opkg unwind its own transaction.
+        fm_timeout() (
+            fm_seconds=$1; shift
+            setsid "$@" & fm_child=$!
+            ( sleep "$fm_seconds"; kill -TERM -- "-$fm_child" 2>/dev/null || true ) & fm_watch=$!
+            trap 'kill -TERM -- "-$fm_child" 2>/dev/null || true; wait "$fm_child" 2>/dev/null; exit 124' HUP INT TERM
+            trap 'kill "$fm_watch" 2>/dev/null || true; wait "$fm_watch" 2>/dev/null || true' EXIT
+            wait "$fm_child"
+        )
     fi
     set --
     for fm_tool in $fm_need; do
         case "$fm_tool" in
-            stat|base64|sha256sum|head|readlink|mktemp) set -- "$@" "coreutils-$fm_tool" ;;
+            stat|base64|sha256sum|head|readlink|mktemp|timeout) set -- "$@" "coreutils-$fm_tool" ;;
             *) fm_fail unsupported ;;
         esac
     done
+    fm_plan=$(printf '%s,' "$@")
+    fm_plan=${fm_plan%,}
+    if [ "${prepare:-0}" != 1 ] || { [ -n "${packages:-}" ] && [ "$packages" != "$fm_plan" ]; }; then
+        fm_fail "missing:$fm_plan"
+    fi
+    case " $fm_need " in
+        *' timeout '*) command -v setsid >/dev/null 2>&1 || fm_fail dependency_timeout ;;
+    esac
+    fm_mount=/
+    [ ! -d /overlay/upper ] || fm_mount=/overlay
+    fm_flash=$(df -Pk "$fm_mount" 2>/dev/null | awk 'END {print $4}')
+    fm_ram=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+    case "$fm_flash:$fm_ram" in :*|*:|*[!0-9:]*) fm_fail dependency_resources ;; esac
+    [ "$fm_flash" -ge 4096 ] && [ "$fm_ram" -ge 8192 ] || fm_fail dependency_resources
     if command -v apk >/dev/null 2>&1; then
         fm_timeout 40 apk update >/dev/null 2>&1 || fm_fail dependency_index
         fm_timeout 65 apk add "$@" >/dev/null 2>&1 || fm_fail dependency_install
@@ -63,10 +87,7 @@ if [ -n "$fm_need" ] && [ "${prepare:-0}" = 1 ]; then
         fm_timeout 65 opkg install "$@" >/dev/null 2>&1 || fm_fail dependency_install
     else fm_fail dependency_manager; fi
     hash -r
-    fm_need=$(fm_missing)
-fi
-if [ -n "$fm_need" ]; then
-    fm_fail "missing:$(printf '%s' "$fm_need" | tr '\n' ',')"
+    [ -z "$(fm_missing)" ] || fm_fail dependency_install
 fi
 stat -c '%s %a' / >/dev/null 2>&1 || fm_fail dependency_stat
 printf test | base64 >/dev/null 2>&1 || fm_fail dependency_base64

@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import socket
+import ssl
+import select
 import socketserver
 import sqlite3
 import subprocess
@@ -144,12 +146,25 @@ def config(stack, belt, rows, directory):
                     "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
                     "-keyout", key, "-out", cert], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     wss = next(item for item in base["inbounds"] if item["tag"] == "owrt-remote-wss")
-    wss["port"] = WSS_PORT
-    # The fixture terminates WSS at Xray on loopback. Belt terminates at the
-    # existing nginx. The candidate has no dependency on that private detail.
-    wss["streamSettings"].update(security="tls", tlsSettings={
-        "certificates": [{"certificateFile": str(cert), "keyFile": str(key)}],
-    })
+    wss["port"] = 18444
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+
+    class TLSEdge(socketserver.BaseRequestHandler):
+        def handle(self):
+            try:
+                with context.wrap_socket(self.request, server_side=True) as front, socket.create_connection(("127.0.0.1", 18444)) as back:
+                    while True:
+                        readable, _, _ = select.select([front, back], [], [], 5)
+                        for source in readable:
+                            data = source.recv(65536)
+                            if not data:
+                                return
+                            (back if source is front else front).sendall(data)
+            except OSError:
+                return
+
+    server(stack, socketserver.ThreadingTCPServer(("127.0.0.1", WSS_PORT), TLSEdge))
     path = write(directory / "server.json", base)
     children = [process(stack, "xray-server", XRAY, "run", "-config", path)]
     for row in rows:
@@ -229,8 +244,12 @@ def main():
                     "id": name, "name": name, "vps_host": "127.0.0.1", "vps_transport": kind, "vless_port": ingress,
                     "entry_port": port(), "ssh_entry_port": port(),
                     "admin_port": luci.server_port, "ssh_port": ssh.server_address[1],
-                    "reverse_tag": f"reverse-{name}", "ssh_reverse_tag": f"reverse-{name}-ssh",
+                    "reverse_tag": "reverse-in", "ssh_reverse_tag": "reverse-in-ssh",
+                    "vps_allow_legacy": int(kind == "ws"),
                 })
+                if kind == "ws":
+                    db.execute("update routers set vps_allow_legacy=1 where id=?", (name,))
+                    row = belt.get_router(db, name)
                 rows.append(dict(row))
             offline = dict(belt.upsert_router(db, {"id": "offline", "name": "offline", "vps_transport": "tcp"}))
             db.execute("insert into router_logs(router_id,content) values (?,?)", ("wss", ARCHIVE))
@@ -312,18 +331,31 @@ def main():
                 assert direct_reverse(row)
                 assert b"OWRT reverse LuCI fixture" in request("/access/" + row["id"] + "/", cookie=cookie)
                 assert json.loads(request("/api/ssh/" + row["id"] + "/check", cookie=cookie))["tcp_ok"]
-                request("/router/" + row["id"] + "/config", cookie=cookie, status=409)
+                uci = request("/router/" + row["id"] + "/config", cookie=cookie)
+                assert ("vps_transport='" + row["vps_transport"] + "'").encode() in uci
+                assert b"transport_security=" not in uci
+                exported = json.loads(request("/router/" + row["id"] + "/xray-client.json", cookie=cookie))
+                outbound = next(entry for entry in exported["outbounds"] if entry["tag"] == "vps-interconn")
+                assert outbound["settings"]["reverse"]["tag"] == "reverse-in"
+                assert outbound["settings"]["port"] == row["vless_port"]
+                assert outbound["streamSettings"]["security"] == ("tls" if row["vps_transport"] == "ws" else "none")
             reply = json.loads(request("/api/heartbeat", {"id": offline["id"]}, bearer=credentials))
             assert reply["router"]["online"] and not reply["heartbeat_ignored"]
             assert request("/api/router/wss/logs/download", cookie=cookie) == expected_log
             assert b"&lt;archived log&gt;" in request("/router/wss/logs", cookie=cookie)
             request("/api/router/wss/logs/download", status=401)
             request("/api/router/wss/logs/clear", {}, cookie=cookie, status=404)
+            OPERATIONS.clear()
             status = request("/api/router/wss/belt-xray", cookie=cookie)
             mapping = json.loads(status)
             assert mapping["active"] and mapping["hold"] and mapping["version"] is None
             assert mapping["assigned"]["transport"] == "ws"
             assert mapping["server"]["ssh_reverse_port"] == rows[0]["ssh_entry_port"]
+            assert set(mapping["server"]["allowed_transports"]) == {"tcp", "ws"}
+            assert mapping["server"]["channels"]["luci"]["server_reverse_tag"] == "reverse-wss"
+            assert mapping["server"]["channels"]["ssh"]["server_reverse_tag"] == "reverse-wss-ssh"
+            assert mapping["server"]["listener_port"] == 18444
+            assert f":{WSS_PORT}/owrt-ws/" in mapping["public_profile"]
             assert rows[0]["vless_uuid"].encode() not in status
             assert OPERATIONS == ["health", "xray.status", "xray.current"]
             OPERATIONS.clear()
@@ -334,6 +366,11 @@ def main():
             OPERATIONS.clear()
             fields = {"id": "test", "entry_port": 18140, "ssh_entry_port": 19140, "reverse_tag": "reverse-test"}
             assert json.loads(request("/api/router", fields, cookie=cookie))["ok"]
+            request("/router/test/config", cookie=cookie, status=409)
+            OPERATIONS.clear()
+            assert json.loads(request("/api/xray/reload", {}, cookie=cookie))["ok"]
+            assert OPERATIONS == ["xray.current"]
+            OPERATIONS.clear()
             request("/api/heartbeat", {"id": "test"}, bearer=credentials, status=401)
             used_port = "19139-19141"
             refusal = json.loads(request("/api/router/test/delete", {}, cookie=cookie, status=409))
@@ -385,4 +422,5 @@ def main():
 
 if __name__ == "__main__":
     HUB_PORT, TCP_PORT, WSS_PORT = (port() for _ in range(3))
+    ENV["OWRT_REMOTE_PUBLIC_URL"] = f"https://belt.example.test:{WSS_PORT}"
     main()

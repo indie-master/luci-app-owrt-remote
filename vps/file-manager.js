@@ -21,7 +21,7 @@ function overlay(title,subtitle,small=false){
  function keys(event){if(!host.isConnected||[...document.querySelectorAll('.fm-overlay')].at(-1)!==host)return;if(event.key==='Escape'){event.preventDefault();close();}if(event.key==='Tab'){const items=[...card.querySelectorAll('button:not([disabled]),input:not([disabled]),select,a[href],textarea')].filter(n=>!n.hidden);if(!items.length)return;const first=items[0],last=items.at(-1);if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus();}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}}}
  document.addEventListener('keydown',keys);setTimeout(()=>x.focus(),0);return {host,card,body,foot,close,lock(value){locked=value;x.disabled=value;}};
 }
-async function jsonResponse(response){let data;try{data=await response.json();}catch{throw new Error('Hub вернул неполный ответ.');}if(!response.ok){const error=new Error(data.error||'Ошибка HTTP '+response.status);error.code=data.code;error.status=response.status;throw error;}return data;}
+async function jsonResponse(response){let data;try{data=await response.json();}catch{throw new Error('Hub вернул неполный ответ.');}if(!response.ok){const error=new Error(data.error||'Ошибка HTTP '+response.status);error.code=data.code;error.status=response.status;error.packages=data.packages;throw error;}return data;}
 
 function installPicker(){
  const section=document.querySelector('#hubManagementSection .hubNavSectionItems');if(!section)return;
@@ -48,7 +48,15 @@ function initFiles(config){
  const forgetPassword=button('Забыть пароль',null,()=>run(async()=>{if(!await confirmDialog('Удалить сохранённый пароль?',config.name+' · '+config.id,'Забыть пароль'))return;await api('forget');config.remembered=false;forgetPassword.hidden=true;setConnected(false);connectDialog();}),'subtle');forgetPassword.id='fm-forget-password';forgetPassword.hidden=!config.remembered;document.getElementById('fm-connect').after(forgetPassword);
  function secureButton(text,i,fn,cls=''){const b=button(text,i,()=>run(fn),cls);b.dataset.lock='1';b.disabled=state.busy;return b;}
  async function run(fn){if(state.busy)return;lock(true);try{await fn();}catch(error){notify(message(error),true);if(error.code==='ssh_auth')connectDialog();}finally{lock(false);}}
- async function connect(password='',options={use_saved:true}){const result=await api('connect',{password,...options});config.remembered=!!result.remembered;forgetPassword.hidden=!config.remembered;setConnected(true);await navigate(state.path,false);}
+ async function connect(password='',options={use_saved:true}){
+  let result;
+  try { result=await api('connect',{password,...options}); }
+  catch(error) {
+    if(error.code!=='dependencies'||!error.packages?.length)throw error;
+    if(!await confirmDialog('Установить пакеты на роутере?',error.packages.join(', '),'Установить пакеты'))return;
+    result=await api('connect',{password,...options,prepare_packages:error.packages});
+  }
+  config.remembered=!!result.remembered;forgetPassword.hidden=!config.remembered;setConnected(true);await navigate(state.path,false);}
  function connectDialog(){
   if(document.querySelector('[data-fm-login]'))return;
   const dlg=overlay('Подключение к роутеру',config.name+' · '+config.id,true);dlg.host.dataset.fmLogin='1';
@@ -64,7 +72,7 @@ function initFiles(config){
   const error=el('div','errorline');error.setAttribute('role','status');
   form.append(el('p','',config.remembered?'Пароль сохранён. Оставьте поле пустым для подключения.':'Введите пароль root. Для входа по SSH-ключу оставьте поле пустым.'),userField,field,rememberField,savedNotice,temporaryNotice,forget,error);dlg.body.append(form);
   const cancel=button('Отмена',null,dlg.close),submit=button('Подключиться','router',null,'primary');submit.type='submit';submit.setAttribute('form',form.id);
-  form.addEventListener('submit',async event=>{event.preventDefault();if(submit.disabled)return;dlg.lock(true);submit.disabled=true;cancel.disabled=true;forget.disabled=true;remember.disabled=true;submit.textContent='Подготовка…';error.textContent='Проверяем команды файлового менеджера. Недостающие зависимости установятся автоматически.';try{await connect(password.value,{remember:remember.checked,use_saved:!!config.remembered});password.value='';dlg.lock(false);dlg.close();notify('');}catch(e){password.value='';error.textContent=message(e);}finally{dlg.lock(false);submit.disabled=false;cancel.disabled=false;forget.disabled=false;remember.disabled=false;submit.textContent='Подключиться';}});
+  form.addEventListener('submit',async event=>{event.preventDefault();if(submit.disabled)return;dlg.lock(true);submit.disabled=true;cancel.disabled=true;forget.disabled=true;remember.disabled=true;submit.textContent='Подготовка…';error.textContent='Проверяем команды файлового менеджера. Роутер запросит подтверждение, если требуются пакеты.';try{await connect(password.value,{remember:remember.checked,use_saved:!!config.remembered});if(state.connected){password.value='';dlg.lock(false);dlg.close();notify('');}else error.textContent='Установка отменена.';}catch(e){password.value='';error.textContent=message(e);}finally{dlg.lock(false);submit.disabled=false;cancel.disabled=false;forget.disabled=false;remember.disabled=false;submit.textContent='Подключиться';}});
   dlg.foot.append(cancel,submit);setTimeout(()=>password.focus(),0);
  }
  function dirty(){return state.editor&&state.editor.text!==state.editor.original;}
@@ -99,7 +107,7 @@ function initFiles(config){
  window.addEventListener('beforeunload',e=>{if(dirty()||state.busy){e.preventDefault();e.returnValue='';}});
  window.addEventListener('pagehide',()=>{currentController?.abort();fetch(endpoint+'disconnect',{method:'POST',keepalive:true,headers:{'Content-Type':'application/json','X-File-Manager-CSRF':config.csrf},body:'{}'}).catch(()=>{});});
  root.querySelectorAll('a[href="/"]').forEach(a=>a.addEventListener('click',e=>{if(dirty()&&!confirm('Есть несохранённые изменения. Выйти в Hub?'))e.preventDefault();}));
- content.append(el('div','fm-loading','Проверяем доступ к файлам через SSH…'));paintTree();run(async()=>{try{await connect();}catch(error){setConnected(false);content.replaceChildren(el('div','fm-loading','Подключение не установлено. Нажмите «Подключиться» вверху страницы.'));notify(message(error),true);connectDialog();}});
+ content.append(el('div','fm-loading','Проверяем доступ к файлам через SSH…'));paintTree();run(async()=>{try{await connect();if(!state.connected)connectDialog();}catch(error){setConnected(false);content.replaceChildren(el('div','fm-loading','Подключение не установлено. Нажмите «Подключиться» вверху страницы.'));notify(message(error),true);connectDialog();}});
 }
 const config=document.getElementById('fm-config');if(config){initFiles(JSON.parse(config.textContent));}else{installPicker();}
 })();

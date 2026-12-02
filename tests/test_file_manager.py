@@ -264,7 +264,10 @@ class ManagerTests(unittest.TestCase):
     def test_connection_prepares_dependencies_once_and_uses_a_bounded_timeout(self):
         with mock.patch.object(self.manager,'execute',return_value={}) as execute:
             self.manager.connect(self.handler,self.row,'session','password')
-        self.assertTrue(execute.call_args.kwargs['prepare'])
+            self.assertFalse(execute.call_args.kwargs['prepare'])
+            self.manager.connect(self.handler,self.row,'session','password',packages=['coreutils-stat'])
+            self.assertTrue(execute.call_args.kwargs['prepare'])
+            self.assertEqual(execute.call_args.kwargs['packages'], ['coreutils-stat'])
         target=Path(self.temp.name)/'known';target.write_text('test')
         result=subprocess.CompletedProcess([],0,b'OWRTFM1\nOK\nPATH\tLw==\nINFO\tdirectory\t0 0 755\t1:2:0:0:0:755:41ed\n',b'')
         with mock.patch.object(self.manager,'pin',return_value=('alias',target)),mock.patch.object(fm.subprocess,'run',return_value=result) as run:
