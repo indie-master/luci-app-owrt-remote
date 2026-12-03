@@ -250,6 +250,53 @@ pilot_restore || exit 99
         self.assertEqual(result.returncode, 99)
         self.assertEqual((xray / "client.json").read_text(), '{"label":"preserved JSON"}\n')
 
+    @unittest.skipUnless(os.environ.get("BELT_AGENT01_CHECKOUT"), "requires the reviewed AGENT-01 checkout")
+    def test_signed_sequence_one_from_v119_and_the_reviewed_pilot(self):
+        from tests import test_v126_router_patch as stock
+
+        checkout = Path(os.environ["BELT_AGENT01_CHECKOUT"])
+        pilot_bundle = self.root / "agent01"
+        subprocess.run(["python3", checkout / "scripts/prepare-belt-v126-agent.py", "--key", self.private,
+                        "--output", pilot_bundle], check=True)
+        old = subprocess.check_output(["git", "show", f"{pipeline.builder.BELT_BASE}:files/usr/sbin/owrt-remote"], cwd=ROOT)
+        for previous in ("v119", "agent01"):
+            with self.subTest(previous=previous):
+                fixture = stock.V126RouterPatchTests()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                (fixture.device / "etc/owrt-remote/belt-agent-public-key.pem").write_bytes(self.key.read_bytes())
+                agent = fixture.device / "usr/sbin/owrt-remote"
+                agent.write_bytes(old)
+                (fixture.device / "usr/share/owrt-remote/panel-version").write_text("119 1\n")
+                with fixture.config.open("ab") as config:
+                    config.write(b" option hub_token 'fixture-individual-token'\n")
+                config_before = fixture.config.read_bytes()
+                log = fixture.device / "etc/owrt-remote/logs/archive"
+                log.parent.mkdir()
+                log.write_bytes(b"existing log archive")
+                if previous == "agent01":
+                    fixture.stage = pilot_bundle
+                    result = fixture.action("install")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                previous_agent = agent.read_bytes()
+
+                fixture.stage = self.root / ("sequence-one-" + previous)
+                pipeline.builder.prepare_bundle(fixture.stage, 1, self.data["revision"])
+                for name in ("local.manifest", "router-update.manifest"):
+                    pipeline.builder.sign(self.private, fixture.stage / name)
+                result = fixture.action("install")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                build = fixture.device / "usr/share/owrt-remote/belt-agent-build"
+                self.assertEqual(build.read_text().split(), ["1", self.data["revision"]])
+                result = fixture.action("rollback")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(agent.read_bytes(), previous_agent)
+                self.assertFalse(build.exists())
+                fixture.preserved()
+                self.assertEqual(fixture.config.read_bytes(), config_before)
+                self.assertEqual(log.read_bytes(), b"existing log archive")
+
+
 class SecurityGateTests(unittest.TestCase):
     def test_local_zip_requires_exact_artifact_id_and_digest(self):
         with tempfile.TemporaryDirectory() as temp:

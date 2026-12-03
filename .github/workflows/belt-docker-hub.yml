@@ -121,6 +121,8 @@ jobs:
             --build-arg HUB_SOURCE_SHA256="$source" -f "$RUNNER_TEMP/bridge/docker/hub/Dockerfile" \
             -t belt-bridge:ci "$RUNNER_TEMP/bridge"
           git worktree add --detach "$RUNNER_TEMP/baseline" "$PRODUCTION_BASE"
+          BELT_AGENT01_CHECKOUT="$RUNNER_TEMP/baseline" PYTHONPATH=tests:vps:docker/hub python3 -m unittest -v \
+            tests.test_belt_release_pipeline.BeltReleaseTests.test_signed_sequence_one_from_v119_and_the_reviewed_pilot
           source=$(sha256sum "$RUNNER_TEMP/baseline/vps/owrt-remote-hub.py" | cut -d' ' -f1)
           docker build --platform linux/amd64 --build-arg HUB_GIT_SHA="$PRODUCTION_BASE" \
             --build-arg HUB_SOURCE_SHA256="$source" -f "$RUNNER_TEMP/baseline/docker/hub/Dockerfile" \
