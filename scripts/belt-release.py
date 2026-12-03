@@ -195,10 +195,12 @@ def security_gate(artifact):
             or not any(item.get("Class") == "lang-pkgs" and item.get("Type") == "python-pkg"
                        and item.get("Packages") for item in report["Results"])):
         raise ValueError("Incomplete Trivy scan or scan identity differs from the amd64 candidate")
-    client, = [pkg for pkg in os_targets[0]["Packages"] if pkg["Name"] == "openssh-client"]
-    version = client["Version"]
-    if client.get("Epoch") and ":" not in version:
-        version = f"{client['Epoch']}:{version}"
+    if not any(pkg["Name"] == "openssh-client" for pkg in os_targets[0]["Packages"]):
+        raise ValueError("Trivy did not inventory openssh-client")
+    runtime = (artifact / "runtime.txt").read_text()
+    if re.findall(r"(?m)^image-id (sha256:[a-f0-9]{64})$", runtime) != [candidate["docker_image_id"]]:
+        raise ValueError("Runtime inventory differs from the amd64 candidate")
+    version, = re.findall(r"(?m)^openssh-client[ \t]+([0-9][0-9A-Za-z.+:~\-]*)$", runtime)
     subprocess.run(["dpkg", "--compare-versions", version, "ge", "1:9.6p1-3ubuntu13.18"], check=True)
     findings = [(item["VulnerabilityID"], item["PkgName"]) for result in report["Results"]
                 for item in (result.get("Vulnerabilities") or [])

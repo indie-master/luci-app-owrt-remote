@@ -336,6 +336,7 @@ class SecurityGateTests(unittest.TestCase):
                                   "ImageConfig": {"architecture": "amd64", "config": {
                                       "Labels": {"org.opencontainers.image.revision": revision}}}},
                       "Results": [os_target, python_target]}
+            (root / "runtime.txt").write_text(f"image-id {image_id}\nopenssh-client\t1:9.6p1-3ubuntu13.18\n")
             path = root / "trivy.json"
             path.write_text(json.dumps(report))
             pipeline.security_gate(root)

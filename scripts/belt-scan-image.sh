@@ -14,14 +14,16 @@ scan() {
         image --db-repository ghcr.io/aquasecurity/trivy-db:2 --timeout 3m \
         --no-progress --input "/input/$archive" "$@"
 }
+image_id=$(docker image inspect --format '{{.Id}}' "$image")
+printf 'image-id %s\n' "$image_id" > "$output/runtime.txt"
 docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-    --entrypoint sh "$image" -ec '
+    --entrypoint sh "$image_id" -ec '
         cat /etc/os-release
         python --version
         python -c "import sys; assert sys.version_info[:2] == (3, 12)"
         ssh -V 2>&1
         dpkg-query -W openssh-client
-    ' > "$output/runtime.txt"
+    ' >> "$output/runtime.txt"
 scan --scanners vuln --list-all-pkgs --format json > "$output/trivy.json"
 scan --skip-db-update --format cyclonedx > "$output/sbom.cdx.json"
 cat "$output/runtime.txt"
