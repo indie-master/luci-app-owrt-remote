@@ -5,12 +5,12 @@ set -euo pipefail
 output=$1
 archive=$2
 image=$3
-cache=$(mktemp -d)
-trap 'rm -rf "$cache"' EXIT
+cache=$(docker volume create)
+trap 'docker volume rm "$cache" >/dev/null' EXIT
 scanner=aquasec/trivy@sha256:086971aaf400beebd94e8300fd8ea623774419597169156cec56eec5b00dfb1e
 scan() {
     docker run --rm --mount "type=bind,source=$output,target=/input,readonly" \
-        --mount "type=bind,source=$cache,target=/root/.cache/trivy" "$scanner" \
+        --mount "type=volume,source=$cache,target=/root/.cache/trivy" "$scanner" \
         image --db-repository ghcr.io/aquasecurity/trivy-db:2 --timeout 3m \
         --no-progress --input "/input/$archive" "$@"
 }
@@ -24,3 +24,5 @@ docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-
     ' > "$output/runtime.txt"
 scan --scanners vuln --list-all-pkgs --format json > "$output/trivy.json"
 scan --skip-db-update --format cyclonedx > "$output/sbom.cdx.json"
+cat "$output/runtime.txt"
+jq -r '.Results[] | [.Target, ([.Vulnerabilities[]? | select(.Severity == "CRITICAL")] | length)] | @tsv' "$output/trivy.json"
