@@ -150,18 +150,19 @@ jobs:
 
       - name: Prepare unsigned candidate from the tested image and source
         run: python3 scripts/belt-release.py stage --image "owrt-v126-ci:$(git rev-parse HEAD)" --output "$RUNNER_TEMP/belt-candidate"
-      - name: Report security advisories for the exact unsigned amd64 image
+      - name: Scan the exact amd64 release candidate
         run: |
-          docker run --rm --mount "type=bind,source=$RUNNER_TEMP/belt-candidate,target=/input,readonly" \
-            aquasec/trivy@sha256:086971aaf400beebd94e8300fd8ea623774419597169156cec56eec5b00dfb1e \
-            image --db-repository ghcr.io/aquasecurity/trivy-db:2 --timeout 3m \
-            --scanners vuln --no-progress --format json --input /input/belt-hub.tar.gz \
-            > "$RUNNER_TEMP/belt-security-scan.json"
+          bash scripts/belt-scan-image.sh "$RUNNER_TEMP/belt-candidate" belt-hub.tar.gz "owrt-v126-ci:$(git rev-parse HEAD)"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: belt-security-scan-${{ github.sha }}
-          path: ${{ runner.temp }}/belt-security-scan.json
+          path: |
+            ${{ runner.temp }}/belt-candidate/trivy.json
+            ${{ runner.temp }}/belt-candidate/sbom.cdx.json
+            ${{ runner.temp }}/belt-candidate/runtime.txt
           if-no-files-found: error
+      - name: Enforce the amd64 signing policy
+        run: python3 scripts/belt-release.py security-gate "$RUNNER_TEMP/belt-candidate"
       - name: Build and stage the same adaptation against a synthetic next upstream revision
         run: |
           set -euo pipefail
@@ -264,6 +265,8 @@ jobs:
           docker image save belt-arm64-ci | gzip -n > "$output/belt-hub-arm64.tar.gz"
           cd "$output"
           sha256sum belt-hub-arm64.tar.gz docker-inspect.json > SHA256SUMS
+      - name: Scan the native arm64 image
+        run: bash scripts/belt-scan-image.sh "$RUNNER_TEMP/belt-candidate-arm64" belt-hub-arm64.tar.gz belt-arm64-ci
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: belt-candidate-arm64-${{ github.sha }}

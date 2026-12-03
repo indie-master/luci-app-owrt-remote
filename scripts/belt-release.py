@@ -124,21 +124,37 @@ def reviewed_run(run, revision):
         raise ValueError("CI did not verify this revision and every required job")
 
 
-def download_candidate(run, revision, root, allowed):
+def download_candidate(run, revision, root, allowed, local_zip=None, artifact_id=None):
     listing = github(f"runs/{run}/artifacts?per_page=100")
     entry, = [item for item in listing["artifacts"] if item["name"] == f"belt-candidate-{revision}"]
-    limit = ASSETS["belt-hub.tar.gz"] + 16 * 1024**2
+    limit = ASSETS["belt-hub.tar.gz"] + 40 * 1024**2
     expected_size = entry["size_in_bytes"]
     if (entry["expired"] or type(entry["id"]) is not int or entry["id"] < 1
             or type(expected_size) is not int or not 1 <= expected_size <= limit
             or not re.fullmatch(r"sha256:[a-f0-9]{64}", entry.get("digest") or "")):
         raise ValueError("GitHub Actions artifact does not have a usable size and digest")
+    if artifact_id is not None and artifact_id != entry["id"]:
+        raise ValueError("Artifact ID differs from the selected GitHub Actions run")
     zipped = root / "candidate.zip"
-    with zipped.open("wb") as stream:
-        result = subprocess.run(["gh", "api", f"repos/{FORK}/actions/artifacts/{entry['id']}/zip"],
-                                stdout=stream, stderr=subprocess.PIPE, timeout=300)
-    if result.returncode:
-        raise ValueError("GitHub Actions artifact storage did not return the archive")
+    with zipped.open("xb") as target:
+        if local_zip is None:
+            result = subprocess.run(["gh", "api", f"repos/{FORK}/actions/artifacts/{entry['id']}/zip"],
+                                    stdout=target, stderr=subprocess.PIPE, timeout=300)
+            if result.returncode:
+                raise ValueError("GitHub Actions artifact storage did not return the archive")
+        else:
+            if artifact_id is None or not local_zip.is_file() or local_zip.is_symlink():
+                raise ValueError("Provide the original CI ZIP as a regular file and its artifact ID")
+            with local_zip.open("rb") as source:
+                remaining = expected_size
+                while remaining:
+                    chunk = source.read(min(remaining, 1024**2))
+                    if not chunk:
+                        raise ValueError("CI ZIP ended before the API-declared size")
+                    target.write(chunk)
+                    remaining -= len(chunk)
+                if source.read(1):
+                    raise ValueError("CI ZIP exceeds the API-declared size")
     if file_info(zipped) != {"size": expected_size, "sha256": entry["digest"][7:]}:
         raise ValueError("GitHub Actions artifact size or digest differs")
     artifact = root / "candidate"
@@ -165,7 +181,36 @@ def extract_candidate(zipped, artifact, allowed):
             raise ValueError("GitHub Actions artifact inventory is incomplete")
 
 
-def verify_candidate(run, revision, root):
+def security_gate(artifact):
+    candidate = json.loads((artifact / "candidate.json").read_text())
+    report = json.loads((artifact / "trivy.json").read_text())
+    metadata = report["Metadata"]
+    image = metadata["ImageConfig"]
+    os_targets = [item for item in report["Results"] if item.get("Class") == "os-pkgs"]
+    if (metadata.get("ImageID") != candidate["docker_image_id"]
+            or image.get("architecture") != "amd64"
+            or image["config"]["Labels"]["org.opencontainers.image.revision"] != candidate["revision"]
+            or metadata["OS"]["Family"] != "ubuntu" or not metadata["OS"]["Name"].startswith("24.04")
+            or len(os_targets) != 1 or os_targets[0].get("Type") != "ubuntu"
+            or not any(item.get("Class") == "lang-pkgs" and item.get("Type") == "python-pkg"
+                       and item.get("Packages") for item in report["Results"])):
+        raise ValueError("Incomplete Trivy scan or scan identity differs from the amd64 candidate")
+    client, = [pkg for pkg in os_targets[0]["Packages"] if pkg["Name"] == "openssh-client"]
+    version = client["Version"]
+    if client.get("Epoch") and ":" not in version:
+        version = f"{client['Epoch']}:{version}"
+    subprocess.run(["dpkg", "--compare-versions", version, "ge", "1:9.6p1-3ubuntu13.18"], check=True)
+    findings = [(item["VulnerabilityID"], item["PkgName"]) for result in report["Results"]
+                for item in (result.get("Vulnerabilities") or [])
+                if item["Severity"] == "CRITICAL" or item["VulnerabilityID"] == "CVE-2026-60002"]
+    if findings:
+        raise ValueError(f"Release blocked by critical vulnerabilities or CVE-2026-60002: {findings}")
+    sbom = json.loads((artifact / "sbom.cdx.json").read_text())
+    if sbom.get("bomFormat") != "CycloneDX" or not sbom.get("components"):
+        raise ValueError("Candidate CycloneDX SBOM missing package components")
+
+
+def verify_candidate(run, revision, root, local_zip=None, artifact_id=None):
     reviewed_run(run, revision)
     if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip() != revision or (
             subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT)):
@@ -176,7 +221,8 @@ def verify_candidate(run, revision, root):
     expected_files = inventory(expected)
     allowed = {"agent/" + name: info["size"] for name, info in expected_files.items()}
     allowed.update({"candidate.json": 16384, "belt-hub.tar.gz": ASSETS["belt-hub.tar.gz"]})
-    artifact = download_candidate(run, revision, root, allowed)
+    allowed.update({"trivy.json": 12 * 1024**2, "sbom.cdx.json": 12 * 1024**2, "runtime.txt": 4096})
+    artifact = download_candidate(run, revision, root, allowed, local_zip, artifact_id)
     data = json.loads((artifact / "candidate.json").read_text())
     if data.get("revision") != revision or any(data.get(k) != v for k, v in declared.items()):
         raise ValueError("Candidate release identity differs from checkout")
@@ -187,13 +233,14 @@ def verify_candidate(run, revision, root):
     if data.pop("hub") != file_info(hub):
         raise ValueError("Candidate HUB archive differs from CI inventory")
     verify_image_archive(hub, revision, data["docker_image_id"])
+    security_gate(artifact)
     return artifact, data
 
 
-def sign_candidate(run, revision, key, destination):
+def sign_candidate(run, revision, key, destination, local_zip=None, artifact_id=None):
     with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
         root = Path(temp)
-        artifact, data = verify_candidate(run, revision, root)
+        artifact, data = verify_candidate(run, revision, root, local_zip, artifact_id)
         hub = artifact / "belt-hub.tar.gz"
         public = root / "public.pem"
         subprocess.run(["openssl", "pkey", "-in", str(key), "-pubout", "-out", str(public)], check=True)
@@ -227,10 +274,14 @@ if __name__ == "__main__":
     commands = cli.add_subparsers(dest="action", required=True)
     pack = commands.add_parser("stage")
     pack.add_argument("--image", required=True)
+    gate = commands.add_parser("security-gate")
+    gate.add_argument("candidate", type=Path)
     sign = commands.add_parser("sign")
     sign.add_argument("--key", type=Path, required=True)
     check = commands.add_parser("verify-candidate")
     for command in (sign, check):
+        command.add_argument("--ci-zip", type=Path, help="Original ZIP downloaded from GitHub Actions")
+        command.add_argument("--artifact-id", type=int)
         command.add_argument("--run", required=True)
         command.add_argument("--revision", required=True)
     for command in (pack, sign, check):
@@ -238,11 +289,13 @@ if __name__ == "__main__":
     args = cli.parse_args()
     if args.action == "stage":
         stage(args.output.absolute(), args.image)
+    elif args.action == "security-gate":
+        security_gate(args.candidate)
     elif args.action == "sign":
-        sign_candidate(args.run, args.revision, args.key.absolute(), args.output.absolute())
+        sign_candidate(args.run, args.revision, args.key.absolute(), args.output.absolute(), args.ci_zip, args.artifact_id)
     else:
         with tempfile.TemporaryDirectory(dir=args.output.absolute().parent) as temp:
-            artifact, _ = verify_candidate(args.run, args.revision, Path(temp))
+            artifact, _ = verify_candidate(args.run, args.revision, Path(temp), args.ci_zip, args.artifact_id)
             if args.output.exists():
                 raise FileExistsError(args.output)
             artifact.rename(args.output)

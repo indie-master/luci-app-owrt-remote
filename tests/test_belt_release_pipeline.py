@@ -11,6 +11,7 @@ import tempfile
 import tarfile
 import unittest
 import zipfile
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "docker/hub"))
@@ -248,6 +249,59 @@ pilot_restore || exit 99
         result = subprocess.run(["sh"], input=check, env=env, text=True, capture_output=True)
         self.assertEqual(result.returncode, 99)
         self.assertEqual((xray / "client.json").read_text(), '{"label":"preserved JSON"}\n')
+
+class SecurityGateTests(unittest.TestCase):
+    def test_local_zip_requires_exact_artifact_id_and_digest(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            zipped = root / "original.zip"
+            with zipfile.ZipFile(zipped, "w") as archive:
+                archive.writestr("candidate.json", "{}")
+            revision = "a" * 40
+            entry = {"id": 42, "expired": False, "name": f"belt-candidate-{revision}",
+                     "size_in_bytes": zipped.stat().st_size, "digest": "sha256:" + file_info(zipped)["sha256"]}
+            allowed = {"candidate.json": 100}
+            with patch.object(pipeline, "github", return_value={"artifacts": [entry]}):
+                with self.assertRaisesRegex(ValueError, "artifact ID"):
+                    pipeline.download_candidate("1", revision, root, allowed, zipped)
+                (root / "candidate.zip").unlink()
+                with self.assertRaisesRegex(ValueError, "Artifact ID"):
+                    pipeline.download_candidate("1", revision, root, allowed, zipped, 43)
+                wrong = root / "wrong"
+                wrong.mkdir()
+                tampered = wrong / "changed.zip"
+                tampered.write_bytes(b"x" + zipped.read_bytes()[1:])
+                with self.assertRaisesRegex(ValueError, "digest"):
+                    pipeline.download_candidate("1", revision, wrong, allowed, tampered, 42)
+                result = pipeline.download_candidate("1", revision, root, allowed, zipped, 42)
+                self.assertEqual((result / "candidate.json").read_text(), "{}")
+
+    def test_security_gate_rejects_findings_and_incomplete_scan(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            image_id, revision = "sha256:" + "a" * 64, "b" * 40
+            (root / "candidate.json").write_text(json.dumps({"docker_image_id": image_id, "revision": revision}))
+            (root / "sbom.cdx.json").write_text(json.dumps({"bomFormat": "CycloneDX", "components": [{"name": "openssh-client"}]}))
+            packages = [{"Name": "openssh-client", "Version": "1:9.6p1-3ubuntu13.18"}]
+            os_target = {"Class": "os-pkgs", "Type": "ubuntu", "Packages": packages}
+            python_target = {"Class": "lang-pkgs", "Type": "python-pkg", "Packages": [{"Name": "certifi"}]}
+            report = {"Metadata": {"ImageID": image_id, "OS": {"Family": "ubuntu", "Name": "24.04"},
+                                  "ImageConfig": {"architecture": "amd64", "config": {
+                                      "Labels": {"org.opencontainers.image.revision": revision}}}},
+                      "Results": [os_target, python_target]}
+            path = root / "trivy.json"
+            path.write_text(json.dumps(report))
+            pipeline.security_gate(root)
+            for severity, advisory in (("CRITICAL", "other"), ("LOW", "CVE-2026-60002")):
+                os_target["Vulnerabilities"] = [{"VulnerabilityID": advisory, "PkgName": "openssh-client", "Severity": severity}]
+                path.write_text(json.dumps(report))
+                with self.assertRaisesRegex(ValueError, "Release blocked"):
+                    pipeline.security_gate(root)
+            report["Results"].pop()
+            path.write_text(json.dumps(report))
+            with self.assertRaisesRegex(ValueError, "Incomplete Trivy"):
+                pipeline.security_gate(root)
+
 
 class SyncAndHostTests(unittest.TestCase):
     def test_same_release_downgrade_and_changed_ref(self):

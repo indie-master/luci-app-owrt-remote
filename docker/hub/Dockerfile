@@ -1,20 +1,22 @@
-FROM python:3.10-slim@sha256:6ff506466f8b1e981719b468cc0023b8ef000b983cdec0eafe119d01f379e31d
+FROM ubuntu:24.04@sha256:261d8cb462e9e7dba34577fd5e443220b1d9cc650157958bbab4523a5c5124e2
 ARG HUB_SOURCE_SHA256
 ARG HUB_GIT_SHA
 LABEL org.router-orchestrator.hub-source-sha256=$HUB_SOURCE_SHA256 \
       org.opencontainers.image.revision=$HUB_GIT_SHA
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+    PATH=/opt/owrt-venv/bin:$PATH \
     OWRT_REMOTE_STATE_DIR=/var/lib/owrt-remote OWRT_REMOTE_RUNTIME=docker \
     OWRT_REMOTE_RESTART_XRAY_ON_WAN_RECONNECT=0 OWRT_REMOTE_DOCKER_REVISION=$HUB_GIT_SHA
 WORKDIR /opt/owrt-remote
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      openssh-client openssl ca-certificates procps iproute2 curl \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade apt libapt-pkg7.0 libzstd1 zlib1g \
+      openssh-client openssl ca-certificates procps iproute2 curl python3.12 python3.12-venv \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' openssh-client)" ge 1:9.6p1-3ubuntu13.18 \
+    && python3.12 -m venv /opt/owrt-venv \
     && rm -rf /var/lib/apt/lists/*
 COPY docker/hub/requirements.lock /tmp/requirements.lock
 RUN --mount=type=secret,id=pip_ca \
-    if test -f /run/secrets/pip_ca; then export PIP_CERT=/run/secrets/pip_ca; fi; \
-    pip --disable-pip-version-check install --no-cache-dir -r /tmp/requirements.lock \
+    set -eu; if test -f /run/secrets/pip_ca; then export PIP_CERT=/run/secrets/pip_ca; fi; \
+    pip --disable-pip-version-check install --no-cache-dir --only-binary=:all: --no-binary=http-ece -r /tmp/requirements.lock \
     && pip --disable-pip-version-check check \
     && pip --disable-pip-version-check uninstall -y setuptools wheel pip
 COPY --chmod=644 vps/owrt-remote-hub.py vps/mobile_api.py vps/hub_release.py vps/hub_extensions.py \

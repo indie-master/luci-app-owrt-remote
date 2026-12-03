@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Scan and inventory the exact archived Docker image on a trusted CI runner.
+set -euo pipefail
+
+output=$1
+archive=$2
+image=$3
+cache=$(mktemp -d)
+trap 'rm -rf "$cache"' EXIT
+scanner=aquasec/trivy@sha256:086971aaf400beebd94e8300fd8ea623774419597169156cec56eec5b00dfb1e
+scan() {
+    docker run --rm --mount "type=bind,source=$output,target=/input,readonly" \
+        --mount "type=bind,source=$cache,target=/root/.cache/trivy" "$scanner" \
+        image --db-repository ghcr.io/aquasecurity/trivy-db:2 --timeout 3m \
+        --no-progress --input "/input/$archive" "$@"
+}
+docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+    --entrypoint sh "$image" -ec '
+        cat /etc/os-release
+        python --version
+        python -c "import sys; assert sys.version_info[:2] == (3, 12)"
+        ssh -V 2>&1
+        dpkg-query -W openssh-client
+    ' > "$output/runtime.txt"
+scan --scanners vuln --list-all-pkgs --format json > "$output/trivy.json"
+scan --skip-db-update --format cyclonedx > "$output/sbom.cdx.json"
