@@ -57,13 +57,14 @@ class BeltReleaseTests(unittest.TestCase):
 
     def test_signature_asset_tamper_and_replay(self):
         key = fingerprint(self.key)
-        self.assertEqual(self.verify(expected_key=key)["sequence"], 1)
+        sequence = self.data["sequence"]
+        self.assertEqual(self.verify(expected_key=key)["sequence"], sequence)
         with self.assertRaisesRegex(ValueError, "signing key"):
             self.verify()
         with self.assertRaisesRegex(ValueError, "rolled back"):
-            self.verify(expected_key=key, minimum=2)
+            self.verify(expected_key=key, minimum=sequence + 1)
         with self.assertRaisesRegex(ValueError, "reused"):
-            self.verify(expected_key=key, minimum=1, previous_digest="b" * 64)
+            self.verify(expected_key=key, minimum=sequence, previous_digest="b" * 64)
         payload = self.root / "belt-agent.tar.gz"
         payload.write_bytes(b"tampered")
         with self.assertRaisesRegex(ValueError, "differs"):
@@ -73,6 +74,36 @@ class BeltReleaseTests(unittest.TestCase):
         self.data["compatibility"] = {**COMPATIBILITY, "hub_protocol": 2}
         with self.assertRaisesRegex(ValueError, "Incompatible"):
             self.verify(expected_key=fingerprint(self.key))
+
+    def test_belt_one_consumes_signed_sequence_two(self):
+        baseline = "74ceaa7c0d77e28fcc783d75806bef4777add87e"
+        original = self.root / "belt_one.py"
+        original.write_bytes(subprocess.check_output(
+            ["git", "show", f"{baseline}:docker/hub/belt_fleet_update.py"], cwd=ROOT))
+        old = module("belt_one", original)
+        state = self.root / "state"
+        catalog = state / "belt-release"
+        catalog.mkdir(parents=True)
+        (state / "belt-agent-public-key.pem").write_bytes(self.key.read_bytes())
+        (state / "belt-hub-release.json").write_text(json.dumps({"sequence": 1, "sha256": "b" * 64}))
+        bundle = self.root / "bundle"
+        pipeline.builder.prepare_bundle(bundle, 2, self.data["revision"])
+        for name in ("local.manifest", "router-update.manifest"):
+            pipeline.builder.sign(self.private, bundle / name)
+        package = catalog / "belt-agent.tar.gz"
+        pipeline.archive(bundle, package)
+        self.data["assets"][package.name] = file_info(package)
+        raw = catalog / "belt-release.json"
+        raw.write_text(json.dumps(self.data))
+        pipeline.builder.sign(self.private, raw)
+        with patch.object(old, "verify", lambda *args, **kw: verify(
+                *args, expected_key=fingerprint(self.key), **kw)):
+            offer, payload = old.offer(state, with_agent=True)
+            self.assertEqual(offer["sequence"], 2)
+            self.assertEqual(payload, package.read_bytes())
+            _, check = old.prepare_script({"id": "test", "vless_uuid": "luci", "ssh_vless_uuid": "ssh"},
+                                          "abc-123", offer, payload)
+            self.assertIn('sh ./install.sh check "$stage"', check)
 
     def test_repeatable_fork_bundle_and_context_failure(self):
         first, second = self.root / "first", self.root / "second"
@@ -251,7 +282,7 @@ pilot_restore || exit 99
         self.assertEqual((xray / "client.json").read_text(), '{"label":"preserved JSON"}\n')
 
     @unittest.skipUnless(os.environ.get("BELT_AGENT01_CHECKOUT"), "requires the reviewed AGENT-01 checkout")
-    def test_signed_sequence_one_from_v119_and_the_reviewed_pilot(self):
+    def test_signed_candidate_from_v119_and_the_reviewed_pilot(self):
         from tests import test_v126_router_patch as stock
 
         checkout = Path(os.environ["BELT_AGENT01_CHECKOUT"])
@@ -280,14 +311,15 @@ pilot_restore || exit 99
                     self.assertEqual(result.returncode, 0, result.stderr)
                 previous_agent = agent.read_bytes()
 
-                fixture.stage = self.root / ("sequence-one-" + previous)
-                pipeline.builder.prepare_bundle(fixture.stage, 1, self.data["revision"])
+                fixture.stage = self.root / ("candidate-" + previous)
+                sequence = self.data["sequence"]
+                pipeline.builder.prepare_bundle(fixture.stage, sequence, self.data["revision"])
                 for name in ("local.manifest", "router-update.manifest"):
                     pipeline.builder.sign(self.private, fixture.stage / name)
                 result = fixture.action("install")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 build = fixture.device / "usr/share/owrt-remote/belt-agent-build"
-                self.assertEqual(build.read_text().split(), ["1", self.data["revision"]])
+                self.assertEqual(build.read_text().split(), [str(sequence), self.data["revision"]])
                 result = fixture.action("rollback")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(agent.read_bytes(), previous_agent)

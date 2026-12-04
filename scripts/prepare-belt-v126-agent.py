@@ -204,6 +204,32 @@ def update_ui(source):
                    "install.hidden = data.status !== 'available' || data.remote_install === true;")
 
 
+def pilot_helpers():
+    """Reuse the reviewed read-only WAN and Xray helpers in the signed installer."""
+    wan = (ROOT / "files/usr/lib/owrt-remote/wan.sh").read_text()
+    agent = (ROOT / "files/usr/sbin/owrt-remote").read_text()
+
+    def function(source, name):
+        match = re.search(rf"(?ms)^{name}\(\) \{{\n.*?^\}}\n", source)
+        if not match:
+            raise ValueError(f"Missing reviewed helper {name}")
+        return match[0]
+
+    names = ("wan_ip_literal", "wan_interfaces", "wan_interface_device", "wan_interface_ready",
+             "wan_select_interface", "wan_device", "wan_dns_server")
+    parser = replace(function(wan, "wan_dns_a_reply"), 'print "ok", ips[i]; exit',
+                     'if(!emitted[ips[i]]++) print "ok", ips[i]; matched=1')
+    parser = replace(parser, 'if(timed_out) print "timeout"',
+                     'if(matched) exit\n\t\t\tif(timed_out) print "timeout"')
+    query, = re.findall(r'(?m)^\s*(reply="\$\(LC_ALL=C nslookup .* \|\| rc=\$\?)$', wan)
+    mark, = re.findall(r'(?m)^PODKOP_BYPASS_MARK=(0x[0-9a-fA-F]+)$', wan)
+    return (f'PODKOP_BYPASS_MARK={mark}\n'
+            + "".join(function(agent, name) for name in ("truthy", "xray_bin_path"))
+            + "".join(function(wan, name) for name in names) + parser
+            + 'pilot_wan_lookup() {\n    local host="$1" dns="$2" reply rc=0\n    ' + query
+            + '\n    printf "%s\\n" "$reply" | wan_dns_a_reply "$host" "$rc"\n}\n')
+
+
 def install_source(sequence=None, version=126):
     source = (ROOT / "scripts/router-v126-local.sh").read_text()
     source = replace(source, "/panel-update-public-key.pem", "/belt-agent-public-key.pem")
@@ -212,8 +238,10 @@ def install_source(sequence=None, version=126):
     source = replace(source, '        restore || { echo "Recovery incomplete; backup=$backup" >&2; }',
                      '''        if restore; then echo BELT_AGENT_RESTORED
         else echo "Recovery incomplete; backup=$backup" >&2; fi''')
-    hooks = (ASSETS / "pilot.sh").read_text()
-    source = replace(source, "if [ -f \"$backup/pending\" ];then", hooks + '\nif [ -f "$backup/pending" ];then')
+    hooks = pilot_helpers() + (ASSETS / "pilot.sh").read_text()
+    source = replace(source, 'if [ -f "$backup/pending" ];then', hooks + '''
+if [ -f "$backup/pending" ];then
+    [ "$action" != check ] || die 'pending agent update requires recovery' ''')
     source = replace(source, '            [ "$(uci -q get owrtremote.main.transport_security || echo tls)" = tls ] || die \'apply the TLS config from Hub first\'',
                      '            pilot_preflight')
     source = replace(source, '    sync\n    [ "$was_running" = 0 ] || "$service" restart',

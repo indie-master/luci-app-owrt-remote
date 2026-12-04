@@ -19395,7 +19395,7 @@ class RouterUpdateManager:
         return files.parse_output("info", output.encode())
 
     def _belt_audit_one(self, index, row, password):
-        from belt_fleet_update import audit_script, bundle_flash_kib, offer, reverse_ready
+        from belt_fleet_update import audit_script, bundle_flash_kib, offer, prepare_script, reverse_ready
         from belt_token_bridge import ROSTER
 
         if not router_update_status(row)["online"]:
@@ -19414,7 +19414,7 @@ class RouterUpdateManager:
                 where id=? and vless_uuid=? and legacy_allowed=0 and confirmed_at>0
                 """, (row["id"], row["vless_uuid"])).fetchone()
         try:
-            _, package = offer(STATE_DIR, with_agent=True)
+            data, package = offer(STATE_DIR, with_agent=True)
             flash = bundle_flash_kib(package)
         except (OSError, ValueError, TypeError, subprocess.SubprocessError):
             flash = None
@@ -19453,6 +19453,17 @@ class RouterUpdateManager:
                 else:
                     blockers.append(self._safe(exc, password))
             except RuntimeError as exc:
+                blockers.append(self._ssh_error(exc, password))
+        if not blockers:
+            try:
+                _, check = prepare_script(row, secrets.token_hex(16), data, package, keep_stage=False)
+                preflight = self._ssh(row, check, password, belt=True, timeout=35)
+                if not re.search(r"(?m)^BELT_PROFILE=[a-f0-9]{64} (tcp|ws) (none|tls)$", preflight):
+                    raise RuntimeError("Устройство не подтвердило профиль подписанным preflight")
+                version = re.search(r"(?m)^BELT_XRAY_VERSION=([0-9]+\.[0-9]+\.[0-9]+)$", preflight)
+                if version:
+                    values["xray"] = version[1]
+            except (ValueError, RuntimeError) as exc:
                 blockers.append(self._ssh_error(exc, password))
         fields = {"OpenWrt": "release", "Архитектура": "machine", "ABI": "abi", "Агент": "agent", "Xray": "xray",
                   "Транспорт": "transport", "Flash (КиБ)": "flash", "RAM (КиБ)": "ram"}

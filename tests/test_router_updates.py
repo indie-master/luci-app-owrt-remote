@@ -56,6 +56,38 @@ class UpdatesTests(unittest.TestCase):
         self.assertFalse(self.manager.thread.is_alive())
         return self.manager.snapshot()
 
+    def test_belt_audit_uses_the_same_signed_preflight_and_disposes_stage(self):
+        import belt_fleet_update
+        from belt_token_bridge import ROSTER
+
+        self.app.belt_legacy_token = 'fixture'
+        meta = {'revision': 'a' * 40, 'sequence': 2}
+        inventory = ('identity=matched\nrelease=24.10.5\nabi=mipsel_24kc\n'
+                     'flash=10000\nram=100000\nkey=trusted\n')
+        mismatch = 'V126_ROUTER_FAILED: vps-ssh-interconn: streamSettings.sockopt.mark mismatch'
+        success = 'BELT_XRAY_VERSION=26.11.9\nBELT_PROFILE=' + 'a' * 64 + ' ws tls\n'
+        with mock.patch.object(hub, 'DOCKER_RUNTIME', True):
+            with self.app.conn() as conn:
+                conn.execute(f'create table {ROSTER}(id text,vless_uuid text,legacy_allowed int,confirmed_at int)')
+                conn.execute(f"insert into {ROSTER} select id,vless_uuid,0,1 from routers where id='main'")
+                conn.execute("update routers set last_seen=? where id='main'", (hub.now_ts(),))
+            for expected, result in [('error', RuntimeError(mismatch)), ('success', success)]:
+                with self.subTest(state=expected), mock.patch.object(
+                        self.manager, '_ssh', side_effect=[inventory, result]), mock.patch.object(
+                        self.manager, '_belt_file_dependencies'), mock.patch.object(
+                        belt_fleet_update, 'offer', return_value=(meta, b'fixture')), mock.patch.object(
+                        belt_fleet_update, 'bundle_flash_kib', return_value=4096), mock.patch.object(
+                        belt_fleet_update, 'prepare_script', return_value=('/root/.belt-test', 'SAME_CHECK')) as prepare, mock.patch.object(
+                        belt_fleet_update, 'reverse_ready', return_value=True):
+                    self.manager.start('', '', 'audit-preflight-' + expected, operation='belt-audit', router_ids=['main'])
+                    item = self.finish()['items'][0]
+                    self.assertEqual(item['state'], expected)
+                    self.assertEqual(prepare.call_args.kwargs, {'keep_stage': False})
+                    if expected == 'error':
+                        self.assertIn(mismatch, item['message'])
+                    else:
+                        self.assertIn('Xray · 26.11.9', item['output'])
+
     def test_belt_trial_requires_post_install_heartbeat_and_holds_xray_controls(self):
         import belt_fleet_update
         from belt_token_bridge import ROSTER

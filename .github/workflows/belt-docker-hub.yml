@@ -53,7 +53,7 @@ jobs:
           python3 scripts/embed-file-manager.py --check
           python3 scripts/embed-hub-language.py --check
           python3 -m unittest tests.test_v126_tls_default tests.test_security_revision tests.test_reverse_firewall tests.test_xray_port_ownership tests.test_hub_update tests.test_hub_update_components tests.test_file_manager tests.test_mobile_api.MobileApiTests
-          git fetch --no-tags --depth=1 origin "$BELT_SOURCE"
+          git fetch --no-tags --depth=1 origin "$BELT_SOURCE" 74ceaa7c0d77e28fcc783d75806bef4777add87e
           PYTHONPATH=tests:vps:docker/hub python3 -m unittest tests.test_belt_upgrade_command tests.test_belt_release_pipeline tests.test_router_updates
       - name: Exercise dependency preparation on BusyBox without stat or timeout
         run: |
@@ -122,7 +122,7 @@ jobs:
             -t belt-bridge:ci "$RUNNER_TEMP/bridge"
           git worktree add --detach "$RUNNER_TEMP/baseline" "$PRODUCTION_BASE"
           BELT_AGENT01_CHECKOUT="$RUNNER_TEMP/baseline" PYTHONPATH=tests:vps:docker/hub python3 -m unittest -v \
-            tests.test_belt_release_pipeline.BeltReleaseTests.test_signed_sequence_one_from_v119_and_the_reviewed_pilot
+            tests.test_belt_release_pipeline.BeltReleaseTests.test_signed_candidate_from_v119_and_the_reviewed_pilot
           source=$(sha256sum "$RUNNER_TEMP/baseline/vps/owrt-remote-hub.py" | cut -d' ' -f1)
           docker build --platform linux/amd64 --build-arg HUB_GIT_SHA="$PRODUCTION_BASE" \
             --build-arg HUB_SOURCE_SHA256="$source" -f "$RUNNER_TEMP/baseline/docker/hub/Dockerfile" \
@@ -141,6 +141,8 @@ jobs:
           busybox=$(docker create --platform linux/amd64 "$BUSYBOX_IMAGE")
           trap 'docker rm "$busybox" >/dev/null' EXIT
           docker cp "$busybox:/bin/busybox" "$RUNNER_TEMP/busybox"
+          OWRT_TEST_BUSYBOX="$RUNNER_TEMP/busybox" BELT_AGENT_TEST_UCI="$RUNNER_TEMP/uci/uci" \
+            PYTHONPATH=tests:vps:docker/hub python3 -m unittest -v tests.test_belt_wan_preflight
           OWRT_TEST_BUSYBOX="$RUNNER_TEMP/busybox" PYTHONPATH=tests:vps python3 -m unittest \
             tests.test_file_manager.FileOperationTests.test_dependency_install_uses_busybox_without_a_timeout_command
           mkdir "$RUNNER_TEMP/ash"

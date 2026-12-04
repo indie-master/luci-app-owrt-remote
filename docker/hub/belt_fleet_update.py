@@ -102,7 +102,7 @@ actual=$(printf '%s\000%s\000%s' "$(uci -q get owrtremote.main.router_id)" \
 """
 
 
-def prepare_script(row, task_id, data, package):
+def prepare_script(row, task_id, data, package, *, keep_stage=True):
     if any(ch not in "0123456789abcdef-" for ch in task_id):
         raise ValueError("Invalid task identity")
     stage = "/root/.belt-update-" + task_id
@@ -136,7 +136,7 @@ rm bundle.tar.gz
 openssl pkeyutl -verify -pubin -inkey "$key" -rawin -in local.manifest -sigfile local.manifest.sig >/dev/null
 grep -Fqx "$(sha256sum install.sh | awk '{{print $1}}')  install.sh" local.manifest
 sh ./install.sh check "$stage"
-trap - EXIT
+{"trap - EXIT" if keep_stage else ""}
 """
 
 
@@ -162,7 +162,12 @@ if command -v uci >/dev/null && command -v sha256sum >/dev/null; then
         echo identity=matched
         printf 'transport='; uci -q get owrtremote.main.vps_transport || echo tcp
         bin="$(uci -q get owrtremote.main.xray_bin || echo /usr/bin/xray)"
-        printf 'xray='; "$bin" version 2>/dev/null | sed -n '1p'
+        if [ ! -x "$bin" ]; then
+            bin="$(command -v xray || command -v xray-core || true)"
+        fi
+        if [ -x "$bin" ]; then
+            "$bin" version 2>&1 | sed -nE 's/^Xray[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+)([[:space:]].*)?$/xray=\1/p' | sed -n '1p'
+        fi
     fi
 fi
 key=/etc/owrt-remote/belt-agent-public-key.pem

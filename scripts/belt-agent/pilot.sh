@@ -3,8 +3,106 @@ pilot_xray_value() {
     jsonfilter -i "$1" -e "@.outbounds[@.tag=\"$2\"].$3" 2>/dev/null
 }
 
+uci_get() {
+    local value
+    value="$(pilot_uci "$1" || true)"
+    printf '%s' "${value:-$2}"
+}
+
+pilot_expect() {
+    [ "$(pilot_xray_value "$xray_config" "$endpoint" "$1")" = "$2" ] ||
+        die "$endpoint: $1 mismatch"
+}
+
+pilot_profile() {
+    local host="$1" port="$2" endpoint uuid tag first_uuid tls value
+    local addresses="$1" address_source='UCI VPS host' expected_mark=0 device=''
+    if truthy "$(uci_get wan_direct 0)"; then
+        local WAN_STATE=/tmp/owrt-remote-wan
+        local OWRT_REMOTE_WAN_INTERFACE='' OWRT_REMOTE_WAN_DNS=''
+        local OWRT_REMOTE_ACTIVE_WAN_INTERFACE active dns family reply
+        active="$(cat "$WAN_STATE/active-interface" 2>/dev/null)" ||
+            die 'WAN Direct: active WAN interface unavailable'
+        [ -n "$active" ] && [ "$(wan_select_interface)" = "$active" ] ||
+            die 'WAN Direct: active WAN interface is no longer ready or configured'
+        OWRT_REMOTE_ACTIVE_WAN_INTERFACE="$active"
+        device="$(wan_device)" || die 'WAN Direct: active WAN device unavailable'
+        expected_mark=$((PODKOP_BYPASS_MARK))
+        if ! wan_ip_literal "$host"; then
+            command -v nslookup >/dev/null || die 'WAN Direct: nslookup is unavailable'
+            case "$host" in ''|-*|*[!a-zA-Z0-9_.-]*) die 'WAN Direct: invalid UCI VPS hostname' ;; esac
+            dns="$(wan_dns_server)" || die 'WAN Direct: configured DNS resolver is invalid'
+            case "$dns" in *:*) family=-6 ;; *) family=-4 ;; esac
+            ip "$family" route get "$dns" 2>/dev/null | awk -v device="$device" '
+                { for (i=1; i<NF; i++) if ($i=="dev" && $(i+1)==device) found=1 }
+                END { exit !found }
+            ' || die 'WAN Direct: DNS resolver is not routed through the active WAN device'
+            reply="$(pilot_wan_lookup "$host" "$dns")"
+            addresses="$(printf '%s\n' "$reply" | awk '$1=="ok" {print $2}')"
+            [ -n "$addresses" ] || die "WAN Direct: DNS did not confirm an A record (${reply:-no_reply})"
+            address_source='current WAN DNS answers'
+        fi
+    fi
+    case "$(pilot_uci vps_transport || true)" in
+        ''|tcp) trial_network=tcp ;;
+        ws) trial_network=ws ;;
+        *) die 'the current transport is outside the Belt TCP/WSS profiles' ;;
+    esac
+    trial_security="$(pilot_xray_value "$xray_config" vps-interconn streamSettings.security || true)"
+    trial_sni=''; trial_path=''
+    case "$trial_network:$trial_security" in
+        ws:tls)
+            trial_sni="$(uci_get tls_server_name "$(uci_get vps_sni '')")"
+            trial_path="$(uci_get vps_ws_path /owrt-ws/)"
+            ;;
+        tcp:tls) trial_sni="$(uci_get tls_server_name "$host")" ;;
+        tcp:none)
+            local pin
+            pin="$(printf '%s\n' "$host" "$port" "$(pilot_uci vless_uuid)" "$(pilot_uci ssh_vless_uuid)" | sha256sum | awk '{print $1}')"
+            [ "$(cat /etc/owrt-remote/belt-legacy-tcp.sha256 2>/dev/null || true)" = "$pin" ] &&
+                [ "$(pilot_uci vps_transport || true)" = tcp ] || die 'this exact TCP Legacy profile requires prior local authorization'
+            ;;
+        *) die 'vps-interconn: streamSettings.security unsupported for the configured transport' ;;
+    esac
+    first_uuid="$(pilot_uci vless_uuid)"
+    [ "$first_uuid" != "$(pilot_uci ssh_vless_uuid)" ] || die 'LuCI and SSH identities must differ'
+    for endpoint in vps-interconn vps-ssh-interconn; do
+        if [ "$endpoint" = vps-interconn ]; then
+            uuid="$first_uuid"; tag="$(pilot_uci reverse_tag || printf reverse-in)"
+        else
+            uuid="$(pilot_uci ssh_vless_uuid)"
+            tag="$(pilot_uci ssh_reverse_tag || printf '%s-ssh' "$(pilot_uci reverse_tag || printf reverse-in)")"
+        fi
+        [ -n "$uuid" ] || die "$endpoint: settings.id missing in UCI"
+        pilot_expect settings.id "$uuid"
+        pilot_expect settings.reverse.tag "$tag"
+        pilot_expect settings.port "$port"
+        pilot_expect streamSettings.network "$trial_network"
+        pilot_expect streamSettings.security "$trial_security"
+        value="$(pilot_xray_value "$xray_config" "$endpoint" settings.address)" ||
+            die "$endpoint: settings.address missing"
+        if [ -z "$value" ] || [ "$(printf '%s\n' "$value" | wc -l)" -ne 1 ] ||
+            ! printf '%s\n' "$addresses" | grep -Fxq -- "$value"; then
+            die "$endpoint: settings.address differs from $address_source"
+        fi
+        value="$(pilot_xray_value "$xray_config" "$endpoint" streamSettings.sockopt.mark || true)"
+        [ "${value:-0}" = "$expected_mark" ] || die "$endpoint: streamSettings.sockopt.mark mismatch"
+        value="$(pilot_xray_value "$xray_config" "$endpoint" streamSettings.sockopt.interface || true)"
+        [ "$value" = "$device" ] || die "$endpoint: streamSettings.sockopt.interface mismatch"
+        if [ "$trial_security" = tls ]; then
+            tls="$(pilot_xray_value "$xray_config" "$endpoint" streamSettings.tlsSettings.allowInsecure || true)"
+            [ "${tls:-false}" = false ] || die "$endpoint: streamSettings.tlsSettings.allowInsecure mismatch"
+            [ -n "$trial_sni" ] || die "$endpoint: TLS serverName missing in UCI"
+            pilot_expect streamSettings.tlsSettings.serverName "$trial_sni"
+        fi
+        if [ "$trial_network" = ws ]; then
+            pilot_expect streamSettings.wsSettings.path "$trial_path"
+        fi
+    done
+}
+
 pilot_preflight() {
-    local tool host port uuid tag endpoint version arch manager missing first_uuid tls opt
+    local tool host port version arch manager missing
     [ "$(id -u)" = 0 ] || die 'root required'
     missing=''
     for tool in uci ubus jsonfilter openssl curl sha256sum readlink tar; do
@@ -39,60 +137,16 @@ pilot_preflight() {
     [ "${#port}" -le 5 ] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die 'invalid VPS port'
     [ -n "$host" ] || die 'VPS host missing'
     xray_config="$(pilot_uci xray_config || printf /etc/xray/owrt-remote-client.json)"
-    xray_bin="$(pilot_uci xray_bin || printf /usr/bin/xray)"
+    xray_bin="$(xray_bin_path)"
     case "$xray_config" in /etc/xray/*) ;; *) die 'unexpected Xray configuration path' ;; esac
     safe "$xray_config"
     [ -s "$xray_config" ] && [ -x "$xray_bin" ] || die 'installed Xray or active JSON missing'
-    case "$(pilot_uci vps_transport || true)" in
-        ''|tcp) trial_network=tcp ;;
-        ws) trial_network=ws ;;
-        *) die 'the current transport is outside the Belt TCP/WSS profiles' ;;
-    esac
-    trial_security="$(pilot_xray_value "$xray_config" vps-interconn streamSettings.security)"
-    trial_sni=''; trial_path=''
-    case "$trial_network:$trial_security" in
-        ws:tls)
-            trial_sni="$(pilot_uci tls_server_name || pilot_uci vps_sni)"
-            trial_path="$(pilot_uci vps_ws_path || printf /owrt-ws/)"
-            ;;
-        tcp:tls) trial_sni="$(pilot_uci tls_server_name || printf '%s' "$host")" ;;
-        tcp:none)
-            local pin
-            pin="$(printf '%s\n' "$host" "$port" "$(pilot_uci vless_uuid)" "$(pilot_uci ssh_vless_uuid)" | sha256sum | awk '{print $1}')"
-            [ "$(cat /etc/owrt-remote/belt-legacy-tcp.sha256 2>/dev/null || true)" = "$pin" ] &&
-                [ "$(pilot_uci vps_transport || true)" = tcp ] || die 'this exact TCP Legacy profile requires prior local authorization'
-            ;;
-        *) die 'working Xray security does not match the supported profile' ;;
-    esac
-    first_uuid="$(pilot_uci vless_uuid)"
-    [ "$first_uuid" != "$(pilot_uci ssh_vless_uuid)" ] || die 'LuCI and SSH identities must differ'
-    for endpoint in vps-interconn vps-ssh-interconn; do
-        if [ "$endpoint" = vps-interconn ]; then
-            uuid="$first_uuid"; tag="$(pilot_uci reverse_tag || printf reverse-in)"
-        else
-            uuid="$(pilot_uci ssh_vless_uuid)"
-            tag="$(pilot_uci ssh_reverse_tag || printf '%s-ssh' "$(pilot_uci reverse_tag || printf reverse-in)")"
-        fi
-        [ -n "$uuid" ] &&
-            [ "$(pilot_xray_value "$xray_config" "$endpoint" settings.id)" = "$uuid" ] &&
-            [ "$(pilot_xray_value "$xray_config" "$endpoint" settings.address)" = "$host" ] &&
-            [ "$(pilot_xray_value "$xray_config" "$endpoint" settings.reverse.tag)" = "$tag" ] &&
-            [ "$(pilot_xray_value "$xray_config" "$endpoint" settings.port)" = "$port" ] &&
-            [ "$(pilot_xray_value "$xray_config" "$endpoint" streamSettings.network)" = "$trial_network" ] &&
-            [ "$(pilot_xray_value "$xray_config" "$endpoint" streamSettings.security)" = "$trial_security" ] || die 'running Xray profile differs'
-        if [ "$trial_security" = tls ]; then
-            tls="$(pilot_xray_value "$xray_config" "$endpoint" streamSettings.tlsSettings.allowInsecure || true)"
-            [ -n "$trial_sni" ] && [ "${tls:-false}" = false ] &&
-                [ "$(pilot_xray_value "$xray_config" "$endpoint" streamSettings.tlsSettings.serverName)" = "$trial_sni" ] || die 'existing TLS profile differs'
-        fi
-        if [ "$trial_network" = ws ]; then
-            [ "$(pilot_xray_value "$xray_config" "$endpoint" streamSettings.wsSettings.path)" = "$trial_path" ] || die 'existing WS path differs'
-        fi
-    done
+    "$xray_bin" version 2>&1 |
+        sed -nE 's/^Xray[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+)([[:space:]].*)?$/BELT_XRAY_VERSION=\1/p' | sed -n '1p'
+    pilot_profile "$host" "$port"
     uci_sha="$(digest /etc/config/owrtremote)"
     xray_sha="$(digest "$xray_bin")"
     json_sha="$(digest "$xray_config")"
-    pilot_check_heartbeat /usr/sbin/owrt-remote || die 'existing agent HTTPS heartbeat failed'
     printf 'BELT_PREFLIGHT=%s %s %s %s/%s\n' "$version" "$arch" "$manager" "$trial_network" "$trial_security"
     printf 'BELT_PROFILE=%s %s %s\n' "$json_sha" "$trial_network" "$trial_security"
 }
