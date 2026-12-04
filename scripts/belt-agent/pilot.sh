@@ -147,6 +147,7 @@ pilot_preflight() {
     uci_sha="$(digest /etc/config/owrtremote)"
     xray_sha="$(digest "$xray_bin")"
     json_sha="$(digest "$xray_config")"
+    pilot_log_paths
     printf 'BELT_PREFLIGHT=%s %s %s %s/%s\n' "$version" "$arch" "$manager" "$trial_network" "$trial_security"
     printf 'BELT_PROFILE=%s %s %s\n' "$json_sha" "$trial_network" "$trial_security"
 }
@@ -172,12 +173,8 @@ pilot_check_heartbeat() {
         [ "$(jsonfilter -i "$lock/heartbeat.json" -e '@.heartbeat_ignored')" != true ]
 }
 
-pilot_backup() {
-    cp -p /etc/config/owrtremote "$backup/owrtremote"
-    cp -p "$xray_config" "$backup/client.json"
-    printf '%s\n' "$xray_config" >"$backup/client.path"
-    "$xray_bin" version >"$backup/xray-version"
-    printf '%s\n' "$xray_sha" >"$backup/xray-binary.sha256"
+pilot_log_paths() {
+    local folder used available
     files=''
     for folder in /overlay/owrt-remote/logs /etc/owrt-remote/logs /tmp/owrt-remote-log-runtime/fallback; do
         if [ -d "$folder" ]; then
@@ -186,12 +183,20 @@ pilot_backup() {
         fi
     done
     if [ -n "$files" ]; then
-        local used available
         used=$(cd / && du -sk $files | awk '{sum += $1} END {print sum}')
         available=$(df -Pk /etc | awk 'END {print $4}')
         [ "$available" -gt "$((used + 4096))" ] || die 'insufficient flash for journal backup'
-        tar -C / -cf "$backup/global-logs.tar" $files
     fi
+}
+
+pilot_backup() {
+    pilot_log_paths
+    cp -p /etc/config/owrtremote "$backup/owrtremote"
+    cp -p "$xray_config" "$backup/client.json"
+    printf '%s\n' "$xray_config" >"$backup/client.path"
+    "$xray_bin" version >"$backup/xray-version"
+    printf '%s\n' "$xray_sha" >"$backup/xray-binary.sha256"
+    if [ -n "$files" ]; then tar -C / -cf "$backup/global-logs.tar" $files; fi
     (cd "$backup" && sha256sum owrtremote client.json client.path xray-version xray-binary.sha256 > runtime.sha256 &&
         if [ -f global-logs.tar ]; then sha256sum global-logs.tar >>runtime.sha256; fi)
 }

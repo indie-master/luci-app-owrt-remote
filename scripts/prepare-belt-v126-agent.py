@@ -241,7 +241,8 @@ def install_source(sequence=None, version=126):
     hooks = pilot_helpers() + (ASSETS / "pilot.sh").read_text()
     source = replace(source, 'if [ -f "$backup/pending" ];then', hooks + '''
 if [ -f "$backup/pending" ];then
-    [ "$action" != check ] || die 'pending agent update requires recovery' ''')
+    [ "$action" != check ] || die 'pending agent update requires recovery'
+''')
     source = replace(source, '            [ "$(uci -q get owrtremote.main.transport_security || echo tls)" = tls ] || die \'apply the TLS config from Hub first\'',
                      '            pilot_preflight')
     source = replace(source, '    sync\n    [ "$was_running" = 0 ] || "$service" restart',
@@ -265,7 +266,16 @@ if [ -f "$backup/pending" ];then
             mode=''')
     source = replace(source, '        [ "$was_running" = 0 ] || "$service" restart',
                      '        [ "$was_running" = 0 ] || OWRT_BELT_TRANSACTION_START=1 "$service" restart')
-    source = replace(source, '    status)\n', '    check)\n        [ -n "$ROOT" ] || pilot_preflight\n        ;;\n    status)\n')
+    source = replace(source, '    install)\n        if matches;then echo V126_ROUTER_ALREADY_INSTALLED;exit 0;fi',
+                     '''    check|install)
+        if matches; then
+            [ "$action" != check ] || [ -n "$ROOT" ] || pilot_preflight
+            echo V126_ROUTER_ALREADY_INSTALLED
+            exit 0
+        fi''')
+    source = replace(source, '        printf \'%s\\n\' \'V126_ROUTER_STAGE=backup\'',
+                     '''        [ "$action" != check ] || exit 0
+        printf '%s\\n' 'V126_ROUTER_STAGE=backup' ''')
     if sequence is not None:
         source = replace(source, 'belt-v126-r${candidate_release}-backup', f'belt-fork-{sequence}-backup')
         source = replace(source, 'if [ -f "$backup/pending" ];then', """for pending in "$ROOT"/etc/owrt-remote/belt-*/pending; do
@@ -290,10 +300,11 @@ fi""")
 ''')
         source = replace(source, '\"$service\" running >/dev/null 2>&1 && was_running=1 || true',
                          '[ "$action" = recover ] || { "$service" running >/dev/null 2>&1 && was_running=1 || true; }')
-        source = replace(source, '        : >"$backup/pending";sync', """        safe "$stage/recovery.sh"
+        source = replace(source, '        [ "$action" != check ] || exit 0', """        safe "$stage/recovery.sh"
         grep -Fqx "$(digest "$stage/recovery.sh")  recovery.sh" "$stage/local.manifest" || die 'recovery script checksum differs'
-        [ -n "$ROOT" ] || pilot_arm_recovery
-        : >"$backup/pending";sync""")
+        [ "$action" != check ] || exit 0""")
+        source = replace(source, '        : >"$backup/pending";sync',
+                         '        [ -n "$ROOT" ] || pilot_arm_recovery\n        : >"$backup/pending";sync')
         source = replace(source, '    rm -f "$backup/pending" || return 1\n', """    if [ "$action" != recover ]; then
         [ -n "$ROOT" ] || [ -e /etc/owrt-remote/belt-pending-stage ] || return 1
     fi
@@ -332,7 +343,7 @@ fi""")
         : >"$backup/pending"
         sync
         : >"$lock/belt-trial" """.rstrip())
-        source = replace(source, '    install)\n', f"""    install)
+        source = replace(source, '    check|install)\n', f"""    check|install)
         trust="$ROOT/etc/owrt-remote/belt-release-sequence"
         safe "$trust"
         seen=0; previous_manifest=''
