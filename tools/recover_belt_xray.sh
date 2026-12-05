@@ -16,7 +16,8 @@ read -r seq rev < /usr/share/owrt-remote/belt-agent-build
 [ "$seq" = 3 ] && [ "$rev" = 990ed6897bdaf0c3208c37b746b048e16ff39f87 ] || fail 'Требуется принятая сборка Belt 3'
 (cd "$backup" && sha256sum -c runtime.sha256 >/dev/null) || fail 'Ошибка проверки локальной резервной копии'
 [ "$(cat "$backup/xray-binary.sha256")" = "$expected" ] || fail 'SHA256 Xray устройства отличается'
-case "$(uci -q get owrtremote.main.xray_bin || true)" in ''|/usr/bin/xray|/tmp/owrt-xray/xray) ;; *) fail 'Другой путь Xray в UCI' ;; esac
+[ "$(uci -q get owrtremote.main.xray_bin)" = "$dst" ] || fail 'Другой путь Xray в UCI'
+case "$(uci -q get owrtremote.main.wan_direct || echo 0)" in 0|'') ;; *) fail 'Для этого восстановления требуется прежний профиль без WAN Direct' ;; esac
 [ -z "$(uci -q changes owrtremote)" ] && [ ! -e /etc/owrt-remote/control/stopped ] || fail 'Есть несохранённые изменения или ручная остановка'
 case "$(uci -q get owrtremote.main.enabled)" in 1|yes|enabled|true|on) ;; *) fail 'Служба отключена' ;; esac
 [ ! -e /etc/owrt-remote/belt-pending-stage ] && [ ! -d /tmp/owrt-remote-control/worker-lock ] &&
@@ -24,7 +25,8 @@ case "$(uci -q get owrtremote.main.enabled)" in 1|yes|enabled|true|on) ;; *) fai
 lock=/tmp/owrt-remote-panel-update/lock
 [ ! -L "${lock%/*}" ] && mkdir -p "${lock%/*}" && mkdir "$lock" || fail 'Занята блокировка обновления'
 scratch=''
-trap '[ -z "$scratch" ] || rm -f "$scratch"; rmdir "$lock"' EXIT
+package=''
+trap '[ -z "$scratch" ] || rm -f "$scratch"; [ -z "$package" ] || rm -f "$package"; rmdir "$lock"' EXIT
 trap 'exit 1' HUP INT TERM
 [ ! -L "$dir" ] && [ ! -L "$dst" ] || fail 'Небезопасный путь Xray'
 mkdir -p "$dir"
@@ -40,9 +42,28 @@ if [ ! -e "$dst" ]; then
     [ "$free" -gt 8192 ] || fail 'Недостаточно RAM'
     limit=$(((free - 8192) * 1024))
     [ "$limit" -le 67108864 ] || limit=67108864
+    src_arg=${2:-}
+    if [ "$src_arg" = --fetch ]; then
+        asset=openwrt-xray_26.10.21-1_aarch64_cortex-a53.ipk
+        expected_ipk=f5d12a986cf63cbbf31a16881de27389879f6ffbfc1998529cc8f1d92ab56a16
+        catalog=/etc/owrt-remote/xray-trusted-catalog
+        openssl pkeyutl -verify -pubin -inkey /etc/owrt-remote/xray-update-public-key.pem -rawin \
+            -in "$catalog" -sigfile "$catalog.sig" >/dev/null &&
+            grep -Fxq "v26.10.21 $asset $expected_ipk" "$catalog" || fail 'Нет подписанной записи точного пакета'
+        [ "$free" -ge 55296 ] || fail 'Для загрузки и распаковки требуется 54 МиБ RAM и tmpfs'
+        package="$(mktemp "$dir/.belt-package.XXXXXX")"
+        curl -q --proto '=https' --proto-redir '=https' --location --fail --silent --show-error \
+            --connect-timeout 8 --max-time 120 --max-filesize 10840421 --output "$package" \
+            "https://github.com/yichya/openwrt-xray/releases/download/v26.10.21/$asset" || fail 'Не удалось получить точный пакет'
+        [ "$(digest "$package")" = "$expected_ipk" ] || fail 'Ошибка SHA256 пакета'
+        tar -xzOf "$package" ./data.tar.gz | tar -xzOf - ./usr/bin/xray | head -c "$limit" >"$scratch"
+        [ "$(digest "$scratch")" = "$expected" ] || fail 'Ошибка SHA256 распакованного Xray'
+        src_arg=''
+    fi
     found=0
-    for src in "${2:-}" /etc/owrt-remote/xray-boot/xray-"$expected" \
+    for src in "$src_arg" /etc/owrt-remote/xray-boot/xray-"$expected" \
         /overlay/owrt-remote/xray-cache/*."$expected".gz /etc/owrt-remote/xray-cache/*."$expected".gz; do
+        [ -z "$package" ] || break
         [ -f "$src" ] && [ ! -L "$src" ] || continue
         case "$src" in *.gz) gzip -dc "$src" | head -c "$limit" >"$scratch" ;;
             *) head -c "$limit" "$src" >"$scratch" ;; esac
@@ -50,7 +71,7 @@ if [ ! -e "$dst" ]; then
         found=1
         break
     done
-    [ "$found" = 1 ] || fail 'Нет копии с проверенным SHA256. Передайте точный бинарник или gzip через проверенный SSH.'
+    [ "$found" = 1 ] || [ "$(digest "$scratch")" = "$expected" ] || fail 'Нет копии с проверенным SHA256. Передайте точный бинарник или gzip через проверенный SSH.'
     bin=$scratch
     chmod 700 "$bin"
 else
@@ -72,6 +93,10 @@ if [ -n "$pid" ] && [ -f "/proc/$pid/exe" ] && [ "$(digest "/proc/$pid/exe")" = 
     exit 0
 fi
 [ ! -e /etc/owrt-remote/control/stopped ] || fail 'Xray остановлен оператором'
+# The old agent renders JSON during service startup. Refuse to start it if
+# that operation would change the working profile saved on this router.
+preview="$(/usr/sbin/owrt-remote render-client --preview | sha256sum | cut -d' ' -f1)"
+[ "$preview" = "$(digest "$config")" ] || fail 'Генератор Belt 3 изменил бы действующий JSON; нужна проверка оператора'
 /etc/init.d/owrt-remote start || fail 'Ошибка procd'
 i=0
 while [ "$i" -lt 30 ]; do

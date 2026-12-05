@@ -28,7 +28,8 @@ def agent_source(source):
         agent = Path(work) / "files/usr/sbin/owrt-remote"
         agent.parent.mkdir(parents=True)
         agent.write_text(source)
-        subprocess.run(["git", "apply", str(ASSETS / "xray-cache.patch")], cwd=work, check=True)
+        if subprocess.run(["git", "apply", str(ASSETS / "xray-cache.patch")], cwd=work, capture_output=True).returncode:
+            raise ValueError("Unexpected upstream Xray cache implementation")
         source = agent.read_text()
     legacy = subprocess.check_output(
         ["git", "show", f"{BELT_BASE}:files/usr/sbin/owrt-remote"], cwd=ROOT, text=True)
