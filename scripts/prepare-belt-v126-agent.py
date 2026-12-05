@@ -158,6 +158,10 @@ def prepare_bundle(stage, sequence=None, revision=None):
             data = agent_source(data.decode()).encode()
         if name == "usr/lib/owrt-remote/control.sh":
             data = control_source(data.decode()).encode()
+        if name == "etc/init.d/owrt-remote-logs":
+            data = replace(data.decode(), "start_service() {\n", """start_service() {
+    [ ! -e /etc/owrt-remote/belt-pending-stage ] || [ "${OWRT_BELT_TRANSACTION_START:-0}" = 1 ] || return 1
+""").encode()
         if name == "etc/init.d/owrt-remote":
             data = replace(data.decode(), "start_service() {\n", """start_service() {
     if [ -e /etc/owrt-remote/belt-pending-stage ] && [ "${OWRT_BELT_TRANSACTION_START:-0}" != 1 ]; then
@@ -242,6 +246,13 @@ def install_source(sequence=None, version=126):
     source = replace(source, '        restore || { echo "Recovery incomplete; backup=$backup" >&2; }',
                      '''        if restore; then echo BELT_AGENT_RESTORED
         else echo "Recovery incomplete; backup=$backup" >&2; fi''')
+    # Publish a complete code snapshot in one rename. A power cut during
+    # copying must not leave the next attempt using a partial backup.
+    begin = source.index('            mkdir -p "$backup/files"')
+    end = source.index('            done\n', begin) + len('            done\n')
+    snapshot = source[begin:end].replace('"$backup', '"$scratch')
+    source = source[:begin] + '            scratch="$(mktemp -d "$backup.tmp.XXXXXX")"\n' + snapshot + (
+        '            sync\n            mv "$scratch" "$backup"\n') + source[end:]
     hooks = pilot_helpers() + (ASSETS / "pilot.sh").read_text()
     source = replace(source, 'if [ -f "$backup/pending" ];then', hooks + '''
 if [ -f "$backup/pending" ];then
@@ -254,6 +265,7 @@ if [ -f "$backup/pending" ];then
     sync || return 1
     if [ "$was_running" = 1 ]; then
         OWRT_BELT_TRANSACTION_START=1 "$service" restart && "$service" running || return 1
+        [ -n "$ROOT" ] || pilot_verify_restored_service || return 1
     fi''')
     source = replace(source, '    for path in $paths;do\n        if [ -f "$backup/files/$path.missing" ];then rm',
                      '''    [ -n "$ROOT" ] || pilot_restore || return 1

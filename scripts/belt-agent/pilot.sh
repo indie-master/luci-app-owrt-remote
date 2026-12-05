@@ -101,6 +101,16 @@ pilot_profile() {
     done
 }
 
+pilot_platform() {
+    version="$(sed -n "s/^DISTRIB_RELEASE='\([^']*\)'$/\1/p" /etc/openwrt_release)"
+    arch="$(sed -n "s/^DISTRIB_ARCH='\([^']*\)'$/\1/p" /etc/openwrt_release)"
+    case "$version" in
+        23.05.*|24.10.*) ;;
+        *) die 'OpenWrt release outside the reviewed 23.05 and 24.10 families' ;;
+    esac
+    case "$arch" in ''|*[!A-Za-z0-9._-]*) die 'OpenWrt architecture not reported' ;; esac
+}
+
 pilot_preflight() {
     local tool host port version arch manager missing
     [ "$(id -u)" = 0 ] || die 'root required'
@@ -113,13 +123,7 @@ pilot_preflight() {
     elif command -v opkg >/dev/null; then manager=opkg; fi
     [ -z "$missing" ] || die "missing commands ($manager):$missing"
     [ "$manager" != unknown ] || die 'OpenWrt package manager not found'
-    version="$(sed -n "s/^DISTRIB_RELEASE='\([^']*\)'$/\1/p" /etc/openwrt_release)"
-    arch="$(sed -n "s/^DISTRIB_ARCH='\([^']*\)'$/\1/p" /etc/openwrt_release)"
-    case "$version" in
-        23.05.*|24.10.*) ;;
-        *) die 'OpenWrt release outside the reviewed 23.05 and 24.10 families' ;;
-    esac
-    case "$arch" in ''|*[!A-Za-z0-9._-]*) die 'OpenWrt architecture not reported' ;; esac
+    pilot_platform
     awk '/^MemAvailable:/ && $2 >= 16384 {ok=1} END {exit !ok}' /proc/meminfo || die 'less than 16 MiB available RAM'
     [ "$was_running" = 1 ] || die 'existing service must be running'
     [ -s /etc/config/owrtremote ] || die 'current UCI missing'
@@ -228,8 +232,40 @@ pilot_activate_logs() {
         "$service" enable || die 'could not enable Global Logs'
     fi
     if [ "$(cat "$backup/log-new")" = 1 ] || [ "$(cat "$backup/log-running")" = 1 ]; then
-        "$service" start && "$service" running || die 'Global Logs did not start'
+        OWRT_BELT_TRANSACTION_START=1 "$service" start || die 'Global Logs did not start'
+        local status attempt=0
+        while [ "$attempt" -lt 10 ]; do
+            status="$(ubus call service list '{"name":"owrt-remote-logs"}')" || die 'Global Logs procd state unavailable'
+            if [ "$(printf '%s' "$status" | jsonfilter -e '@["owrt-remote-logs"].instances.journal.running')" = true ] &&
+                [ "$(printf '%s' "$status" | jsonfilter -e '@["owrt-remote-logs"].instances.archive.running')" = true ]; then
+                return 0
+            fi
+            sleep 1
+            attempt=$((attempt + 1))
+        done
+        die 'Global Logs journal or archive worker failed to start'
     fi
+}
+
+pilot_verify_restored_service() {
+    local state pid proc path attempt=0
+    path="$(cat "$backup/client.path")" || return 1
+    while [ "$attempt" -lt 20 ]; do
+        state="$(ubus call service list '{"name":"owrt-remote"}')" || return 1
+        pid="$(printf '%s' "$state" | jsonfilter -e '@["owrt-remote"].instances.xray.pid')"
+        case "$pid" in ''|*[!0-9]*) ;; *)
+            proc="/proc/$pid"
+            if [ "$(printf '%s' "$state" | jsonfilter -e '@["owrt-remote"].instances.heartbeat.running')" = true ] &&
+                [ "$(digest "$proc/exe")" = "$(cat "$backup/xray-binary.sha256")" ] &&
+                tr '\000' '\n' <"$proc/cmdline" | grep -Fxq -- "$path"; then
+                cmp -s "$backup/client.json" "$path"
+                return $?
+            fi ;;
+        esac
+        sleep 1
+        attempt=$((attempt + 1))
+    done
+    return 1
 }
 
 pilot_restore_logs() {
@@ -247,7 +283,7 @@ pilot_restore_logs() {
     done
     case "$(cat "$backup/log-running")" in
         0) pilot_stop_logs ;;
-        1) /etc/init.d/owrt-remote-logs start && /etc/init.d/owrt-remote-logs running ;;
+        1) OWRT_BELT_TRANSACTION_START=1 /etc/init.d/owrt-remote-logs start && /etc/init.d/owrt-remote-logs running ;;
         *) return 1 ;;
     esac
 }
@@ -256,7 +292,7 @@ pilot_backup() {
     local link
     pilot_logs_state
     printf '%s\n' "$log_running" >"$backup/log-running"
-    if [ -x "$log_service" ] && [ -r "$log_helper" ]; then echo 0; else echo 1; fi >"$backup/log-new"
+    if [ -x "$log_service" ]; then echo 0; else echo 1; fi >"$backup/log-new"
     for link in S98owrt-remote-logs K11owrt-remote-logs; do
         readlink "/etc/rc.d/$link" >"$backup/$link" || [ ! -L "/etc/rc.d/$link" ]
     done

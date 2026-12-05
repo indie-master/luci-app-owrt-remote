@@ -148,3 +148,51 @@ else:
                         outbound = outbound[key]
                     outbound[field] = "incorrect"
                 self.check(modify=modify, failure="vps-ssh-interconn: " + ("streamSettings." if section[0] == "streamSettings" else "") + reason)
+
+    def test_platform_without_installed_version_marker(self):
+        release = self.root / "openwrt_release"
+        code = self.script.replace("/etc/openwrt_release", str(release))
+        for family in ("23.05.6", "24.10.5"):
+            for abi in ("mips_24kc", "mipsel_24kc", "aarch64_cortex-a53"):
+                with self.subTest(family=family, abi=abi):
+                    release.write_text(f"DISTRIB_RELEASE='{family}'\nDISTRIB_ARCH='{abi}'\n")
+                    subprocess.run([self.busybox, "ash", "-ec", code +
+                        f'\npilot_platform; [ "$version/$arch" = "{family}/{abi}" ]'], check=True)
+
+    def test_log_service_lifecycle_and_worker_start_failure(self):
+        service = self.root / "etc/init.d/owrt-remote-logs"
+        links = self.root / "etc/rc.d"
+        links.mkdir(parents=True)
+        service.parent.mkdir()
+        service.write_text("#!/bin/sh\n" + """
+case "$1" in
+    running) test -e "$RUNTIME" ;;
+    start) touch "$RUNTIME" ;;
+    stop) rm -f "$RUNTIME" ;;
+    enable) ln -s ../init.d/owrt-remote-logs "$LINKS/S98owrt-remote-logs" ;;
+esac
+""")
+        service.chmod(0o755)
+        shell = self.script.replace("/etc/", str(self.root / "etc") + "/") + """
+die() { echo "$1" >&2; exit 23; }
+sleep() { :; }
+ubus() { printf '{}'; }
+jsonfilter() { cat >/dev/null; echo "$WORKER"; }
+backup="$BACKUP"
+"""
+        env = {**os.environ, "RUNTIME": str(self.root / "running"), "BACKUP": str(self.root),
+               "LINKS": str(links), "WORKER": "true"}
+        for existing, active in ((False, False), (True, False), (True, True)):
+            with self.subTest(existing=existing, active=active):
+                (self.root / "log-new").write_text(str(int(not existing)))
+                (self.root / "log-running").write_text(str(int(active)))
+                for name in ("K11owrt-remote-logs", "S98owrt-remote-logs"):
+                    (self.root / name).write_text("../init.d/owrt-remote-logs" if active else "")
+                subprocess.run([self.busybox, "ash", "-ec", shell + "pilot_activate_logs"], env=env, check=True)
+                self.assertEqual(Path(env["RUNTIME"]).exists(), active or not existing)
+                subprocess.run([self.busybox, "ash", "-ec", shell + "pilot_restore_logs"], env=env, check=True)
+                self.assertEqual(Path(env["RUNTIME"]).exists(), active)
+                self.assertEqual((links / "S98owrt-remote-logs").is_symlink(), active)
+        failed = subprocess.run([self.busybox, "ash", "-ec", shell + "pilot_activate_logs"],
+                                env={**env, "WORKER": "false"}, capture_output=True)
+        self.assertEqual(failed.returncode, 23)

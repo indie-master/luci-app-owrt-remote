@@ -304,6 +304,7 @@ def live_password_ssh(operator, identifier, token):
         out.write("belt-fixture " + hostkey.with_suffix(".pub").read_text())
     authorized = Path("/run/sshd/belt-fixture.pub")
     authorized.write_bytes(identity.with_suffix(".pub").read_bytes())
+    authorized.chmod(0o600)
     config = directory / "sshd_config"
     config.write_text(f"""Port {row['ssh_entry_port']}
 ListenAddress 127.0.0.1
