@@ -17,8 +17,12 @@ jobs:
         run: |
           git fetch --no-tags --depth=1 origin 7ff2cf43e2b400f1858d33a497110e2e161b4294
           sudo apt-get -qq update
-          sudo apt-get -qq install --no-install-recommends proot qemu-user-static squashfs-tools
-          python3 tests/run_belt_openwrt_boot.py
+          sudo apt-get -qq install --no-install-recommends binfmt-support qemu-user-static squashfs-tools
+          sudo update-binfmts --enable qemu-mipsel
+          sudo update-binfmts --enable qemu-aarch64
+          mkdir "$RUNNER_TEMP/firmware"
+          sudo env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$PWD" BELT_FIRMWARE_TMP="$RUNNER_TEMP/firmware" \
+            unshare --mount --propagation private sh -ec 'mount -t tmpfs -o size=1G,exec,nosuid tmpfs "$BELT_FIRMWARE_TMP"; exec python3 tests/run_belt_openwrt_boot.py'
 
   operator-python310:
     runs-on: ubuntu-22.04

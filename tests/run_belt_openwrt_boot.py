@@ -51,7 +51,7 @@ def extract(ipk, root):
                     out.symlink_to(os.path.basename(f.linkname))
 
 
-def device(tmp, version, arch, target, emulator):
+def device(tmp, version, arch, target):
     root = tmp / f"{version}-{arch}"
     root.mkdir()
     target_url = f"https://downloads.openwrt.org/releases/{version}/targets/{target}"
@@ -76,15 +76,19 @@ def device(tmp, version, arch, target, emulator):
         raise ValueError("Firmware identity mismatch")
     (root / "var").symlink_to("tmp")
     # Give the extracted firmware a private UCI configuration and empty tmpfs.
-    for folder in ("etc/config", "etc/owrt-remote", "tmp/owrt-xray", "overlay/owrt-remote/xray-cache", "proc"):
+    for folder in ("etc/config", "etc/owrt-remote", "tmp/owrt-xray", "overlay/owrt-remote/xray-cache", "proc", "dev"):
         (root / folder).mkdir(parents=True, exist_ok=True)
     (root / "etc/config/owrtremote").write_text("config owrtremote 'main'\n option xray_bin '/tmp/owrt-xray/xray'\n")
     def run(*args, capture=False):
-        return subprocess.run(["proot", "-0", "-r", root, "-b", "/proc", "-b", "/dev", "-w", "/", "-q", emulator,
-                               *args], env={**os.environ, "PATH": "/bin:/sbin:/usr/bin:/usr/sbin:" + os.environ["PATH"]},
-                              check=True, timeout=120, stdout=subprocess.PIPE if capture else None)
+        # Private mounts disappear when this individual invocation exits. The
+        # real firmware loader and registered static QEMU execute child tools,
+        # including 32-bit MIPS UCI. No ptrace syscall translation is involved.
+        shell = 'mount -t proc -o ro,nosuid,nodev,noexec proc "$1/proc" && mount --bind /dev "$1/dev" && exec chroot "$@"'
+        return subprocess.run(["unshare", "--mount", "--propagation", "private", "sh", "-ec", shell,
+                               "firmware", root, *args], env={**os.environ, "PATH": "/bin:/sbin:/usr/bin:/usr/sbin"},
+                              check=True, timeout=180, stdout=subprocess.PIPE if capture else None)
 
-    uci = run("/sbin/uci", "-q", "get", "owrtremote.main.xray_bin", capture=True)
+    uci = run("/sbin/uci", "get", "owrtremote.main.xray_bin", capture=True)
     assert uci.stdout.strip() == b"/tmp/owrt-xray/xray"
     tag = "v26.10.21"
     asset = f"openwrt-xray_26.10.21-1_{arch}.ipk"
@@ -115,13 +119,12 @@ def device(tmp, version, arch, target, emulator):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as work:
+    with tempfile.TemporaryDirectory(dir=os.environ.get("BELT_FIRMWARE_TMP")) as work:
         tmp = Path(work)
         git_tree("keyring", KEYRING, tmp / "keyring")
         (tmp / "gpg").mkdir(mode=0o700)
         subprocess.run(["gpg", "--homedir", tmp / "gpg", "--batch", "--import",
                         *sorted((tmp / "keyring/gpg").glob("*.asc"))], check=True)
         for version in ("23.05.6", "24.10.5"):
-            for arch, target, emulator in [("aarch64_cortex-a53", "mediatek/filogic", "qemu-aarch64-static"),
-                                            ("mipsel_24kc", "ramips/mt7621", "qemu-mipsel-static")]:
-                device(tmp, version, arch, target, shutil.which(emulator))
+            for arch, target in [("mipsel_24kc", "ramips/mt7621"), ("aarch64_cortex-a53", "mediatek/filogic")]:
+                device(tmp, version, arch, target)
