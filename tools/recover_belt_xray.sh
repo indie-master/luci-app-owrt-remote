@@ -22,15 +22,18 @@ case "$(uci -q get owrtremote.main.wan_direct || echo 0)" in 0|'') ;; *) fail '�
 case "$(uci -q get owrtremote.main.enabled)" in 1|yes|enabled|true|on) ;; *) fail 'Служба отключена' ;; esac
 [ ! -e /etc/owrt-remote/belt-pending-stage ] && [ ! -d /tmp/owrt-remote-control/worker-lock ] &&
     [ ! -d /tmp/owrt-remote-control/dispatch-lock ] || fail 'Выполняется транзакция'
+root_owned() {
+    [ ! -L "$1" ] && LC_ALL=C ls -nd "$1" | awk 'NR==1 {ok=($3==0 && substr($1,6,1)!="w" && substr($1,9,1)!="w")} END{exit !ok}'
+}
 lock=/tmp/owrt-remote-panel-update/lock
-[ ! -L "${lock%/*}" ] && mkdir -p "${lock%/*}" && mkdir "$lock" || fail 'Занята блокировка обновления'
+[ ! -L "${lock%/*}" ] && mkdir -p "${lock%/*}" && root_owned "${lock%/*}" && mkdir "$lock" || fail 'Занята блокировка обновления'
 scratch=''
 package=''
 trap '[ -z "$scratch" ] || rm -f "$scratch"; [ -z "$package" ] || rm -f "$package"; rmdir "$lock"' EXIT
 trap 'exit 1' HUP INT TERM
 [ ! -L "$dir" ] && [ ! -L "$dst" ] || fail 'Небезопасный путь Xray'
 mkdir -p "$dir"
-LC_ALL=C ls -nd "$dir" | awk 'NR==1 {ok=($3==0 && substr($1,6,1)!="w" && substr($1,9,1)!="w")} END{exit !ok}' ||
+root_owned "$dir" ||
     fail 'Каталог Xray доступен для записи другим пользователям'
 config="$(uci -q get owrtremote.main.xray_config || echo /etc/xray/owrt-remote-client.json)"
 [ -f "$config" ] || fail 'Нет текущего JSON Xray'
@@ -44,6 +47,7 @@ if [ ! -e "$dst" ]; then
     [ "$free" -gt 8192 ] || fail 'Недостаточно RAM'
     limit=$(((free - 8192) * 1024))
     [ "$limit" -le 67108864 ] || limit=67108864
+    found=0
     src_arg=${2:-}
     if [ "$src_arg" = --fetch ]; then
         asset=openwrt-xray_26.10.21-1_aarch64_cortex-a53.ipk
@@ -60,9 +64,8 @@ if [ ! -e "$dst" ]; then
         [ "$(digest "$package")" = "$expected_ipk" ] || fail 'Ошибка SHA256 пакета'
         tar -xzOf "$package" ./data.tar.gz | tar -xzOf - ./usr/bin/xray | head -c "$limit" >"$scratch"
         [ "$(digest "$scratch")" = "$expected" ] || fail 'Ошибка SHA256 распакованного Xray'
-        src_arg=''
+        found=1
     fi
-    found=0
     for src in "$src_arg" /etc/owrt-remote/xray-boot/xray-"$expected" \
         /overlay/owrt-remote/xray-cache/*."$expected".gz /etc/owrt-remote/xray-cache/*."$expected".gz; do
         [ -z "$package" ] || break
@@ -77,6 +80,7 @@ if [ ! -e "$dst" ]; then
     bin=$scratch
     chmod 700 "$bin"
 else
+    [ -f "$dst" ] && root_owned "$dst" || fail 'Небезопасный существующий Xray'
     bin=$dst
 fi
 [ "$(digest "$bin")" = "$expected" ] || fail 'SHA256 отличается, существующий файл сохранён'
@@ -84,13 +88,10 @@ fi
 "$bin" run -test -config "$config" >/dev/null || fail 'Xray отверг текущий JSON'
 printf '%s\n' "Проверены Xray 26.10.21, SHA256 $expected и текущий JSON"
 [ "$mode" = --start ] || exit 0
-if [ -n "$scratch" ]; then
-    # Never overwrite a file created concurrently, including a symlink.
-    ln "$scratch" "$dst" || fail 'Путь Xray уже занят'
-fi
 state() { ubus call service list '{"name":"owrt-remote"}'; }
 pid="$(state | jsonfilter -e '@["owrt-remote"].instances.xray.pid' || true)"
-if [ -n "$pid" ] && [ -f "/proc/$pid/exe" ] && [ "$(digest "/proc/$pid/exe")" = "$expected" ]; then
+if [ -n "$pid" ] && [ -f "/proc/$pid/exe" ] && [ "$(digest "/proc/$pid/exe")" = "$expected" ] &&
+    tr '\000' '\n' <"/proc/$pid/cmdline" | grep -Fxq -- "$config"; then
     echo 'Проверенная сборка уже работает'
     exit 0
 fi
@@ -99,6 +100,10 @@ fi
 # that operation would change the working profile saved on this router.
 preview="$(/usr/sbin/owrt-remote render-client --preview | sha256sum | cut -d' ' -f1)"
 [ "$preview" = "$(digest "$config")" ] || fail 'Генератор Belt 3 изменил бы действующий JSON; нужна проверка оператора'
+if [ -n "$scratch" ]; then
+    # Never overwrite a file created concurrently, including a symlink.
+    ln "$scratch" "$dst" || fail 'Путь Xray уже занят'
+fi
 /etc/init.d/owrt-remote start || fail 'Ошибка procd'
 i=0
 while [ "$i" -lt 30 ]; do

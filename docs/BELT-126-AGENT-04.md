@@ -31,3 +31,100 @@ sh /root/recover_belt_xray.sh --start --fetch
 ```
 
 Скрипт загружает единственный ARM64 IPK версии 26.10.21 по HTTPS, сверяет подписанный каталог OpenWrt Remote, SHA256 пакета и SHA256 извлечённого Xray. SHA256 извлечённого ELF совпал с физически измеренным на PaxoBs. Перед обращением к procd скрипт также проверяет, что генерация профиля сохранит текущие байты JSON. Автоматический сетевой поиск версии при загрузке отсутствует.
+
+## Подготовка HUB и мобильного пилота
+
+Требуется HUB из проверенного коммита sequence 4. В production HUB sequence 2 отсутствуют HTTPS-маршруты одноразовых приглашений и подтверждения мобильной установки. Его штатный Fleet Updater продолжает обслуживать существующий каталог. Обновление одного HUB, активация подписанного каталога и физический пилот выполняются по отдельному разрешению владельца.
+
+В чистом checkout проверяемой ревизии задайте `REV`, `RUN` и `ID` из результатов CI. `CI_ZIP` — оригинальный ZIP кандидата amd64. `VERIFIED` и `SIGNED_RELEASE` — новые каталоги. Первую команду можно выполнить на машине без закрытого ключа. Вторую выполняет владелец ключа на доверенном подписывающем хосте.
+
+```sh
+python3 scripts/belt-release.py verify-candidate --run "$RUN" --revision "$REV" --artifact-id "$ID" --ci-zip "$CI_ZIP" --output "$VERIFIED"
+python3 scripts/belt-release.py sign --run "$RUN" --revision "$REV" --artifact-id "$ID" --ci-zip "$CI_ZIP" --key "$BELT_SIGNING_KEY" --output "$SIGNED_RELEASE"
+```
+
+Перенесите подписанный комплект на тестовый HUB. Сверьте его URL и подключённый state, текущий образ, работу Host Adapter, HOLD и доступность обоих каналов у контрольного роутера. Команда из checkout `REV` проверяет Compose, SQLite, реестр, подпись, образ и выполняет репетицию. Запишите напечатанный путь checkpoint.
+
+```sh
+sudo python3 tools/upgrade_belt_hub.py --revision "$REV" --release "$SIGNED_RELEASE"
+```
+
+Для закрытого пилота активируйте комплект владельцем state (UID/GID 23088) под той же блокировкой, что и штатное обновление каталога. Предполагается уже проверенный активный каталог 3, либо повторная активация того же каталога 4. После публичного выпуска обычное обнаружение выполняет `tools/fetch_belt_release.py --discover`.
+
+```sh
+PYTHONPATH=docker/hub python3 - "$HUB_STATE" "$SIGNED_RELEASE" "$REV" <<'PY'
+import fcntl, hashlib, os, shutil, sys, tempfile
+from pathlib import Path
+from belt_release import ASSETS, verify, verify_asset
+os.umask(0o077)
+state, source = map(Path, sys.argv[1:3])
+key = state / "belt-agent-public-key.pem"
+cache = state / "belt-release-cache"
+cache.mkdir(mode=0o700, exist_ok=True)
+pointer = state / "belt-release-current"
+with (cache / ".refresh.lock").open("a") as lock, tempfile.TemporaryDirectory(dir=cache) as tmp:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    slot = pointer.read_text().strip() if pointer.exists() else None
+    if slot not in (None, "3", "4"):
+        raise ValueError("unexpected active sequence")
+    prior = cache / ("belt-" + slot) if slot else state / "belt-release"
+    raw = (prior / "belt-release.json").read_bytes()
+    old = verify(raw, (prior / "belt-release.json.sig").read_bytes(), key)
+    if old["sequence"] not in (3, 4):
+        raise ValueError("unexpected signed baseline")
+    dest = cache / "belt-4"
+    stage = dest if dest.exists() else Path(tmp) / "verified"
+    if not stage.exists():
+        stage.mkdir(mode=0o700)
+        for name in ("belt-release.json", "belt-release.json.sig", *ASSETS):
+            shutil.copyfile(source / name, stage / name)
+    data = verify((stage / "belt-release.json").read_bytes(), (stage / "belt-release.json.sig").read_bytes(),
+                  key, minimum=old["sequence"], previous_digest=hashlib.sha256(raw).hexdigest())
+    if data["sequence"] != 4 or data["revision"] != sys.argv[3]:
+        raise ValueError("wrong signed release")
+    for name in ASSETS:
+        verify_asset(data, stage / name)
+    if stage != dest:
+        stage.rename(dest)
+    updated = Path(tmp) / "pointer"
+    updated.write_text("4\n")
+    os.replace(updated, pointer)
+PY
+```
+
+## Одна команда на телефоне
+
+В HTTPS-интерфейсе HUB войдите как Owner. Откройте **Обновить роутеры → Установить из локального SSH**, выберите ID карточки и нажмите **Выдать на 15 минут → Скопировать команду**. Вставьте всю строку в локальную SSH-сессию root с уже проверенным ключом хоста. Введите одноразовый код в скрытом приглашении. Строка команды привязана к SHA подписанного каталога. Код передаётся отдельно и действует для одного устройства. Выбор **Отозвать** отменяет приглашение. Окончательный результат доступен после отключения телефона.
+
+| Устройство | Подготовка карточки Owner | Что выполнить с телефона |
+| --- | --- | --- |
+| Исторический AX3000T-Shteinberg | Выберите существующий ID. Сверьте оба UUID в карточке и на устройстве. Для ранее разрешённого TCP подтвердите привязку к текущему адресу и этим UUID. | Вставьте скопированную команду при локальном доступе. Продолжайте после распознавания Migration и индивидуального heartbeat старого агента. |
+| Новый Netis N6 | Создайте отдельную карточку Netis, проверьте уникальные UUID и два свободных reverse-порта, запросите штатный preview WSS. | Вставьте команду этой карточки и её код. Проверьте Fresh и ABI mipsel_24kc. |
+| Новый Xiaomi AX3000T | Создайте собственную карточку Xiaomi и отдельно проверьте её WSS-профиль. | Вставьте команду Xiaomi и её код. Проверьте Fresh и ABI aarch64_cortex-a53. |
+| Следующий роутер | Используйте существующую карточку для Migration либо новую неиспользованную WSS-карточку для Fresh. | Скопируйте строку из этого же раздела и введите новый код. Установщик сверит состояние устройства и режим приглашения. |
+
+HOLD и недоступный Host Adapter блокируют подготовку новых серверных маршрутов. Требуется подтверждение уже действующего профиля для обоих каналов. Если исторический агент или его туннели недоступны, сохраните его UCI и ключи, восстановите прежний агент и доступ через локальную консоль/SSH, затем повторите Migration. Частичная установка, неподходящие версии OpenWrt или ABI останавливают процедуру. Сведения о точной версии Xray, ресурсах и защищённых файлах находятся в результате Fleet-аудита.
+
+Для свежей установки рассматриваются OpenWrt 23.05/24.10, ABI aarch64_cortex-a53 и mipsel_24kc. Перед загрузкой Xray требуется 80 МиБ доступной RAM и места в tmpfs для IPK и распаковки. Перед записью во Flash установщик измеряет фактический размер сжатого бинарника и проверяет резерв. Зависимости устанавливаются после отдельного подтверждения через opkg с проверкой подписей. При недоступности GitHub можно заранее передать по доверенному SSH подписанный каталогом IPK Xray 26.11.9 подходящего ABI в /root/.belt-mobile. Проверки подписи и контрольных сумм выполняются и при локальной доставке.
+
+```sh
+cat /root/.belt-mobile/result
+```
+
+Для локальной диагностики доступны /root/.belt-mobile/worker.log и штатный logread. При потере последнего ответа повторите ту же команду в пределах срока сессии. При незавершённом восстановлении используйте локальный доступ и штатную службу. Сохраните каталог транзакции под /root и резервную копию. Подтверждение установки включает новую сборку, индивидуальный heartbeat, профиль, LuCI, SSH и свежую синхронизацию журналов. До допуска устройства выполните две холодных загрузки согласно разделу «Приёмка».
+
+```sh
+/etc/init.d/owrt-remote-belt-recover start
+```
+
+Ручной откат завершённой установки запускается владельцем через локальный SSH из её подписанного каталога. Для Fresh будут удалены созданные комплектом компоненты, собранные им журналы перемещаются в резервную копию. При Migration сохраняется подтверждённый индивидуальный токен.
+
+```sh
+sh /root/.belt-mobile/bundle/install.sh rollback /root/.belt-mobile/bundle
+```
+
+Для отката контейнера используйте checkpoint именно этого запуска. Сохраните оба подписанных слота. Возвращение каталога или устройства к меньшему опубликованному sequence требует отдельного решения владельца с учётом anti-rollback.
+
+```sh
+sudo python3 tools/upgrade_belt_hub.py --rollback "$CHECKPOINT"
+```

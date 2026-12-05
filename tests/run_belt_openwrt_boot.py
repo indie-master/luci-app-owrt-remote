@@ -121,6 +121,26 @@ def device(tmp, version, arch, target):
         run("/bin/ash", "/belt", "restore")
         assert hashlib.sha256(binary.read_bytes()).hexdigest() == digest
         run("/tmp/owrt-xray/xray", "version")
+    if arch == "aarch64_cortex-a53":
+        # Reproduce the already-deployed sequence 3 offline rescue. Device
+        # and backup identities stay authoritative; do not start a service.
+        assert digest == "2cf594abb603c59a4bcf664bdf87b9638bf50a966578eba1e8143a547b8da179"
+        backup = root / "etc/owrt-remote/belt-fork-3-backup"
+        backup.mkdir()
+        (backup / "xray-binary.sha256").write_text(digest + "\n")
+        stamp = hashlib.sha256((backup / "xray-binary.sha256").read_bytes()).hexdigest()
+        (backup / "runtime.sha256").write_text(stamp + "  xray-binary.sha256\n")
+        version_dir = root / "usr/share/owrt-remote"
+        version_dir.mkdir(parents=True, exist_ok=True)
+        (version_dir / "belt-agent-build").write_text("3 990ed6897bdaf0c3208c37b746b048e16ff39f87\n")
+        (root / "etc/xray").mkdir(exist_ok=True)
+        (root / "etc/xray/owrt-remote-client.json").write_text('{"outbounds":[{"protocol":"freedom"}]}')
+        with (root / "etc/config/owrtremote").open("a") as f:
+            f.write(" option enabled '1'\n")
+        shutil.copyfile(ROOT / "tools/recover_belt_xray.sh", root / "rescue.sh")
+        binary.unlink()
+        run("/bin/ash", "/rescue.sh", "--check")
+        assert not binary.exists()
     print(f"PASS OpenWrt {version} {arch} Xray {digest} two empty tmpfs starts", flush=True)
 
 

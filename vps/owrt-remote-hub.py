@@ -16392,6 +16392,8 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
 <details id="mobileEnrollment" hidden><summary>Установить из локального SSH</summary>
 <label for="mobileRouter">ID карточки</label><input id="mobileRouter" autocapitalize="off" autocomplete="off">
 <button type="button" id="mobileInvite">Выдать на 15 минут</button> <button type="button" id="mobileRevoke">Отозвать</button>
+<textarea id="mobileCommand" aria-label="Команда установки" readonly hidden></textarea>
+<button type="button" id="mobileCopy" hidden>Скопировать команду</button>
 <pre id="mobileResult" aria-live="polite"></pre></details>
 <p class="hint">Пустой общий пароль означает вход по SSH-ключу. Режим «Свой пароль» требует пароль именно этого роутера. Режим «SSH-ключ» не использует общий пароль.</p><div id="routerSelection"></div></section>
 <div class="actions"><button id="audit" type="button" disabled hidden>Проверить готовность</button><button class="primary" id="start" type="submit" disabled>Обновить выбранные</button><button class="reboot" id="rebootAll" type="button" disabled>Перезапустить выбранные</button><button id="cancel" type="button" disabled>Остановить всё</button></div></form>
@@ -16508,12 +16510,20 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
   }
   function summary(){return !job?'Список роутеров обновлён':job.state==='running'?(job.cancel_requested?'Останавливаю очередь':rebooting()?'Перезапуск выполняется':'Обновление выполняется'):rebooting()?'Очередь перезапуска завершена':'Очередь завершена';}
   async function mobileInvite(revoke){
-    const out=document.getElementById('mobileResult');out.textContent='';
+    const out=document.getElementById('mobileResult'),command=document.getElementById('mobileCommand'),copy=document.getElementById('mobileCopy');
+    out.textContent='';command.value='';command.hidden=copy.hidden=true;
     try{
       const data=await api(revoke?'/revoke':'/invite',{router_id:document.getElementById('mobileRouter').value.trim()});
-      out.textContent=revoke?'Приглашение отозвано.':data.command+'\n\nКод для скрытого ввода на устройстве\n'+data.code;
+      if(revoke){out.textContent='Приглашение отозвано.';return;}
+      command.value=data.command;command.hidden=copy.hidden=false;
+      out.textContent='Код для скрытого ввода на устройстве\n'+data.code;
     } catch(error){out.textContent=error.message;}
   }
+  document.getElementById('mobileCopy').onclick=async()=>{
+    const command=document.getElementById('mobileCommand');
+    try{await navigator.clipboard.writeText(command.value);}
+    catch{command.focus();command.select();document.execCommand('copy');}
+  };
   document.getElementById('mobileInvite').onclick=()=>mobileInvite(false);
   document.getElementById('mobileRevoke').onclick=()=>mobileInvite(true);
   async function api(path,body){const controller=new AbortController(), timeout=setTimeout(()=>controller.abort(),15000);try{const response=await fetch(endpoint+path,{method:body?'POST':'GET',cache:'no-store',headers:body?{'Content-Type':'application/json','X-Router-Update-CSRF':csrf}:{},body:body?JSON.stringify(body):undefined,signal:controller.signal});if(response.status===401){window.location.replace('/login');throw new Error('Нужен вход в Hub');}const data=await response.json();if(!response.ok)throw new Error(data.error||'HTTP '+response.status);return data;}finally{clearTimeout(timeout);}}
