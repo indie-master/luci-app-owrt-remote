@@ -254,6 +254,50 @@ class BeltReleaseTests(unittest.TestCase):
         installed = fixture.action("install")
         self.assertEqual(installed.returncode, 0, installed.stderr)
 
+    def test_dead_installer_is_recovered_by_the_independent_watcher(self):
+        from tests import test_v126_router_patch as stock
+
+        fixture = stock.V126RouterPatchTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        key = fixture.device / "etc/owrt-remote/belt-agent-public-key.pem"
+        key.write_bytes(self.key.read_bytes())
+        stage = self.root / "watch-stage"
+        fixture.stage = stage
+        pipeline.builder.prepare_bundle(stage, 3, self.data["revision"])
+        for name in ("local.manifest", "router-update.manifest"):
+            pipeline.builder.sign(self.private, stage / name)
+        agent = fixture.device / "usr/sbin/owrt-remote"
+        old = agent.read_bytes()
+        installed = fixture.action("install")
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        backup = key.parent / "belt-fork-3-backup"
+        (backup / "complete").unlink()
+        (backup / "pending").touch()
+        marker = key.parent / "belt-pending-stage"
+        marker.write_text(str(stage) + "\n")
+        lock = fixture.device / "tmp/owrt-remote-panel-update/lock"
+        lock.mkdir()
+        helper = (stage / "recovery.sh").read_text().replace(
+            "/etc/owrt-remote/belt-pending-stage", str(marker)).replace(
+            "/tmp/owrt-remote-panel-update/lock", str(lock))
+        # Use the signed recovery installer in the same isolated router root.
+        with subprocess.Popen(["sleep", "60"]) as parent:
+            (lock / "pid").write_text(str(parent.pid) + "\n")
+            started = Path(f"/proc/{parent.pid}/stat").read_text().split()[21]
+            command = helper + '\nstart() { sh "$STAGE/install.sh" recover "$STAGE"; }\nwatch_installer "$@"'
+            with subprocess.Popen(["sh", "-ec", command, "watch", str(parent.pid), str(stage), started],
+                                  env={**fixture.env, "STAGE": str(stage)}, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as watcher:
+                parent.kill()
+                parent.wait()
+                _, error = watcher.communicate(timeout=20)
+                self.assertEqual(watcher.returncode, 0, error)
+        self.assertEqual(agent.read_bytes(), old)
+        self.assertFalse((backup / "pending").exists())
+        self.assertFalse(lock.exists())
+        self.assertEqual(fixture.action("install").returncode, 0)
+
     @unittest.skipUnless(os.environ.get("BELT_AGENT_TEST_UCI"), "requires the OpenWrt UCI CLI")
     def test_runtime_rollback_commits_scoped_token_into_restored_uci(self):
         config, xray, backup = self.root / "etc/config", self.root / "etc/xray", self.root / "backup"

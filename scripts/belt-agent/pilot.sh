@@ -221,8 +221,14 @@ pilot_logs_state() {
 }
 
 pilot_stop_logs() {
+    local attempt=0
     if [ -x /etc/init.d/owrt-remote-logs ] && /etc/init.d/owrt-remote-logs running; then
         /etc/init.d/owrt-remote-logs stop || return 1
+        while /etc/init.d/owrt-remote-logs running; do
+            [ "$attempt" -lt 10 ] || return 1
+            sleep 1
+            attempt=$((attempt + 1))
+        done
     fi
 }
 
@@ -258,7 +264,7 @@ pilot_verify_restored_service() {
             if [ "$(printf '%s' "$state" | jsonfilter -e '@["owrt-remote"].instances.heartbeat.running')" = true ] &&
                 [ "$(digest "$proc/exe")" = "$(cat "$backup/xray-binary.sha256")" ] &&
                 tr '\000' '\n' <"$proc/cmdline" | grep -Fxq -- "$path"; then
-                cmp -s "$backup/client.json" "$path"
+                [ "$(digest "$backup/client.json")" = "$(digest "$path")" ]
                 return $?
             fi ;;
         esac

@@ -253,6 +253,10 @@ def install_source(sequence=None, version=126):
     snapshot = source[begin:end].replace('"$backup', '"$scratch')
     source = source[:begin] + '            scratch="$(mktemp -d "$backup.tmp.XXXXXX")"\n' + snapshot + (
         '            sync\n            mv "$scratch" "$backup"\n') + source[end:]
+    source = replace(source, 'restore() {\n', """restore() {
+    was_running="$(cat "$backup/running")" || return 1
+    case "$was_running" in 0|1) ;; *) return 1 ;; esac
+""")
     hooks = pilot_helpers() + (ASSETS / "pilot.sh").read_text()
     source = replace(source, 'if [ -f "$backup/pending" ];then', hooks + '''
 if [ -f "$backup/pending" ];then
