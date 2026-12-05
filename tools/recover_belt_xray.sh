@@ -1,11 +1,11 @@
 #!/bin/sh
 # One-time, local rescue for the physically identified Belt-3 ARM64 executable.
-# Read-only unless --start is supplied. Never downloads or installs a service.
+# --check validates in temporary files. --fetch explicitly requests the pinned IPK.
 set -eu
 umask 077
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 mode=${1:---check}
-case "$mode" in --check|--start) ;; *) fail 'Использование: sh recover_belt_xray.sh [--check|--start] [локальная копия Xray или .gz]' ;; esac
+case "$mode" in --check|--start) ;; *) fail 'Использование: sh recover_belt_xray.sh [--check|--start] [локальная копия Xray, .gz или --fetch]' ;; esac
 [ "$#" -le 2 ] || exit 2
 expected=2cf594abb603c59a4bcf664bdf87b9638bf50a966578eba1e8143a547b8da179
 dir=/tmp/owrt-xray

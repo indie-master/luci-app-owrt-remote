@@ -130,6 +130,23 @@ install_xray_tmp_locked() {{ exit 95; }}
         self.call("belt_boot_prepare seal")
         self.assertEqual(earlier.read_bytes(), b"previous")
 
+    def test_unchanged_historical_json_is_used_at_cold_start(self):
+        # Keep the actual UCI config and the historical JSON byte-for-byte.
+        cfg = self.flash / "owrtremote"
+        (self.flash / "config").mkdir()
+        (self.flash / "config/owrtremote").symlink_to(cfg)
+        hashes = " ".join(hashlib.sha256(p.read_bytes()).hexdigest() for p in (cfg, self.config))
+        self.base += "\nbelt_profile_value() { echo tls; }\n"
+        self.call("belt_boot_prepare seal && belt_boot_profile remember " + hashes)
+        self.cold()
+        self.assertIn(str(self.config), self.call("belt_boot_ready restore && belt_boot_profile current").stdout)
+        self.assertEqual(self.config.read_bytes(), self.snap[self.config])
+        self.config.write_bytes(self.snap[self.config] + b"\n")
+        self.call("belt_boot_profile current", ok=False)
+        self.config.write_bytes(self.snap[self.config])
+        cfg.write_bytes(self.snap[cfg] + b" option vps_host 'changed.test'\n")
+        self.call("belt_boot_profile current", ok=False)
+
     def test_managed_wait_manual_stop_and_late_dns(self):
         self.call("belt_boot_prepare seal")
         self.cold()

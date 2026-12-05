@@ -1,0 +1,123 @@
+"""Private TLS HUB and Xray listeners for the network-isolated mobile test."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import secrets
+import select
+import socket
+import socketserver
+import ssl
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, "/src/docker/hub")
+sys.path.insert(0, "/src/vps")
+import belt_fleet_update as fleet
+import belt_mobile
+import belt_release
+import belt_token_bridge as bridge
+
+FX = Path("/lab")
+STATE = Path(os.environ["OWRT_REMOTE_STATE_DIR"])
+URL = "https://127.0.0.1:18446"
+
+
+def load(name, file):
+    spec = importlib.util.spec_from_file_location(name, file)
+    obj = importlib.util.module_from_spec(spec)
+    sys.modules[name] = obj
+    spec.loader.exec_module(obj)
+    return obj
+
+
+def serve(server):
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
+def main():
+    hub = load("mobile_test_hub", "/src/vps/owrt-remote-hub.py")
+    old = load("mobile_legacy_hub", FX / "legacy.py")
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Luci(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"mobile reverse LuCI fixture")
+
+    class Banner(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.request.sendall(b"SSH-2.0-OpenWrt-mobile-fixture\r\n")
+
+    serve(ThreadingHTTPServer(("127.0.0.1", 18081), Luci))
+    if os.environ.get("BELT_LAB_NO_REVERSE") != "1":
+        serve(socketserver.ThreadingTCPServer(("127.0.0.1", 19081), Banner))
+    test_pin = belt_release.fingerprint(STATE / "belt-agent-public-key.pem")
+    belt_mobile.KEY_FINGERPRINT = test_pin
+    fleet.verify = lambda *a, **k: belt_release.verify(*a, expected_key=test_pin, **k)
+    app = hub.App(STATE / "hub.db", "isolated-session", "", URL)
+    app.belt_legacy_token = secrets.token_hex(32)
+    with app.conn() as db:
+        app.agent_token = bridge.initialize(db, STATE, app.belt_legacy_token)
+        db.commit()
+        hub.upsert_router(db, dict(id="lab", name="lab", entry_port=18080, ssh_entry_port=19080,
+                                   vps_host="127.0.0.1", admin_host="127.0.0.1", admin_port=18081,
+                                   ssh_host="127.0.0.1", ssh_port=19081, vps_transport="ws", vless_port=18446,
+                                   transport_security="tls"))
+        db.execute("update routers set heartbeat_requires_identity=1, vps_transport='ws', transport_security='tls',vless_port=18446 where id='lab'")
+        row = dict(hub.get_active_router(db, "lab"))
+    config = old.make_server_xray_config([row], listen_host="127.0.0.1", listen_port=18443)
+    wss, = [v for v in config["inbounds"] if v["tag"] == "owrt-remote-wss"]
+    wss["port"] = 18444
+    (STATE / "xray.json").write_text(json.dumps(config))
+    proc = subprocess.Popen([FX / "xray", "run", "-config", STATE / "xray.json"])
+    def current(operation):
+        assert operation == "xray.current" and proc.poll() is None
+        return {"config": config}
+    import belt_runtime
+    belt_mobile.adapter = belt_runtime.adapter = current
+    class Handler(hub.Handler):
+        def do_GET(self):
+            if self.path != "/owrt-ws/":
+                return super().do_GET()
+            with socket.create_connection(("127.0.0.1", 18444)) as backend:
+                backend.sendall((self.requestline + "\r\n").encode() + self.headers.as_bytes().replace(b"\n", b"\r\n"))
+                while True:
+                    readable, _, _ = select.select([self.connection, backend], [], [], 5)
+                    for sock in readable:
+                        data = sock.recv(65536)
+                        if not data:
+                            return
+                        (backend if sock is self.connection else self.connection).sendall(data)
+
+    server = hub.HubHTTPServer(("127.0.0.1", 18446), Handler)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(FX / "cert.pem", FX / "tls.key")
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    server.app = app
+    serve(server)
+    # Use the same Owner-authorized creation method; request transport, stage,
+    # heartbeat, logs and trial proofs take the real HTTPS routes thereafter.
+    with app.conn() as db:
+        code = belt_mobile.issue(db, row, "fresh", fleet.offer(STATE))
+    (Path("/tmp") / "invitation").write_text(code)
+    (Path("/tmp") / "command").write_text(belt_mobile.command(STATE, URL))
+    while proc.poll() is None:
+        time.sleep(2)
+    raise RuntimeError("fixture Xray server exited")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["proof"]:
+        with sqlite3.connect(STATE / "hub.db") as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute("select * from routers where id='lab'").fetchone()
+            status = json.loads(row["status_json"])
+            assert row["last_seen"] > int(sys.argv[2]) and status.get("belt_applied_profile", {}).get("sha256")
+            assert fleet.reverse_ready(row)
+    else:
+        main()

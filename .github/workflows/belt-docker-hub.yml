@@ -52,7 +52,7 @@ jobs:
       contents: read
       actions: read
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
+    timeout-minutes: 28
     env:
       BELT_SOURCE: 7ff2cf43e2b400f1858d33a497110e2e161b4294
       BRIDGE_SOURCE: daca8a5d35b7dbaf9959a379d19ed986aa942cc2
@@ -182,6 +182,14 @@ jobs:
             tests.test_vps_host_heartbeat tests.test_xray_control tests.test_host_policy
           tests/run_belt_token_rollover.sh belt-bridge:ci owrt-v126-ci:"$(git rev-parse HEAD)" \
             "$RUNNER_TEMP/uci/uci" "$RUNNER_TEMP/busybox" belt-baseline:ci
+
+      - name: Run signed mobile Fresh Install and power-loss recovery on OpenWrt
+        env:
+          BELT_AGENT_TEST_XRAY: ${{ runner.temp }}/cold-xray
+        run: |
+          image="owrt-v126-ci:$(git rev-parse HEAD)"
+          python3 tests/run_belt_mobile_lab.py "$image" --interrupt
+          python3 tests/run_belt_mobile_lab.py "$image"
 
       - name: Prepare unsigned candidate from the tested image and source
         run: python3 scripts/belt-release.py stage --image "owrt-v126-ci:$(git rev-parse HEAD)" --output "$RUNNER_TEMP/belt-candidate"

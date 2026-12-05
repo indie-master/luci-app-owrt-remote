@@ -1,0 +1,222 @@
+"""Drive the Owner-issued command in an isolated real OpenWrt/procd container."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import pty
+import runpy
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from contextlib import ExitStack
+
+ROOT = Path(__file__).resolve().parents[1]
+ROUTER = "openwrt/rootfs@sha256:46c12e45e9071aa5afb23ee0a1cda75e6a34f49eb0cf4f6fd171c6be2ce0162f"
+IPK = "openwrt-xray_26.11.9-1_x86_64.ipk"
+REV = "4" * 40
+
+
+def run(*args, **kw):
+    return subprocess.check_output(args, **kw).decode().strip()
+
+
+def prep(root):
+    release = runpy.run_path(str(ROOT / "scripts/belt-release.py"))
+    b = release["builder"]
+    key = root / "lab.key"
+    run("openssl", "genpkey", "-algorithm", "Ed25519", "-out", key)
+    state = root / "state"
+    state.mkdir()
+    public = state / "belt-agent-public-key.pem"
+    run("openssl", "pkey", "-in", key, "-pubout", "-out", public)
+    pin = release["fingerprint"](public)
+    stage = root / "agent"
+    b.prepare_bundle(stage, 4, REV)
+    # The disposable native lab uses its own key and x86_64 OpenWrt image.
+    # Docker's persistent root is overlay-on-overlay. Substitute only that
+    # storage classification; the production mount and ABI gates stay intact.
+    for path in stage.rglob("*"):
+        if path.is_file() and not path.name.endswith(".sig"):
+            raw = path.read_bytes().replace(release["KEY_FINGERPRINT"].encode(), pin.encode())
+            raw = raw.replace(b"aarch64_cortex-a53|mipsel_24kc)", b"aarch64_cortex-a53|mipsel_24kc|x86_64)")
+            if path.name == "owrt-remote" and path.parent.name == "sbin":
+                # The custom Xray core ships its own public CA roots. Add
+                # only this lab's CA to each WSS outbound; still verify SAN.
+                marker = br'\"allowInsecure\": false, \"alpn\"'
+                assert marker in raw
+                raw = raw.replace(marker, br'\"certificates\":[{\"certificateFile\":\"/lab/cert.pem\",\"usage\":\"verify\"}], ' + marker)
+                raw = raw.replace(b"belt_pin=/etc/", b"xray_cache_dir() { echo /etc/owrt-remote/xray-cache; }\nbelt_pin=/etc/")
+            path.write_bytes(raw)
+    for name in ("router-update.manifest", "local.manifest"):
+        path = stage / name
+        lines = []
+        for line in path.read_text().splitlines():
+            if len(line.split()[0]) == 64:
+                pieces = line.split()
+                file = (stage / "files" if name.startswith("router-") else stage) / pieces[-1]
+                line = hashlib.sha256(file.read_bytes()).hexdigest() + line[64:]
+            lines.append(line)
+        path.write_text("\n".join(lines) + "\n")
+        b.sign(key, path)
+    b.sign(key, stage / "mobile.sh")
+    release_dir = state / "belt-release"
+    release_dir.mkdir()
+    package = release_dir / "belt-agent.tar.gz"
+    release["archive"](stage, package)
+    meta = json.loads((ROOT / "deploy/belt/release-input.json").read_text())
+    meta.update(schema=1, sequence=4, revision=REV, docker_image_id="sha256:" + "1" * 64,
+                compatibility=release["COMPATIBILITY"], assets={n: {"size": 1, "sha256": "1" * 64} for n in release["ASSETS"]})
+    meta["assets"][package.name] = release["file_info"](package)
+    catalog = release_dir / "belt-release.json"
+    catalog.write_text(json.dumps(meta))
+    b.sign(key, catalog)
+    run("openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-keyout", root / "tls.key", "-out", root / "cert.pem",
+        "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost", "-days", "1", stderr=subprocess.DEVNULL)
+    (root / "legacy.py").write_bytes(subprocess.check_output(["git", "show", "7ff2cf43e2b400f1858d33a497110e2e161b4294:vps/owrt-remote-hub.py"], cwd=ROOT))
+    archive = root / IPK
+    if os.environ.get("BELT_TEST_NATIVE_IPK"):
+        shutil.copyfile(os.environ["BELT_TEST_NATIVE_IPK"], archive)
+    else:
+        with urllib.request.urlopen("https://github.com/yichya/openwrt-xray/releases/download/v26.11.9/" + IPK, timeout=60) as response:
+            archive.write_bytes(response.read(33554433))
+    assert hashlib.sha256(archive.read_bytes()).hexdigest() == "3ec12c6ca05b4abfecc9fb23dd2f3ed29bbfbf5a6507e9843cc7af6000d2b999"
+    shutil.copy2(os.environ["BELT_AGENT_TEST_XRAY"], root / "xray")
+
+
+def lab(image, interrupted=False):
+    with ExitStack() as stack:
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="belt-mobile-lab.")))
+        prep(root)
+        mounts = ["--env", "https_proxy=", "--env", "http_proxy=", "--env", "HTTP_PROXY=", "--env", "HTTPS_PROXY=", "-v", f"{root}:/lab:ro", "-v", f"{ROOT}:/src:ro"]
+        helper = run("docker", "run", "-d", "--network", "none", "--user", "0:0", *mounts,
+                     "--env", "BELT_LAB_NO_REVERSE=" + str(int(interrupted)),
+                     "--entrypoint", "sh", image, "-c", "cp -a /lab/state /tmp/state && OWRT_REMOTE_STATE_DIR=/tmp/state exec python /src/tests/belt_mobile_lab_hub.py")
+        stack.callback(subprocess.run, ["docker", "rm", "-f", helper], stdout=subprocess.DEVNULL)
+        # Copy isolated native TLS tools plus dynamic dependencies; the router
+        # itself runs the firmware's uci, ubus, procd, rc.common and BusyBox.
+        run("docker", "exec", helper, "sh", "-ec", """
+            mkdir -p /tmp/toolbox
+            for tool in /usr/bin/openssl /usr/bin/curl; do
+                cp -L "$tool" /tmp/toolbox
+                ldd "$tool" | awk '/=> \\//{print $3} /^\\s*\\/.*ld-linux/{print $1}' |
+                    xargs -r -I '{}' cp -L '{}' /tmp/toolbox/
+            done
+            cp -L /lib64/ld-linux-x86-64.so.2 /tmp/toolbox/
+        """)
+        run("docker", "cp", helper + ":/tmp/toolbox", str(root / "toolbox"))
+        router = run("docker", "run", "-d", "--network", f"container:{helper}", *mounts,
+                     "--tmpfs", "/tmp:rw,exec,size=256m,mode=1777", "--entrypoint", "/bin/ash", ROUTER, "-ec", """
+            unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+            mkdir -p /var/run/ubus /var/lock /root/.belt-mobile
+            for tool in openssl curl; do
+                rm -f /usr/bin/$tool
+                printf '#!/bin/sh\nexport CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\nexec /lab/toolbox/ld-linux-x86-64.so.2 --library-path /lab/toolbox /lab/toolbox/%s "$@"\n' "$tool" >"/usr/bin/$tool"
+                chmod 755 "/usr/bin/$tool"
+            done
+            cat /lab/cert.pem >>/etc/ssl/certs/ca-certificates.crt
+            cp /lab/*.ipk /root/.belt-mobile/
+            /sbin/ubusd &
+            /sbin/procd -S &
+            for i in $(seq 1 20); do ubus list service | grep -q service && break; sleep 1; done
+            /etc/init.d/log start
+            logger -t belt-mobile-lab "OpenWrt cold start"
+            [ ! -x /etc/rc.d/S96owrt-remote-belt-recover ] || /etc/rc.d/S96owrt-remote-belt-recover start
+            [ ! -x /etc/rc.d/S98owrt-remote-logs ] || /etc/rc.d/S98owrt-remote-logs start
+            [ ! -x /etc/rc.d/S99owrt-remote ] || /etc/rc.d/S99owrt-remote start
+            touch /tmp/lab-ready
+            exec sleep 3600
+        """)
+        stack.callback(subprocess.run, ["docker", "rm", "-f", router], stdout=subprocess.DEVNULL)
+        def router_cmd(script):
+            return run("docker", "exec", router, "/bin/ash", "-ec", script)
+        try:
+            for _ in range(35):
+                if subprocess.run(["docker", "exec", router, "test", "-f", "/tmp/lab-ready"], capture_output=True).returncode == 0:
+                    break
+                time.sleep(1)
+            protected = "for f in /etc/config/network /etc/config/firewall /etc/config/podkop; do if [ -f $f ]; then sha256sum $f; else echo absent-$f; fi; done"
+            original = router_cmd(protected)
+            cmd = "unset https_proxy http_proxy HTTPS_PROXY HTTP_PROXY; " + run("docker", "exec", helper, "cat", "/tmp/command")
+            code = run("docker", "exec", helper, "cat", "/tmp/invitation")
+            master, slave = pty.openpty()
+            try:
+                proc = subprocess.Popen(["docker", "exec", "-it", router, "ash", "-c", cmd], stdin=slave, stdout=slave, stderr=slave)
+                out = b""
+                sent = False
+                deadline = time.monotonic() + 85
+                while proc.poll() is None and time.monotonic() < deadline:
+                    if select.select([master], [], [], .25)[0]:
+                        out += os.read(master, 8192)
+                        if not sent and 'код Owner'.encode() in out:
+                            os.write(master, (code + "\n").encode())
+                            sent = True
+                if proc.poll() is None:
+                    proc.kill()
+                if proc.wait() or not sent:
+                    raise RuntimeError("bootstrap failed: " + out.decode(errors="replace").replace(code, "[redacted]")[-1800:])
+            finally:
+                os.close(master)
+                os.close(slave)
+            # Original PTY is closed while the transaction is running.
+            if interrupted:
+                # Cut power mid-trial while the SSH channel fixture is offline.
+                for _ in range(100):
+                    if router_cmd("if [ -f /tmp/owrt-remote-panel-update/lock/belt-awaiting ]; then echo trial; fi") == "trial":
+                        break
+                    time.sleep(1)
+                else:
+                    raise RuntimeError("interruption test never reached a running trial")
+                run("docker", "kill", router)
+                run("docker", "start", router)
+                backup = "/etc/owrt-remote/belt-fork-4-backup"
+                for _ in range(60):
+                    if router_cmd(f"if [ -f {backup}/fresh-restored ] && [ ! -e /etc/owrt-remote/belt-pending-stage ] && [ ! -e /usr/sbin/owrt-remote ]; then echo restored; fi") == "restored":
+                        break
+                    time.sleep(1)
+                else:
+                    raise RuntimeError("early recovery did not restore fresh device")
+                router_cmd("test ! -e /etc/config/owrtremote && test ! -e /tmp/owrt-xray/xray && test ! -e /etc/owrt-remote/belt-agent-public-key.pem && test ! -e /etc/rc.d/S99owrt-remote")
+                assert original == router_cmd(protected)
+                print("PASS fresh trial interrupted with tmpfs loss; early boot restored absent files and protected configuration", flush=True)
+                return
+            for _ in range(150):
+                result = router_cmd("cat /root/.belt-mobile/result")
+                if result.startswith("PASS"):
+                    break
+                if result.startswith("HOLD"):
+                    raise RuntimeError(result)
+                time.sleep(2)
+            else:
+                raise RuntimeError("no post-install acceptance")
+            raw = router_cmd("sha256sum /tmp/owrt-xray/xray /etc/config/owrtremote /etc/xray/owrt-remote-client.json")
+            for _ in range(2):
+                router_cmd("touch /tmp/cold-marker")
+                before = int(time.time())
+                run("docker", "restart", router)
+                for _ in range(90):
+                    runtime = subprocess.run(["docker", "exec", router, "owrt-remote", "belt-boot-check"], capture_output=True)
+                    proof = subprocess.run(["docker", "exec", helper, "env", "OWRT_REMOTE_STATE_DIR=/tmp/state", "python", "/src/tests/belt_mobile_lab_hub.py", "proof", str(before)], capture_output=True) if runtime.returncode == 0 else None
+                    if proof and proof.returncode == 0:
+                        break
+                    time.sleep(1)
+                else:
+                    raise RuntimeError("cold-boot procd identity, heartbeat or reverse channels not restored")
+                router_cmd("test ! -e /tmp/cold-marker")
+                assert raw == router_cmd("sha256sum /tmp/owrt-xray/xray /etc/config/owrtremote /etc/xray/owrt-remote-client.json")
+                assert original == router_cmd(protected)
+            print("PASS mobile fresh, detached install, signed confirmation, logs and cold boot", flush=True)
+        except Exception:
+            subprocess.run(["docker", "exec", router, "ash", "-c",
+                "unset https_proxy http_proxy; wget -O /dev/null https://127.0.0.1:18446/health; curl -sS https://127.0.0.1:18446/health; ubus list service"])
+            subprocess.run(["docker", "logs", "--tail", "18", helper])
+            subprocess.run(["docker", "logs", "--tail", "15", router])
+            subprocess.run(["docker", "exec", router, "tail", "-30", "/root/.belt-mobile/worker.log"])
+            raise
+
+
+if __name__ == "__main__":
+    lab(sys.argv[1], "--interrupt" in sys.argv[2:])

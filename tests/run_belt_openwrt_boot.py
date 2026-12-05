@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,13 +17,17 @@ KEYRING = "fbae29d730f81c892f52e0ff00fe867444aeeae6"
 
 
 def get(url):
-    for attempt in range(3):
+    mirrors = [url]
+    if url.startswith("https://downloads.openwrt.org/releases/"):
+        mirrors.append(url.replace("downloads.openwrt.org", "archive.openwrt.org", 1))
+    for attempt in range(5):
         try:
-            with urllib.request.urlopen(url, timeout=35) as response:
+            with urllib.request.urlopen(mirrors[attempt % len(mirrors)], timeout=45) as response:
                 return response.read(64 * 1024**2)
         except OSError:
-            if attempt == 2:
+            if attempt == 4:
                 raise
+            time.sleep(2 ** attempt)
 
 
 def git_tree(repo, sha, dest):

@@ -74,8 +74,8 @@ openssl pkey -pubin -in "$tmp/key" -outform DER -out "$tmp/der"
 echo '07ae393c94175269659562909b80c4a942ea29e207c948f6e15eeb8458bec506  der' | (cd "$tmp" && sha256sum -c -) || die 'Недоверенный ключ Belt'
 curl -q --proto '=https' --silent --fail --connect-timeout 5 --max-time 12 --max-filesize 24576 \
     -o "$tmp/proof" "$hub/api/belt-release/catalog"
-jsonfilter -i "$tmp/proof" -e '@.catalog' | base64 -d >"$tmp/catalog"
-jsonfilter -i "$tmp/proof" -e '@.signature' | base64 -d >"$tmp/signature"
+jsonfilter -i "$tmp/proof" -e '@.catalog' | openssl base64 -d -A >"$tmp/catalog"
+jsonfilter -i "$tmp/proof" -e '@.signature' | openssl base64 -d -A >"$tmp/signature"
 openssl pkeyutl -verify -pubin -inkey "$tmp/key" -rawin -in "$tmp/catalog" -sigfile "$tmp/signature" >/dev/null ||
     die 'Ошибка подписи каталога'
 [ "$(jsonfilter -i "$tmp/catalog" -e '@.schema')" = 1 ] &&
@@ -114,9 +114,15 @@ if [ -e "$trust" ]; then
     [ ! -L "$trust" ] && cmp -s "$tmp/key" "$trust" || die 'На устройстве сохранён другой ключ'
 fi
 if [ -f /usr/share/owrt-remote/belt-agent-build ] &&
-    [ "$(cat /usr/share/owrt-remote/belt-agent-build)" = "$SEQ $REV" ] && [ -f "$root/complete" ]; then
+    [ "$(cat /usr/share/owrt-remote/belt-agent-build)" = "$SEQ $REV" ]; then
     sh /usr/sbin/owrt-remote belt-boot-check || die 'Проверьте загрузочную копию работающей сборки'
-    cat "$root/result"; exit 0
+    if [ -f "$root/complete" ]; then cat "$root/result"; exit 0; fi
+    if [ -s "$root/request" ] && [ -f "/etc/owrt-remote/belt-fork-$SEQ-backup/complete" ]; then
+        [ "$(cat "$root/hub")" = "$hub" ] || die 'Адрес HUB изменился'
+        setsid sh "$stage/mobile-worker.sh" finish </dev/null >"$root/worker.log" 2>&1 8>&8 &
+        echo 'Возобновлена проверка установленной сборки. Статус: cat /root/.belt-mobile/result'
+        exit 0
+    fi
 fi
 printf '%s\n' "$hub" >"$root/hub"
 if [ ! -s "$root/session" ]; then
@@ -127,12 +133,9 @@ common="\"build\":\"$SEQ $REV\",\"session\":\"$session\""
 printf '{%s}' "$common" >"$root/request"
 if ! request resume "$root/request" "$tmp/offer" 2>/dev/null; then
     printf 'Введите одноразовый код Owner: ' >/dev/tty
-    tty_state="$(stty -g </dev/tty)"
-    trap 'stty "$tty_state" </dev/tty; exit 1' HUP TERM INT
-    stty -echo </dev/tty
-    IFS= read -r code </dev/tty || code=''
-    stty "$tty_state" </dev/tty
-    trap 'exit 1' HUP TERM INT
+    # OpenWrt /bin/sh is BusyBox ash. Its silent read restores terminal
+    # flags itself, including on interruption, without a coreutils-stty package.
+    IFS= read -rs code </dev/tty || code=''
     printf '\n' >/dev/tty
     case "$code" in *[!0-9a-f]*|'') die 'Неверный формат кода' ;; esac
     [ "${#code}" = 64 ] || die 'Неверная длина кода'

@@ -156,3 +156,36 @@ belt_boot_ready() (
     fi
     [ "$(xray_bin_path)" = "$path" ] && [ "$(xray_digest "$path")" = "$sha" ]
 )
+
+# Reuse historical JSON byte-for-byte when the transaction's validated UCI
+# and JSON are still active. Re-evaluate the selected WAN and resolved address
+# on every WAN Direct start. An authorized host/interface change uses the
+# normal generator. This witness contains no credentials.
+belt_boot_profile() (
+    config="$(uci_get xray_config /etc/xray/owrt-remote-client.json)"
+    witness="$belt_pin.profile"
+    uci_sha="$(xray_digest /etc/config/owrtremote)" && json_sha="$(xray_digest "$config")" || return 1
+    if [ "$1" = remember ]; then
+        [ "$uci_sha" = "$2" ] && [ "$json_sha" = "$3" ] || return 1
+        umask 077
+        temp="$(mktemp "$witness.XXXXXX")" || return 1
+        trap 'rm -f "$temp"' EXIT
+        printf '%s %s\n' "$uci_sha" "$json_sha" >"$temp" && sync && mv -f "$temp" "$witness" && sync
+        return
+    fi
+    [ ! -L "$witness" ] && [ -f "$witness" ] && [ "$(cat "$witness")" = "$uci_sha $json_sha" ] &&
+        [ -z "$(uci -q changes owrtremote)" ] || return 1
+    if [ "$(belt_profile_value "$config" vps-interconn streamSettings.security)" = none ]; then
+        belt_tcp_enrolled || return 1
+    fi
+    if truthy "$(uci_get wan_direct 0)"; then
+        wan_prepare >&2 || return 1
+        address="$(wan_resolve_host "$(uci_get vps_host '')")" && device="$(wan_device)" || return 1
+        [ -n "$address" ] && [ -n "$device" ] || return 1
+        for tag in vps-interconn vps-ssh-interconn; do
+            [ "$(belt_profile_value "$config" "$tag" settings.address)" = "$address" ] &&
+                [ "$(belt_profile_value "$config" "$tag" streamSettings.sockopt.interface)" = "$device" ] || return 1
+        done
+    fi
+    validate_xray_config "$config" && printf '%s' "$config"
+)

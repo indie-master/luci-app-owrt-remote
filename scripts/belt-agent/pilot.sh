@@ -307,6 +307,7 @@ pilot_restore_logs() {
 pilot_backup() {
     local link
     sh "$stage/files/usr/sbin/owrt-remote" belt-boot-seal || die 'no independently recoverable Xray; update stopped'
+    sh "$stage/files/usr/sbin/owrt-remote" belt-boot-remember "$uci_sha" "$json_sha" || die 'boot profile checkpoint failed'
     pilot_logs_state
     printf '%s\n' "$log_running" >"$backup/log-running"
     if [ -x "$log_service" ]; then echo 0; else echo 1; fi >"$backup/log-new"

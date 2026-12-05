@@ -15,32 +15,40 @@ post() {
 failed() {
     rc=$?
     [ "$rc" = 0 ] || {
-        post abort "$root/request" || true
+        # A committed installation can lose the final HTTPS response. Keep
+        # its scoped session for finish. A pending rollback keeps its lock.
+        if [ "$step" != 'приёмка после установки' ] && [ ! -e /etc/owrt-remote/belt-pending-stage ]; then
+            post abort "$root/request" || true
+        fi
         result "HOLD. Этап: $step. Проверьте /root/.belt-mobile/worker.log и состояние локального восстановления."
     }
     exit "$rc"
 }
+install_trial() {
+    step=preflight
+    if [ "$mode" = fresh ]; then
+        step='подготовка чистого OpenWrt'
+        sh files/usr/sbin/owrt-remote belt-fresh-stage "$stage"
+    fi
+    sh install.sh check "$stage" >"$root/check"
+    profile="$(sed -n 's/^BELT_PROFILE=\([a-f0-9]\{64\}\) .*/\1/p' "$root/check")"
+    [ "${#profile}" = 64 ]
+    sed "s/}$/,\"profile\":\"$profile\"}/" "$root/request" >"$root/begin"
+    step='подтверждение исходного состояния'
+    i=0
+    until post begin "$root/begin"; do
+        i=$((i + 1)); [ "$i" -lt 8 ] || exit 1
+        sleep 3
+    done
+    BELT_EXPECTED_BASELINE="$(sed -n 's/^BELT_BASELINE=\([a-f0-9]\{64\}\)$/\1/p' "$root/check")"
+    [ "${#BELT_EXPECTED_BASELINE}" = 64 ] && export BELT_EXPECTED_BASELINE || exit 1
+    step='пробная установка'
+    result 'Идёт пробная установка. Ожидание heartbeat, LuCI и SSH.'
+    sh install.sh install "$stage"
+}
 step=preflight
 trap failed EXIT
-if [ "$mode" = fresh ]; then
-    step='подготовка чистого OpenWrt'
-    sh files/usr/sbin/owrt-remote belt-fresh-stage "$stage"
-fi
-sh install.sh check "$stage" >"$root/check"
-profile="$(sed -n 's/^BELT_PROFILE=\([a-f0-9]\{64\}\) .*/\1/p' "$root/check")"
-[ "${#profile}" = 64 ]
-sed "s/}$/,\"profile\":\"$profile\"}/" "$root/request" >"$root/begin"
-step='подтверждение исходного состояния'
-i=0
-until post begin "$root/begin"; do
-    i=$((i + 1)); [ "$i" -lt 8 ] || exit 1
-    sleep 3
-done
-BELT_EXPECTED_BASELINE="$(sed -n 's/^BELT_BASELINE=\([a-f0-9]\{64\}\)$/\1/p' "$root/check")"
-[ "${#BELT_EXPECTED_BASELINE}" = 64 ] && export BELT_EXPECTED_BASELINE || exit 1
-step='пробная установка'
-result 'Идёт пробная установка. Ожидание heartbeat, LuCI и SSH.'
-sh install.sh install "$stage"
+if [ "${1:-}" != finish ]; then install_trial; fi
 step='приёмка после установки'
 i=0
 while [ "$i" -lt 15 ]; do

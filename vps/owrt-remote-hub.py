@@ -4620,8 +4620,14 @@ def xray_control_enqueue(conn, router_id, action, request_id, parameters=None):
         if previous['router_id'] != router_id or previous['action'] != action or json.loads(previous['parameters']) != parameters:
             raise ValueError('Этот идентификатор уже использован другой командой.')
         return
-    if DOCKER_RUNTIME and conn.execute('select 1 from belt_agent_trials where router_id=?', (router_id,)).fetchone():
-        raise ValueError('Сначала завершите или проверьте восстановление Fleet Updater.')
+    if DOCKER_RUNTIME:
+        trial = conn.execute('select task from belt_agent_trials where router_id=?', (router_id,)).fetchone()
+        if trial and trial[0].startswith('mobile-'):
+            from belt_mobile import expire
+            expire(conn)
+            trial = conn.execute('select task from belt_agent_trials where router_id=?', (router_id,)).fetchone()
+        if trial:
+            raise ValueError('Сначала завершите или проверьте восстановление Fleet Updater.')
     if router_reported_status(row).get('xray_control') != 1:
         raise ValueError('Сначала обнови агент на этом роутере: управление через Heartbeat ещё не поддерживается.')
     if action == 'set-host' and router_reported_status(row).get('vps_host_control') != 1:

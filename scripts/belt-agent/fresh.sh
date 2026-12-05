@@ -6,7 +6,7 @@ if [ "$stage" = "$mobile_root/bundle" ] && [ -z "$ROOT" ] &&
 
 fresh_paths() {
     printf '%s\n' /etc/config/owrtremote /etc/xray/owrt-remote-client.json /tmp/owrt-xray/xray \
-        /etc/owrt-remote/belt-xray-boot.identity /etc/owrt-remote/belt-release-sequence
+        /etc/owrt-remote/belt-xray-boot.identity /etc/owrt-remote/belt-xray-boot.identity.profile /etc/owrt-remote/belt-release-sequence
 }
 fresh_preflight() {
     local path
@@ -23,14 +23,14 @@ fresh_preflight() {
         safe "$path"
         [ ! -e "$path" ] || die "existing state $path"
     done
-    [ -s "$stage/fresh-uci" ] && [ -s "$stage/fresh-json" ] &&
+    [ -s "$stage/fresh-uci" ] && [ -s "$stage/fresh-client.json" ] &&
         [ -x /tmp/belt-mobile-xray/core ] || die 'fresh payload incomplete'
     [ "$(digest /tmp/belt-mobile-xray/core)" = "$(cat "$stage/fresh-core.sha256")" ] || die 'fresh core changed'
     sh "$stage/files/usr/sbin/owrt-remote" belt-fresh-check "$(cat "$stage/fresh-core.sha256")" ||
         die 'fresh Xray cannot survive a cold boot'
     [ ! -x "$(xray_bin_path)" ] || die 'existing Xray requires operator review'
     trial_network=ws; trial_security=tls
-    json_sha="$(digest "$stage/fresh-json")"
+    json_sha="$(digest "$stage/fresh-client.json")"
     pilot_baseline "$(digest "$stage/fresh-uci")" "$json_sha" "$(cat "$stage/fresh-core.sha256")"
     printf 'BELT_PROFILE=%s ws tls\n' "$json_sha"
 }
@@ -43,7 +43,7 @@ fresh_apply() {
     xray_config=/etc/xray/owrt-remote-client.json
     xray_sha="$(cat "$stage/fresh-core.sha256")"
     ln /tmp/belt-mobile-xray/core "$xray_bin"
-    for pair in 'mobile.key /etc/owrt-remote/belt-agent-public-key.pem' 'fresh-uci /etc/config/owrtremote' 'fresh-json /etc/xray/owrt-remote-client.json'; do
+    for pair in 'mobile.key /etc/owrt-remote/belt-agent-public-key.pem' 'fresh-uci /etc/config/owrtremote' 'fresh-client.json /etc/xray/owrt-remote-client.json'; do
         set -- $pair
         safe "$2.belt-new"
         cp "$stage/$1" "$2.belt-new" && chmod 600 "$2.belt-new" && mv "$2.belt-new" "$2" || die 'fresh configuration failed'
@@ -52,6 +52,7 @@ fresh_apply() {
     uci_sha="$(digest /etc/config/owrtremote)"
     trial_network=ws; trial_security=tls
     json_sha="$(digest "$xray_config")"
+    sh "$stage/files/usr/sbin/owrt-remote" belt-boot-remember "$uci_sha" "$json_sha" || die 'fresh boot profile checkpoint failed'
 }
 
 fresh_restore() {
@@ -63,7 +64,7 @@ fresh_restore() {
             "$service" stop && "$service" disable || return 1
         fi
     done
-    for pair in 'fresh-uci /etc/config/owrtremote' 'fresh-json /etc/xray/owrt-remote-client.json' 'mobile.key /etc/owrt-remote/belt-agent-public-key.pem'; do
+    for pair in 'fresh-uci /etc/config/owrtremote' 'fresh-client.json /etc/xray/owrt-remote-client.json' 'mobile.key /etc/owrt-remote/belt-agent-public-key.pem'; do
         set -- $pair
         if [ -e "$2" ]; then
             cmp -s "$stage/$1" "$2" || return 1
@@ -82,6 +83,10 @@ fresh_restore() {
         read -r stamp size path </etc/owrt-remote/belt-xray-boot.identity
         [ "$stamp" = "$expected" ] && [ "$path" = "$target" ] &&
             rm -f /etc/owrt-remote/belt-xray-boot.identity || return 1
+    fi
+    if [ -e /etc/owrt-remote/belt-xray-boot.identity.profile ]; then
+        [ "$(cat /etc/owrt-remote/belt-xray-boot.identity.profile)" = "$(digest "$stage/fresh-uci") $(digest "$stage/fresh-client.json")" ] &&
+            rm -f /etc/owrt-remote/belt-xray-boot.identity.profile || return 1
     fi
     # These directories were required to be absent in fresh_preflight. Keep
     # any newly collected logs in the checked transaction backup on rollback.

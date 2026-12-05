@@ -67,6 +67,7 @@ def agent_source(source):
     source = replace(source, '\ncase "$cmd" in\n', """
 case "$cmd" in
     belt-fresh-stage) belt_fresh_stage "$1" ;;
+    belt-boot-remember) belt_boot_profile remember "$1" "$2" ;;
     belt-boot-cache-dir) belt_cache_store ;;
     belt-fresh-check) belt_boot_prepare fresh-check "$1" ;;
     belt-boot-fresh) belt_boot_prepare fresh "$1" ;;
@@ -86,7 +87,7 @@ case "$cmd" in
         local delay=5
         while truthy "$(uci_get enabled 0)" && ! xray_control_stopped; do
             if belt_boot_ready restore && wait_for_selected_wan &&
-                xray_config="$(render_client_config)"; then break; fi
+                xray_config="$(belt_boot_profile current || render_client_config)"; then break; fi
             [ "${OWRT_REMOTE_SERVICE_LOG:-0}" = 1 ] || return 1
             log "Belt Xray: повтор загрузки через ${delay}s"
             sleep "$delay"
@@ -455,6 +456,11 @@ fi
 safe "$key"
 """)
     source = replace(source, '            pilot_preflight\n', '            if [ "$fresh" = 1 ]; then fresh_preflight; else pilot_preflight; fi\n')
+    source = replace(source, '            scratch="$(mktemp -d "$backup.tmp.XXXXXX")"', """            if [ "$fresh" = 1 ]; then
+                safe /etc/owrt-remote
+                mkdir -p /etc/owrt-remote || die 'cannot create transaction state'
+            fi
+            scratch="$(mktemp -d "$backup.tmp.XXXXXX")" """.rstrip())
     source = replace(source, '            : >"$scratch/snapshot.sha256"', """            : >"$scratch/snapshot.sha256"
             if [ "$fresh" = 1 ]; then
                 : >"$scratch/files/.fresh"
