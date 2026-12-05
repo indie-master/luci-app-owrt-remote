@@ -145,7 +145,7 @@ pilot_preflight() {
     case "$xray_config" in /etc/xray/*) ;; *) die 'unexpected Xray configuration path' ;; esac
     safe "$xray_config"
     [ -s "$xray_config" ] && [ -x "$xray_bin" ] || die 'installed Xray or active JSON missing'
-    sh "$stage/files/usr/sbin/owrt-remote" belt-boot-check || die 'exact Xray boot recovery preflight failed'
+    sh "$stage/files/usr/sbin/owrt-remote" belt-boot-plan || die 'exact Xray boot recovery preflight failed'
     "$xray_bin" version 2>&1 |
         sed -nE 's/^Xray[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+)([[:space:]].*)?$/BELT_XRAY_VERSION=\1/p' | sed -n '1p'
     pilot_profile "$host" "$port"

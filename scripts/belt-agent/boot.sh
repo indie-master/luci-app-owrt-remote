@@ -74,6 +74,14 @@ belt_boot_cache_valid() {
 # current procd executable (or the independently authenticated fresh payload).
 belt_boot_prepare() (
     action="$1"
+    strict=0
+    copy=flash
+    if [ "$action" = verify ]; then
+        strict=1
+        action=check
+        [ -f "$belt_pin" ] && [ ! -L "$belt_pin" ] ||
+            { belt_boot_error 'verified boot identity missing'; return 1; }
+    fi
     path="$(xray_bin_path)"
     if [ "$action" = fresh-check ]; then path=/tmp/belt-mobile-xray/core; fi
     { [ "$action" = fresh-check ] || belt_boot_path "$path"; } && [ -f "$path" ] && [ -x "$path" ] || return 1
@@ -107,7 +115,10 @@ belt_boot_prepare() (
         for cached in "$store"/*."$sha".gz; do
             if belt_boot_cache_valid "$cached" "$sha" "$size"; then found=1; break; fi
         done
+        copy=compressed
         if [ "$found" = 0 ]; then
+            [ "$strict" = 0 ] || { belt_boot_error 'exact boot cache missing or corrupt'; return 1; }
+            copy=planned
             compressed="$(gzip -c "$path" | wc -c)"
             parent="$store"
             while [ ! -d "$parent" ]; do parent="${parent%/*}"; done
@@ -122,7 +133,7 @@ belt_boot_prepare() (
             fi
         fi ;;
     esac
-    { [ "$action" != check ] && [ "$action" != fresh-check ]; } || { printf 'BELT_BOOT_PREFLIGHT=%s %s\n' "$sha" "$size"; return 0; }
+    { [ "$action" != check ] && [ "$action" != fresh-check ]; } || { printf 'BELT_BOOT_PREFLIGHT=%s %s\nBELT_BOOT_COPY=%s\n' "$sha" "$size" "$copy"; return 0; }
     [ "$(xray_digest "$path")" = "$sha" ] || return 1
     if [ ! -f "$belt_pin" ]; then
         umask 077

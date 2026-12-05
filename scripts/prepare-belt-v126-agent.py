@@ -71,7 +71,8 @@ case "$cmd" in
     belt-boot-cache-dir) belt_cache_store ;;
     belt-fresh-check) belt_boot_prepare fresh-check "$1" ;;
     belt-boot-fresh) belt_boot_prepare fresh "$1" ;;
-    belt-boot-check) belt_boot_prepare check ;;
+    belt-boot-plan) belt_boot_prepare check ;;
+    belt-boot-check) belt_boot_prepare verify ;;
     belt-boot-seal) belt_boot_prepare seal ;;
     belt-boot-restore) belt_boot_ready restore ;;
 """)

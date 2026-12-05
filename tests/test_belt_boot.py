@@ -82,12 +82,22 @@ install_xray_tmp_locked() {{ exit 95; }}
 
     def test_exact_restore_repeated_and_trial_refuses_missing_or_foreign_bytes(self):
         sha = hashlib.sha256(self.bin.read_bytes()).hexdigest()
-        self.call("belt_boot_prepare check")
+        self.assertIn("BELT_BOOT_COPY=planned", self.call("belt_boot_prepare check").stdout)
+        self.call("belt_boot_prepare verify", ok=False)
         self.assertFalse(self.pin.exists())
         self.call("belt_boot_prepare seal")
         gz, = self.store.glob("*.gz")
         self.assertIn(sha, gz.name)
         saved = gz.stat().st_mtime_ns
+        self.assertIn("BELT_BOOT_COPY=compressed", self.call("belt_boot_prepare verify").stdout)
+        gz.rename(gz.with_suffix(".held"))
+        gz.write_bytes(b"corrupt")
+        self.call("belt_boot_prepare verify", ok=False)
+        self.assertEqual(gz.read_bytes(), b"corrupt")
+        gz.unlink()
+        self.call("belt_boot_prepare verify", ok=False)
+        self.assertFalse(gz.exists())
+        gz.with_suffix(".held").rename(gz)
         for _ in range(2):
             self.cold()
             self.call("belt_boot_ready trial", ok=False)
