@@ -68,7 +68,28 @@ def device(tmp, version, arch, target, emulator):
             name = fields.get("Package", "")
             if re.fullmatch(r"busybox|libc|libgcc1|uci|lib(?:uci|ubox|ubus|json-c|blobmsg-json)[0-9-]*", name):
                 packages[name] = feed, fields
-    for name in ("libc", "busybox", "uci"):
+    # OpenWrt's ipkg-make-index.sh deliberately omits libc and kernel.
+    # The target ImageBuilder ships these essential packages in its archive.
+    target_url = f"{base}/targets/{target}"
+    sums = get(target_url + "/sha256sums")
+    (tmp / "sha256sums").write_bytes(sums)
+    (tmp / "sha256sums.asc").write_bytes(get(target_url + "/sha256sums.asc"))
+    subprocess.run(["gpg", "--homedir", tmp / "gpg", "--batch", "--verify",
+                    tmp / "sha256sums.asc", tmp / "sha256sums"], check=True)
+    name = "openwrt-imagebuilder-" + version + "-" + target.replace("/", "-") + ".Linux-x86_64.tar."
+    digest, filename = next((h, f.lstrip("*")) for h, f in
+                            (l.split() for l in sums.decode().splitlines()) if f.lstrip("*").startswith(name))
+    artifact = tmp / filename
+    with urllib.request.urlopen(target_url + "/" + filename, timeout=60) as response, artifact.open("wb") as stream:
+        shutil.copyfileobj(response, stream)
+    with artifact.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+            raise ValueError("ImageBuilder digest mismatch")
+    member, = [m for m in subprocess.check_output(["tar", "-tf", artifact], text=True).splitlines()
+               if re.fullmatch(r"[^/]+/packages/libc_[^/]+\.ipk", m)]
+    extract(subprocess.check_output(["tar", "-xOf", artifact, member]), root)
+    artifact.unlink()
+    for name in ("busybox", "uci"):
         if name not in packages:
             raise ValueError(f"{arch}: missing required package {name}")
     for feed, fields in packages.values():
@@ -126,6 +147,9 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
         tmp = Path(work)
         git_tree("keyring", KEYRING, tmp / "keyring")
+        (tmp / "gpg").mkdir(mode=0o700)
+        subprocess.run(["gpg", "--homedir", tmp / "gpg", "--batch", "--import",
+                        *sorted((tmp / "keyring/gpg").glob("*.asc"))], check=True)
         git_tree("usign", USIGN, tmp / "usign")
         subprocess.run(["gcc", "-O2", "-o", tmp / "verify",
                         *sorted((tmp / "usign").glob("*.c"))], check=True)
