@@ -75,6 +75,7 @@ def device(tmp, version, arch, target):
     if f"DISTRIB_ARCH='{arch}'" not in info or f"DISTRIB_RELEASE='{version}'" not in info:
         raise ValueError("Firmware identity mismatch")
     (root / "var").symlink_to("tmp")
+    (root / "etc/mtab").symlink_to("/proc/mounts")
     # Give the extracted firmware a private UCI configuration and empty tmpfs.
     for folder in ("etc/config", "etc/owrt-remote", "tmp/owrt-xray", "overlay/owrt-remote/xray-cache", "proc", "dev"):
         (root / folder).mkdir(parents=True, exist_ok=True)
@@ -83,7 +84,7 @@ def device(tmp, version, arch, target):
         # Private mounts disappear when this individual invocation exits. The
         # real firmware loader and registered static QEMU execute child tools,
         # including 32-bit MIPS UCI. No ptrace syscall translation is involved.
-        shell = 'mount -t proc -o ro,nosuid,nodev,noexec proc "$1/proc" && mount --bind /dev "$1/dev" && exec chroot "$@"'
+        shell = 'mount --bind "$1" "$1" && mount --bind "$1/tmp" "$1/tmp" && mount -t proc -o ro,nosuid,nodev,noexec proc "$1/proc" && mount --bind /dev "$1/dev" && exec chroot "$@"'
         return subprocess.run(["unshare", "--mount", "--propagation", "private", "sh", "-ec", shell,
                                "firmware", root, *args], env={**os.environ, "PATH": "/bin:/sbin:/usr/bin:/usr/sbin"},
                               check=True, timeout=180, stdout=subprocess.PIPE if capture else None)
