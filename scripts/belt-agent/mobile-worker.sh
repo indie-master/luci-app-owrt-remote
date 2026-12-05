@@ -37,8 +37,13 @@ install_trial() {
     step='подтверждение исходного состояния'
     i=0
     until post begin "$root/begin"; do
-        i=$((i + 1)); [ "$i" -lt 8 ] || exit 1
+        i=$((i + 1)); [ "$i" -lt 20 ] || exit 1
         sleep 3
+        if [ "$mode" = migration ]; then
+            # A fast first response can share the claim's second. Require a
+            # later individual heartbeat while both reverse links settle.
+            /usr/sbin/owrt-remote heartbeat >/dev/null 2>&1 || true
+        fi
     done
     BELT_EXPECTED_BASELINE="$(sed -n 's/^BELT_BASELINE=\([a-f0-9]\{64\}\)$/\1/p' "$root/check")"
     [ "${#BELT_EXPECTED_BASELINE}" = 64 ] && export BELT_EXPECTED_BASELINE || exit 1

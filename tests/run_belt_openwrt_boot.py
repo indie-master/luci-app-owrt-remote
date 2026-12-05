@@ -151,6 +151,8 @@ if __name__ == "__main__":
         (tmp / "gpg").mkdir(mode=0o700)
         subprocess.run(["gpg", "--homedir", tmp / "gpg", "--batch", "--import",
                         *sorted((tmp / "keyring/gpg").glob("*.asc"))], check=True)
+        # Exact ARM userspace reported on both failing devices.
+        device(tmp, "24.10.4", "aarch64_cortex-a53", "mediatek/filogic")
         for version in ("23.05.6", "24.10.5"):
             for arch, target in [("mipsel_24kc", "ramips/mt7621"), ("aarch64_cortex-a53", "mediatek/filogic")]:
                 device(tmp, version, arch, target)

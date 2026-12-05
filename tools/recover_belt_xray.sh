@@ -16,7 +16,18 @@ read -r seq rev < /usr/share/owrt-remote/belt-agent-build
 [ "$seq" = 3 ] && [ "$rev" = 990ed6897bdaf0c3208c37b746b048e16ff39f87 ] || fail 'Требуется принятая сборка Belt 3'
 (cd "$backup" && sha256sum -c runtime.sha256 >/dev/null) || fail 'Ошибка проверки локальной резервной копии'
 [ "$(cat "$backup/xray-binary.sha256")" = "$expected" ] || fail 'SHA256 Xray устройства отличается'
-[ "$(uci -q get owrtremote.main.xray_bin)" = "$dst" ] || fail 'Другой путь Xray в UCI'
+configured="$(uci -q get owrtremote.main.xray_bin || printf /usr/bin/xray)"
+case "$configured" in
+    "$dst") ;;
+    /usr/bin/xray)
+        # Historical agents also selected the RAM path when their configured
+        # default was absent. Never displace a competing executable.
+        for other in /usr/bin/xray /usr/bin/xray-core /usr/local/bin/xray /opt/bin/xray /tmp/owrt-xray/xray_softfloat /tmp/xray /tmp/xray_softfloat; do
+            [ ! -e "$other" ] && [ ! -L "$other" ] || fail 'Обнаружен другой путь Xray'
+        done
+        if command -v xray >/dev/null || command -v xray-core >/dev/null; then fail 'Обнаружен другой Xray в PATH'; fi ;;
+    *) fail 'Другой путь Xray в UCI' ;;
+esac
 case "$(uci -q get owrtremote.main.wan_direct || echo 0)" in 0|'') ;; *) fail 'Для этого восстановления требуется прежний профиль без WAN Direct' ;; esac
 [ -z "$(uci -q changes owrtremote)" ] && [ ! -e /etc/owrt-remote/control/stopped ] || fail 'Есть несохранённые изменения или ручная остановка'
 case "$(uci -q get owrtremote.main.enabled)" in 1|yes|enabled|true|on) ;; *) fail 'Служба отключена' ;; esac
@@ -89,12 +100,19 @@ fi
 printf '%s\n' "Проверены Xray 26.10.21, SHA256 $expected и текущий JSON"
 [ "$mode" = --start ] || exit 0
 state() { ubus call service list '{"name":"owrt-remote"}'; }
-pid="$(state | jsonfilter -e '@["owrt-remote"].instances.xray.pid' || true)"
-if [ -n "$pid" ] && [ -f "/proc/$pid/exe" ] && [ "$(digest "/proc/$pid/exe")" = "$expected" ] &&
-    tr '\000' '\n' <"/proc/$pid/cmdline" | grep -Fxq -- "$config"; then
-    echo 'Проверенная сборка уже работает'
-    exit 0
-fi
+snapshot="$(state)" || fail 'Состояние службы procd недоступно'
+pid="$(printf '%s' "$snapshot" | jsonfilter -e '@["owrt-remote"].instances.xray.pid' || true)"
+active=0
+case "$pid" in
+    '') ;;
+    *[!0-9]*|0) fail 'Недостоверный PID procd' ;;
+    *) if [ -d "/proc/$pid" ]; then
+        [ "$(digest "/proc/$pid/exe")" = "$expected" ] &&
+            tr '\000' '\n' <"/proc/$pid/cmdline" | grep -Fxq -- "$config" ||
+            fail 'Действующий процесс отличается от ожидаемого Xray'
+        active=1
+    fi ;;
+esac
 [ ! -e /etc/owrt-remote/control/stopped ] || fail 'Xray остановлен оператором'
 # The old agent renders JSON during service startup. Refuse to start it if
 # that operation would change the working profile saved on this router.
@@ -104,6 +122,8 @@ if [ -n "$scratch" ]; then
     # Never overwrite a file created concurrently, including a symlink.
     ln "$scratch" "$dst" || fail 'Путь Xray уже занят'
 fi
+[ "$(/usr/sbin/owrt-remote status | sed -n 's/^xray_bin: //p')" = "$dst" ] || fail 'Агент выбрал другой бинарник'
+if [ "$active" = 1 ]; then echo 'Проверенная сборка уже работает'; exit 0; fi
 /etc/init.d/owrt-remote start || fail 'Ошибка procd'
 i=0
 while [ "$i" -lt 30 ]; do
