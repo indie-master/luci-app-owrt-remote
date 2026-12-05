@@ -48,7 +48,7 @@ index 5063e60..517fd5d 100644
  	for cache in "$store"/*.gz; do
 -		[ -s "$cache" ] || continue
 +		[ ! -L "$cache" ] && [ -f "$cache" ] && [ -s "$cache" ] || continue
-+		[ -z "$expected" ] || [ "$cache" = "$store/belt-xray.$expected.gz" ] || continue
++		if [ -n "$expected" ]; then case "$cache" in *."$expected".gz) ;; *) continue ;; esac; fi
  		[ "$(wc -c <"$cache")" -le 16777216 ] || continue
  		digest="${cache%.gz}"; digest="${digest##*.}"
  		case "$digest" in ''|*[!0-9a-f]*) continue ;; esac

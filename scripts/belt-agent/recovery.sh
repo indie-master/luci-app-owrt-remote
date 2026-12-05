@@ -11,6 +11,10 @@ restore_pending() {
     case "$stage" in /root/*) ;; *) return 1 ;; esac
     [ "$(readlink -f "$stage")" = "$stage" ] || return 1
     key=/etc/owrt-remote/belt-agent-public-key.pem
+    if [ "$stage" = /root/.belt-mobile/bundle ] && [ "$(cat /root/.belt-mobile/mode)" = fresh ]; then
+        key="$stage/mobile.key"
+        [ "$(openssl pkey -pubin -in "$key" -outform DER | sha256sum | cut -d' ' -f1)" = 07ae393c94175269659562909b80c4a942ea29e207c948f6e15eeb8458bec506 ] || return 1
+    fi
     [ -f "$key" ] && [ ! -L "$key" ] || return 1
     for name in local.manifest local.manifest.sig install.sh; do
         [ -f "$stage/$name" ] && [ ! -L "$stage/$name" ] || return 1

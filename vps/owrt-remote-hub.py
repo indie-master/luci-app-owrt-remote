@@ -16383,6 +16383,10 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
 <section class="router-picker" aria-labelledby="pickerTitle"><div class="head"><h2 id="pickerTitle">Выбор роутеров</h2><span id="selectionCount" role="status">Загрузка списка…</span></div>
 <div class="picker-tools"><button type="button" id="selectAll" disabled>Выбрать все</button><button type="button" id="selectOnline" disabled>Только в сети</button><button type="button" id="selectNone" disabled>Снять выбор</button><select id="selectGroup" aria-label="Выбрать группу" disabled><option value="">Выбрать группу</option></select></div>
 <p id="fleetRelease" role="status" hidden></p>
+<details id="mobileEnrollment" hidden><summary>Установить из локального SSH</summary>
+<label for="mobileRouter">ID карточки</label><input id="mobileRouter" autocapitalize="off" autocomplete="off">
+<button type="button" id="mobileInvite">Выдать на 15 минут</button> <button type="button" id="mobileRevoke">Отозвать</button>
+<pre id="mobileResult" aria-live="polite"></pre></details>
 <p class="hint">Пустой общий пароль означает вход по SSH-ключу. Режим «Свой пароль» требует пароль именно этого роутера. Режим «SSH-ключ» не использует общий пароль.</p><div id="routerSelection"></div></section>
 <div class="actions"><button id="audit" type="button" disabled hidden>Проверить готовность</button><button class="primary" id="start" type="submit" disabled>Обновить выбранные</button><button class="reboot" id="rebootAll" type="button" disabled>Перезапустить выбранные</button><button id="cancel" type="button" disabled>Остановить всё</button></div></form>
 <div class="hint form-hint action-hint">«Остановить всё» сразу прекращает очередь и отправляет остановку текущей задачи. Уже внесённые установщиком изменения не откатываются. Если SSH недоступен, панель покажет, что остановка на роутере не подтверждена. При перезапуске очередь останавливается сразу, но уже отправленный reboot отменить нельзя.</div><div class="hint form-hint">Перезапуск идёт по очереди. «Успешно» означает, что роутер загрузился заново и SSH восстановился. Ожидание — до 3 минут на роутер; при ошибке или отсутствии подтверждения очередь продолжится.</div>
@@ -16472,6 +16476,7 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
   }
   function render(data){
     dockerFleet=Object.hasOwn(data,'belt_offer');verifiedOffer=data.belt_offer;
+    document.getElementById('mobileEnrollment').hidden=!dockerFleet;
     releaseNotice.hidden=!dockerFleet;audit.hidden=!dockerFleet;
     command.parentElement.querySelector('label[for=command]').hidden=dockerFleet;
     command.hidden=dockerFleet;command.nextElementSibling.hidden=dockerFleet;
@@ -16496,6 +16501,15 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
     });results.replaceChildren(fragment);results.querySelectorAll('article').forEach(row=>{const output=row.querySelector('pre');if(output)output.scrollTop=open.get(row.dataset.router)?.top||0;});
   }
   function summary(){return !job?'Список роутеров обновлён':job.state==='running'?(job.cancel_requested?'Останавливаю очередь':rebooting()?'Перезапуск выполняется':'Обновление выполняется'):rebooting()?'Очередь перезапуска завершена':'Очередь завершена';}
+  async function mobileInvite(revoke){
+    const out=document.getElementById('mobileResult');out.textContent='';
+    try{
+      const data=await api(revoke?'/revoke':'/invite',{router_id:document.getElementById('mobileRouter').value.trim()});
+      out.textContent=revoke?'Приглашение отозвано.':data.command+'\n\nКод для скрытого ввода на устройстве\n'+data.code;
+    } catch(error){out.textContent=error.message;}
+  }
+  document.getElementById('mobileInvite').onclick=()=>mobileInvite(false);
+  document.getElementById('mobileRevoke').onclick=()=>mobileInvite(true);
   async function api(path,body){const controller=new AbortController(), timeout=setTimeout(()=>controller.abort(),15000);try{const response=await fetch(endpoint+path,{method:body?'POST':'GET',cache:'no-store',headers:body?{'Content-Type':'application/json','X-Router-Update-CSRF':csrf}:{},body:body?JSON.stringify(body):undefined,signal:controller.signal});if(response.status===401){window.location.replace('/login');throw new Error('Нужен вход в Hub');}const data=await response.json();if(!response.ok)throw new Error(data.error||'HTTP '+response.status);return data;}finally{clearTimeout(timeout);}}
   async function refresh(){if(stopped||pending)return;const current=++generation;if(timer!==null)clearTimeout(timer);timer=null;try{const data=await api('');if(current!==generation||pending)return;render(data);status.className='';status.textContent=summary();if(job&&job.state!=='running'&&job.request_id===requestId)forgetRequest();}catch(error){if(current===generation){status.className='error';status.textContent='Не удалось получить состояние: '+error.message;}}finally{if(!stopped&&!pending&&current===generation)timer=setTimeout(refresh,3000);}}
   async function startQueue(action){
@@ -19507,6 +19521,12 @@ class RouterUpdateManager:
                                and status in ('queued','delivered','running')""", (row["id"],)).fetchone():
                 raise RuntimeError("Сначала завершите команду Xray или VPS host")
             previous = conn.execute("select task from belt_agent_trials where router_id=?", (row["id"],)).fetchone()
+            if previous and previous["task"].startswith("mobile-"):
+                from belt_mobile import expire
+                expire(conn)
+                previous = conn.execute("select task from belt_agent_trials where router_id=?", (row["id"],)).fetchone()
+                if previous:
+                    raise RuntimeError("Выполняется локальная установка Belt")
             if not previous:
                 conn.execute("insert into belt_agent_trials values (?,?)", (row["id"], task))
 
@@ -19542,6 +19562,11 @@ class RouterUpdateManager:
                 self._set(index, state="cancelled", message="Отменено до запуска установки")
                 return
             install = f"exec sh {shlex.quote(stage + '/install.sh')} install {shlex.quote(stage)}"
+            if data["sequence"] >= 4:
+                baseline = re.search(r"(?m)^BELT_BASELINE=([a-f0-9]{64})$", preflight)
+                if not baseline:
+                    raise RuntimeError("Устройство не подтвердило исходные контрольные суммы")
+                install = f"export BELT_EXPECTED_BASELINE={baseline[1]}; " + install
             self._set(index, state="running", output=self._safe(preflight, password),
                       message=f"Пробный запуск сборки Belt {data['sequence']}")
             started = now_ts()
@@ -19606,6 +19631,15 @@ class RouterUpdateManager:
                         install_finished = now_ts()
                         deadline = max(deadline, time.monotonic() + 75)
                     elif verified and reverse_ready(row):
+                        if data["sequence"] >= 4:
+                            if "BELT_BACKUP_AND_BASELINE_OK" not in output.splitlines():
+                                raise RuntimeError("Резервная копия и исходные контрольные суммы не подтверждены")
+                            with self.app.conn() as conn:
+                                synced = conn.execute("select last_sync from router_logs where router_id=?", (row["id"],)).fetchone()
+                            if not synced or (synced[0] or 0) <= started:
+                                self.wake.wait(self.POLL_SECONDS)
+                                self.wake.clear()
+                                continue
                         launched = False
                         self._set(index, state="success", message="Belt обновлён. После установки подтверждены heartbeat, LuCI и SSH.")
                         add_notification("belt-agent-update", "Агент Belt обновлён",
@@ -22716,6 +22750,35 @@ byId('refresh').addEventListener('click',refresh);render();refresh();setInterval
                         raise ValueError('Ожидается список выбранных роутеров.')
                     if 'ssh_passwords' in payload and not isinstance(payload['ssh_passwords'], dict):
                         raise ValueError('Ожидается объект индивидуальных SSH-паролей.')
+                if DOCKER_RUNTIME and action in {"invite", "revoke"}:
+                    import belt_mobile
+                    secure = isinstance(self.request, ssl.SSLSocket) or (
+                        self.client_address[0] in {"127.0.0.1", "::1"} and self.request_scheme() == "https")
+                    if not secure:
+                        raise ValueError("Требуется HTTPS")
+                    with self.app.router_admin_lock, self.app.conn() as conn:
+                        conn.execute("begin immediate")
+                        belt_mobile.expire(conn)
+                        row = get_active_router(conn, str(payload.get("router_id", "")))
+                        if not row:
+                            raise ValueError("Карточка не найдена")
+                        if action == "revoke":
+                            record = conn.execute("select * from belt_mobile_enroll where router=?", (row["id"],)).fetchone()
+                            if record:
+                                belt_mobile.revoke(conn, record)
+                            result = {"ok": True}
+                        else:
+                            from belt_fleet_update import offer
+                            from belt_runtime import adapter, export_profile
+                            mode = "fresh" if row["id"] in belt_pending_ids(conn) else "migration"
+                            profile = export_profile(adapter("xray.current")["config"], row, self.app.public_url)
+                            if mode == "fresh" and (not profile or profile.get("vps_transport") != "ws"):
+                                raise ValueError("Сначала подтвердите WSS через профиль Xray. Применение зависит от HOLD.")
+                            result = {"ok": True, "mode": mode,
+                                      "command": belt_mobile.command(STATE_DIR, self.app.public_url),
+                                      "code": belt_mobile.issue(conn, row, mode, offer(STATE_DIR))}
+                    self.send_json(200, result, belt_mobile.NOSTORE)
+                    return
                 if action == 'start':
                     manager.start(payload.get('command'), payload.get('ssh_password', ''), payload.get('request_id'),
                                   router_ids=payload.get('router_ids'), ssh_passwords=payload.get('ssh_passwords'),
@@ -24154,9 +24217,37 @@ exit 127
         if body:
             self.wfile.write(body)
 
+    def belt_mobile_api(self, action):
+        import belt_mobile
+        if not (isinstance(self.request, ssl.SSLSocket) or (
+                self.client_address[0] in {"127.0.0.1", "::1"} and self.request_scheme() == "https")):
+            self.send_json(403, {"error": "Требуется HTTPS"}, belt_mobile.NOSTORE)
+            return
+        try:
+            if (self.headers.get("Transfer-Encoding") or
+                    self.headers.get("Content-Type", "").split(";")[0] != "application/json" or
+                    not 0 < int(self.headers.get("Content-Length", 0)) <= 4096):
+                raise ValueError("Ожидается небольшой JSON запрос")
+            payload = self.read_payload()
+            if not isinstance(payload, dict):
+                raise ValueError("Ожидается объект JSON")
+            with self.app.conn() as conn:
+                result = belt_mobile.process(self, sys.modules[__name__], action, payload, conn)
+            self.send_json(200, result, belt_mobile.NOSTORE)
+        except (ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error, OSError):
+            self.send_json(409, {"error": "Проверьте приглашение, каталог, действующий профиль и состояние испытания"}, belt_mobile.NOSTORE)
+
     def do_GET(self):
         path = self.parsed().path
         if DOCKER_RUNTIME:
+            mobile = re.fullmatch(r"/api/belt-mobile/([0-9a-f]{40})/(m|sig|key|bundle)", path)
+            if mobile:
+                import belt_mobile
+                try:
+                    belt_mobile.asset(self, *mobile.groups(), STATE_DIR)
+                except (ValueError, KeyError, RuntimeError, OSError):
+                    self.send_json(404, {"ok": False}, belt_mobile.NOSTORE)
+                return
             if path == "/api/belt-release/catalog":
                 from belt_fleet_update import offer
                 try:
@@ -24500,6 +24591,10 @@ exit 127
 
     def do_POST(self):
         path = self.parsed().path
+        mobile = re.fullmatch(r"/api/belt-mobile/(claim|resume|begin|probe|finish|abort)", path)
+        if DOCKER_RUNTIME and mobile:
+            self.belt_mobile_api(mobile[1])
+            return
         if hub_file_manager_module().dispatch(self, sys.modules[__name__]):
             return
         if path == '/api/agent/migration' or path.startswith('/api/security-migration'):
@@ -24517,7 +24612,7 @@ exit 127
             self.hub_update_api(path.rsplit('/', 1)[-1])
             return
         if path in {'/api/router-updates/start', '/api/router-updates/reboot', '/api/router-updates/cancel', '/api/router-updates/refresh',
-                    '/api/router-updates/audit', '/api/router-updates/prepare'}:
+                    '/api/router-updates/audit', '/api/router-updates/prepare', '/api/router-updates/invite', '/api/router-updates/revoke'}:
             self.router_updates_api(path.rsplit('/', 1)[-1])
             return
         if path == "/login":

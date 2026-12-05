@@ -30,6 +30,8 @@ trap '[ -z "$scratch" ] || rm -f "$scratch"; [ -z "$package" ] || rm -f "$packag
 trap 'exit 1' HUP INT TERM
 [ ! -L "$dir" ] && [ ! -L "$dst" ] || fail 'Небезопасный путь Xray'
 mkdir -p "$dir"
+LC_ALL=C ls -nd "$dir" | awk 'NR==1 {ok=($3==0 && substr($1,6,1)!="w" && substr($1,9,1)!="w")} END{exit !ok}' ||
+    fail 'Каталог Xray доступен для записи другим пользователям'
 config="$(uci -q get owrtremote.main.xray_config || echo /etc/xray/owrt-remote-client.json)"
 [ -f "$config" ] || fail 'Нет текущего JSON Xray'
 digest() { sha256sum "$1" | cut -d' ' -f1; }

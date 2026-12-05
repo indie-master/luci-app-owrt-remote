@@ -152,6 +152,7 @@ pilot_preflight() {
     uci_sha="$(digest /etc/config/owrtremote)"
     xray_sha="$(digest "$xray_bin")"
     json_sha="$(digest "$xray_config")"
+    pilot_baseline "$uci_sha" "$json_sha" "$xray_sha"
     pilot_log_paths
     printf 'BELT_PREFLIGHT=%s %s %s %s/%s\n' "$version" "$arch" "$manager" "$trial_network" "$trial_security"
     printf 'BELT_PROFILE=%s %s %s\n' "$json_sha" "$trial_network" "$trial_security"
@@ -313,13 +314,14 @@ pilot_backup() {
         readlink "/etc/rc.d/$link" >"$backup/$link" || [ ! -L "/etc/rc.d/$link" ]
     done
     pilot_log_paths
+    pilot_protected >"$backup/protected" || die 'protected baseline unavailable'
     cp -p /etc/config/owrtremote "$backup/owrtremote"
     cp -p "$xray_config" "$backup/client.json"
     printf '%s\n' "$xray_config" >"$backup/client.path"
     "$xray_bin" version >"$backup/xray-version"
     printf '%s\n' "$xray_sha" >"$backup/xray-binary.sha256"
     if [ -n "$files" ]; then tar -C / -cf "$backup/global-logs.tar" $files; fi
-    (cd "$backup" && sha256sum log-new log-running S98owrt-remote-logs K11owrt-remote-logs owrtremote client.json client.path xray-version xray-binary.sha256 > runtime.sha256 &&
+    (cd "$backup" && sha256sum protected log-new log-running S98owrt-remote-logs K11owrt-remote-logs owrtremote client.json client.path xray-version xray-binary.sha256 > runtime.sha256 &&
         if [ -n "$files" ]; then sha256sum global-logs.tar >>runtime.sha256; fi)
 }
 
@@ -392,6 +394,17 @@ pilot_confirm() {
     : >"$lock/belt-awaiting"
     printf '%s\n' 'Проверьте LuCI и SSH через HUB, затем подтвердите по локальному SSH.'
     while [ "$count" -lt "$limit" ] && [ ! -f "$lock/approve" ] && [ ! -f "$lock/belt-cancel" ]; do
+        if [ "${stage:-}" = /root/.belt-mobile/bundle ]; then
+            local hub phase
+            hub="$(cat /root/.belt-mobile/hub)" || return 1
+            if curl -q --proto '=https' --silent --fail --connect-timeout 2 --max-time 4 --max-filesize 4096 \
+                -H 'Content-Type: application/json' --data-binary @/root/.belt-mobile/request \
+                -o "$lock/mobile-reply" "$hub/api/belt-mobile/probe"; then
+                phase="$(jsonfilter -i "$lock/mobile-reply" -e '@.phase')"
+                [ "$phase" != approved ] || : >"$lock/approve"
+            fi
+            rm -f "$lock/mobile-reply"
+        fi
         sleep 5
         count=$((count + 5))
     done
@@ -452,5 +465,41 @@ pilot_finish_recovery() {
         mv "$parked" "$boot" || return 1
         sync || return 1
     fi
-    rm -f /etc/owrt-remote/belt-pending-stage
+    rm -f /etc/owrt-remote/belt-pending-stage || return 1
+    if [ "${fresh:-0}" = 1 ] && [ -f "$backup/fresh-restored" ]; then
+        local link=/etc/rc.d/S96owrt-remote-belt-recover helper=/etc/init.d/owrt-remote-belt-recover
+        [ "$(readlink "$link")" = ../init.d/owrt-remote-belt-recover ] &&
+            cmp -s "$stage/recovery.sh" "$helper" && rm -f "$link" "$helper" || return 1
+    fi
+}
+
+pilot_protected() {
+    local path
+    for path in /etc/config/network /etc/config/firewall /etc/config/podkop; do
+        if [ -f "$path" ]; then sha256sum "$path" || return 1
+        elif [ ! -e "$path" ] && [ ! -L "$path" ]; then printf 'absent  %s\n' "$path"
+        else return 1; fi
+    done
+}
+
+pilot_verify_snapshot() {
+    (cd "$backup/files" && sha256sum -c ../snapshot.sha256 >/dev/null) || die 'agent backup verification failed'
+    if [ "$fresh" != 1 ]; then
+        (cd "$backup" && sha256sum -c runtime.sha256 >/dev/null) || die 'runtime backup verification failed'
+    fi
+    [ "$(pilot_protected)" = "$(cat "$backup/protected")" ] || die 'network, firewall or Podkop changed'
+    [ "$(digest "$xray_config")" = "$json_sha" ] && [ "$(digest /etc/config/owrtremote)" = "$uci_sha" ] &&
+        [ "$(digest "$xray_bin")" = "$xray_sha" ] || die 'active profile or executable changed'
+    sh /usr/sbin/owrt-remote belt-boot-check || die 'cannot verify boot recovery after trial'
+    printf '%s\n' 'BELT_BACKUP_AND_BASELINE_OK'
+}
+
+
+pilot_baseline() {
+    local state fingerprint
+    state="$(pilot_protected)" || die 'protected baseline unavailable'
+    fingerprint="$(printf '%s\n' "$state" "$1" "$2" "$3" | sha256sum | cut -d' ' -f1)"
+    [ -z "${BELT_EXPECTED_BASELINE:-}" ] || [ "$fingerprint" = "$BELT_EXPECTED_BASELINE" ] ||
+        die 'protected baseline changed after audit'
+    printf 'BELT_BASELINE=%s\n' "$fingerprint"
 }

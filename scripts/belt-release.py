@@ -22,7 +22,7 @@ from belt_release import ASSETS, COMPATIBILITY, FORK, KEY_FINGERPRINT, file_info
 spec = importlib.util.spec_from_file_location("builder", ROOT / "scripts/prepare-belt-v126-agent.py")
 builder = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(builder)
-JOBS = {"operator-python310", "rehearsal", "hub-arm64"} | {
+JOBS = {"operator-python310", "rehearsal", "hub-arm64", "openwrt-cold-boot"} | {
     f"host-{version}-{arch}" for version in ("20.04", "22.04", "24.04", "26.04") for arch in ("amd64", "arm64")
 }
 
@@ -254,7 +254,10 @@ def sign_candidate(run, revision, key, destination, local_zip=None, artifact_id=
             raise ValueError("Signing key differs from the enrolled Belt key")
         output = root / "release"
         output.mkdir()
-        for name in ("local.manifest", "router-update.manifest"):
+        manifests = ["local.manifest", "router-update.manifest"]
+        if data["sequence"] >= 4:
+            manifests.append("mobile.sh")
+        for name in manifests:
             builder.sign(key, artifact / "agent" / name)
             subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", public, "-rawin",
                             "-in", artifact / "agent" / name,

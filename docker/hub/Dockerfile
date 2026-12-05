@@ -23,7 +23,7 @@ COPY --chmod=644 vps/owrt-remote-hub.py vps/mobile_api.py vps/hub_release.py vps
      vps/hub_import.py vps/hub_fleet_migration.py vps/hub_fleet_api.py vps/hub_fleet_driver.py \
      vps/hub_fleet_bootstrap.py vps/log-maintenance.py vps/update-public-key.pem vps/router-models.json ./
 COPY vps/static/ ./static/
-COPY --chmod=644 docker/hub/belt_runtime.py docker/hub/belt_token_bridge.py docker/hub/belt_release.py docker/hub/belt_fleet_update.py ./
+COPY --chmod=644 docker/hub/belt_runtime.py docker/hub/belt_token_bridge.py docker/hub/belt_release.py docker/hub/belt_fleet_update.py docker/hub/belt_mobile.py ./
 COPY --chmod=755 docker/hub/askpass.sh ./bin/askpass.sh
 RUN test -n "$HUB_SOURCE_SHA256" && test -n "$HUB_GIT_SHA" && \
     printf '%s  %s\n' "$HUB_SOURCE_SHA256" /opt/owrt-remote/owrt-remote-hub.py | sha256sum -c - && \

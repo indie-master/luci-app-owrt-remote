@@ -4,6 +4,22 @@ belt_pin=/etc/owrt-remote/belt-xray-boot.identity
 
 belt_boot_error() { log "Belt Xray boot: $*"; return 1; }
 
+# BusyBox/OpenWrt need not ship stat. Reject a pre-created writable tmp
+# directory or executable before any hash/check/exec sequence.
+belt_boot_owned() {
+    [ ! -L "$1" ] && LC_ALL=C ls -nd "$1" | awk -v owner="$(id -u)" 'NR==1 {
+        ok=($3==owner && substr($1,6,1)!="w" && substr($1,9,1)!="w")
+    } END {exit !ok}'
+}
+
+belt_runtime_safe() {
+    local dir="$(xray_runtime_dir)"
+    if [ ! -e "$dir" ]; then
+        [ ! -L "$dir" ] && (umask 077; mkdir "$dir") || [ -d "$dir" ] || return 1
+    fi
+    [ -d "$dir" ] && [ "$(readlink -f "$dir")" = "$dir" ] && belt_boot_owned "$dir"
+}
+
 belt_boot_path() {
     case "$1" in
         /tmp/owrt-xray/xray|/tmp/owrt-xray/xray_softfloat|/tmp/xray|/tmp/xray_softfloat)
@@ -17,6 +33,17 @@ belt_boot_path() {
         overlay|overlayfs) xray_cache_dir >/dev/null ;;
         *) belt_boot_error 'unverified persistent executable path' ;;
     esac
+}
+
+belt_cache_store() {
+    local store parent
+    store="$(xray_cache_dir)" || return 1
+    parent="$store"
+    while [ "$parent" != / ] && [ -n "$parent" ]; do
+        [ ! -L "$parent" ] || return 1
+        parent="${parent%/*}"
+    done
+    printf '%s' "$store"
 }
 
 belt_boot_identity() {
@@ -48,7 +75,12 @@ belt_boot_cache_valid() {
 belt_boot_prepare() (
     action="$1"
     path="$(xray_bin_path)"
-    belt_boot_path "$path" && [ -f "$path" ] && [ -x "$path" ] || return 1
+    if [ "$action" = fresh-check ]; then path=/tmp/belt-mobile-xray/core; fi
+    { [ "$action" = fresh-check ] || belt_boot_path "$path"; } && [ -f "$path" ] && [ -x "$path" ] || return 1
+    if [ "$action" != check ] && [ "$action" != fresh-check ] || [ -e "$(xray_runtime_dir)" ]; then
+        belt_runtime_safe || { belt_boot_error 'unsafe Xray runtime directory'; return 1; }
+    fi
+    case "$path" in /tmp/*) belt_boot_owned "$path" || return 1 ;; esac
     sha="$(xray_digest "$path")" || return 1
     size="$(wc -c <"$path" | tr -d ' ')"
     [ "$size" -gt 0 ] && [ "$size" -le 67108864 ] || return 1
@@ -57,7 +89,7 @@ belt_boot_prepare() (
         belt_boot_identity && [ "$sha $size $path" = "$original" ] ||
             { belt_boot_error 'installed binary differs from the enrolled boot identity'; return 1; }
     fi
-    if [ "$action" != fresh ]; then
+    if [ "$action" != fresh ] && [ "$action" != fresh-check ]; then
         pid="$(ubus call service list '{"name":"owrt-remote"}' | jsonfilter -e '@["owrt-remote"].instances.xray.pid')"
         case "$pid" in ''|0|*[!0-9]*) belt_boot_error 'running procd Xray PID unavailable'; return 1 ;; esac
         [ "$(xray_digest "/proc/$pid/exe")" = "$sha" ] &&
@@ -69,16 +101,20 @@ belt_boot_prepare() (
     case "$path" in /tmp/*)
         [ ! -L "$path" ] && [ "$(readlink -f "${path%/*}")" = "${path%/*}" ] || return 1
         belt_boot_capacity "$size" || return 1
-        store="$(xray_cache_dir)" || { belt_boot_error 'no verified persistent cache filesystem'; return 1; }
+        store="$(belt_cache_store)" || { belt_boot_error 'no verified persistent cache filesystem'; return 1; }
         cache="$store/belt-xray.$sha.gz"
-        if ! belt_boot_cache_valid "$cache" "$sha" "$size"; then
+        found=0
+        for cached in "$store"/*."$sha".gz; do
+            if belt_boot_cache_valid "$cached" "$sha" "$size"; then found=1; break; fi
+        done
+        if [ "$found" = 0 ]; then
             compressed="$(gzip -c "$path" | wc -c)"
             parent="$store"
             while [ ! -d "$parent" ]; do parent="${parent%/*}"; done
             [ "$compressed" -gt 0 ] && [ "$compressed" -le 16777216 ] &&
                 df -Pk "$parent" | awk -v need="$(( (compressed+1023)/1024 + 2048 ))" 'END {exit !($4 >= need)}' ||
                 { belt_boot_error 'insufficient Flash for compressed exact boot copy'; return 1; }
-            if [ "$action" != check ]; then
+            if [ "$action" != check ] && [ "$action" != fresh-check ]; then
                 xray_bootstrap_lock || return 1
                 trap 'xray_bootstrap_unlock' EXIT
                 xray_cache_save "$path" "$sha" && belt_boot_cache_valid "$cache" "$sha" "$size" ||
@@ -86,7 +122,7 @@ belt_boot_prepare() (
             fi
         fi ;;
     esac
-    [ "$action" != check ] || { printf 'BELT_BOOT_PREFLIGHT=%s %s\n' "$sha" "$size"; return 0; }
+    { [ "$action" != check ] && [ "$action" != fresh-check ]; } || { printf 'BELT_BOOT_PREFLIGHT=%s %s\n' "$sha" "$size"; return 0; }
     [ "$(xray_digest "$path")" = "$sha" ] || return 1
     if [ ! -f "$belt_pin" ]; then
         umask 077
@@ -101,7 +137,9 @@ belt_boot_prepare() (
 belt_boot_ready() (
     mode="$1"
     belt_boot_identity || { belt_boot_error 'missing or damaged boot identity'; return 1; }
+    belt_runtime_safe || { belt_boot_error 'unsafe Xray runtime directory'; return 1; }
     if [ -e "$path" ] || [ -L "$path" ]; then
+        case "$path" in /tmp/*) belt_boot_owned "$path" || return 1 ;; esac
         [ -x "$path" ] && [ "$(xray_digest "$path")" = "$sha" ] ||
             { belt_boot_error 'installed Xray checksum differs'; return 1; }
     else
@@ -109,7 +147,7 @@ belt_boot_ready() (
         case "$path" in /tmp/*) ;; *) belt_boot_error 'pinned Flash binary missing'; return 1 ;; esac
         dir="${path%/*}"
         [ ! -L "$dir" ] && { [ ! -e "$dir" ] || [ "$(readlink -f "$dir")" = "$dir" ]; } || return 1
-        belt_boot_capacity "$size" && xray_bootstrap_lock || return 1
+        belt_cache_store >/dev/null && belt_boot_capacity "$size" && xray_bootstrap_lock || return 1
         trap 'xray_bootstrap_unlock' EXIT
         if [ ! -e "$path" ] && [ ! -L "$path" ]; then
             xray_cache_restore "$sha" "$path" "$size" ||

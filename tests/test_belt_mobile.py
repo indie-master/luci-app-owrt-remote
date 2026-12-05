@@ -1,0 +1,169 @@
+"""One-device enrollment and the public signed mobile bootstrap."""
+import hashlib
+import io
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+import subprocess
+import tarfile
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+
+import belt_mobile as mobile
+import belt_token_bridge as bridge
+
+
+class Enrollment(unittest.TestCase):
+    def setUp(self):
+        self.release = {"sequence": 4, "revision": "a" * 40}
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+          create table routers(id text primary key, vless_uuid text, ssh_vless_uuid text, entry_port int,
+            ssh_entry_port int, vps_host text, vless_port int, vps_transport text, reverse_tag text,
+            ssh_reverse_tag text, deleted_at int, heartbeat_requires_identity int, last_seen int);
+          insert into routers values('test','a','b',18000,19000,'test.invalid',443,'ws','l','s',0,1,null);
+          create table belt_agent_token_migration(id text, vless_uuid text, legacy_allowed int, confirmed_at int,
+            primary key(id,vless_uuid));
+          create table router_xray_commands(router_id text,status text);
+          create table belt_agent_trials(router_id text primary key,task text);
+          create table router_logs(router_id text,last_sync int);
+        """)
+        self.clock = 100
+        self.online = True
+        self.reverse = True
+        self.profile_sha = "b" * 64
+        self.status = {"belt_agent_build": "4 " + self.release["revision"],
+                       "belt_applied_profile": {"sha256": self.profile_sha}}
+        self.api = types.SimpleNamespace(STATE_DIR=None, get_active_router=lambda conn, id: self.row(),
+            belt_pending_ids=lambda conn: {"test"} if self.row()["last_seen"] is None else set(),
+            row_to_router=lambda row: {"online": self.online, "status": self.status},
+            router_agent_token=bridge.scoped, build_openwrt_config_payload=lambda *a, **k: {})
+        self.handler = types.SimpleNamespace(app=types.SimpleNamespace(belt_legacy_token="a" * 48,
+                                             agent_token="b" * 48, public_url="https://test.invalid"))
+        for name, value in [("time.time", lambda: self.clock), ("offer", lambda state: self.release),
+                            ("adapter", lambda _: {"config": {}}), ("export_profile", lambda *a: {"vps_transport": "ws"}),
+                            ("reverse_ready", lambda row: self.reverse)]:
+            p = patch("belt_mobile." + name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.session = secrets.token_hex(32)
+
+    def row(self):
+        return self.db.execute("select * from routers").fetchone()
+
+    def issue(self, mode="fresh"):
+        with self.db:
+            return mobile.issue(self.db, self.row(), mode, self.release)
+
+    def post(self, action, **args):
+        payload = {"session": self.session, "build": "4 " + self.release["revision"], **args}
+        with self.db:
+            return mobile.process(self.handler, self.api, action, payload, self.db)
+
+    def test_scoped_fresh_and_trial_proof(self):
+        code = self.issue()
+        reply = self.post("claim", mode="fresh", code=code)
+        self.assertEqual(reply["config"]["hub_token"], bridge.scoped(self.row(), self.handler.app.agent_token))
+        self.assertNotEqual(reply["config"]["hub_token"], self.handler.app.belt_legacy_token)
+        with self.assertRaises(ValueError):
+            self.post("claim", mode="fresh", code=code)
+        self.assertEqual(self.post("resume"), reply)
+        self.assertNotIn(code, str(tuple(self.db.execute("select * from belt_mobile_enroll").fetchone())))
+        self.post("begin", profile=self.profile_sha)
+        self.assertEqual(self.post("probe")["phase"], "trial")
+        self.clock += 2
+        with self.db:
+            bridge.confirm(self.db, self.row())
+            self.db.execute("update routers set last_seen=?", (self.clock,))
+        self.reverse = False
+        self.assertEqual(self.post("probe")["phase"], "trial")
+        self.reverse = True
+        self.assertEqual(self.post("probe")["phase"], "approved")
+        self.assertEqual(self.post("finish")["phase"], "approved")
+        self.clock += 2
+        with self.db:
+            self.db.execute("update routers set last_seen=?", (self.clock,))
+        self.assertEqual(self.post("finish")["phase"], "awaiting_logs")
+        with self.db:
+            self.db.execute("insert into router_logs values('test',?)", (self.clock,))
+        self.assertEqual(self.post("finish")["phase"], "complete")
+        self.assertEqual(self.post("finish")["phase"], "complete")
+        self.assertFalse(self.db.execute("select 1 from belt_agent_trials").fetchone())
+
+    def test_expiry_revoke_and_binding(self):
+        code = self.issue()
+        self.clock += mobile.TTL
+        with self.assertRaises(ValueError):
+            self.post("claim", mode="fresh", code=code)
+        live = self.issue()
+        with self.db:
+            self.db.execute("update routers set ssh_entry_port=19222")
+        with self.assertRaises(ValueError):
+            self.post("claim", mode="fresh", code=live)
+        code = self.issue()
+        with self.db:
+            mobile.retire(self.db, self.db.execute("select * from belt_mobile_enroll").fetchone())
+        with self.assertRaises(ValueError):
+            self.post("claim", mode="fresh", code=code)
+
+    def test_legacy_identity_requires_individual_heartbeat_before_install(self):
+        with self.db:
+            self.db.execute("update routers set last_seen=50,heartbeat_requires_identity=0")
+            self.db.execute("insert into belt_agent_token_migration values('test','a',1,0)")
+        code = self.issue("migration")
+        args = dict(mode="migration", code=code, id="test", luci="a", ssh="b", token=self.handler.app.belt_legacy_token)
+        with self.assertRaises(ValueError):
+            self.post("claim", **{**args, "ssh": "wrong"})
+        with patch("belt_mobile.adapter", side_effect=RuntimeError("IPC unavailable")):
+            with self.assertRaises(RuntimeError):
+                self.post("claim", **args)
+        self.post("claim", **args)
+        with self.assertRaises(ValueError):
+            self.post("begin", profile=self.profile_sha)
+        self.clock += 2
+        with self.db:
+            bridge.confirm(self.db, self.row())
+            self.db.execute("update routers set last_seen=?", (self.clock,))
+        self.assertEqual(self.post("begin", profile=self.profile_sha)["phase"], "trial")
+
+    @unittest.skipUnless(os.environ.get("BELT_TEST_USIGN"), "needs the OpenWrt usign binary")
+    def test_owner_command_checks_real_usign_before_execution(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            key = root / "test.key"
+            subprocess.run(["openssl", "genpkey", "-algorithm", "Ed25519", "-out", key], check=True)
+            public = root / "belt-agent-public-key.pem"
+            subprocess.run(["openssl", "pkey", "-in", key, "-pubout", "-out", public], check=True)
+            der = subprocess.check_output(["openssl", "pkey", "-pubin", "-in", public, "-outform", "DER"])
+            script = root / "mobile.sh"
+            script.write_text('test "$1" = https://test.invalid && echo VERIFIED\n')
+            sig = root / "mobile.sh.sig"
+            subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", key, "-rawin", "-in", script, "-out", sig], check=True)
+            raw = io.BytesIO()
+            with tarfile.open(fileobj=raw, mode="w:gz") as tar:
+                for file in (script, sig):
+                    tar.add(file, arcname=file.name)
+            with patch.object(mobile, "KEY_FINGERPRINT", hashlib.sha256(der).hexdigest()), patch.object(
+                    mobile, "bundle", return_value=(self.release, raw.getvalue())):
+                command = mobile.command(root, self.handler.app.public_url)
+                for name in ("m", "sig"):
+                    handler = types.SimpleNamespace(send_bytes=lambda status, body, *a: (root / name).write_bytes(body))
+                    mobile.asset(handler, self.release["revision"], name, root)
+            (root / "usign").symlink_to(os.environ["BELT_TEST_USIGN"])
+            # Substitute only the network transport. usign, hash verification,
+            # the generated command and its working directory are real.
+            (root / "wget").write_text('#!/bin/sh\ncp "$FIXTURE/${3##*/}" "$2"\n')
+            (root / "wget").chmod(0o755)
+            env = dict(os.environ, PATH=str(root) + ":" + os.environ["PATH"], FIXTURE=str(root))
+            def execute():
+                return subprocess.run(["sh", "-c", command], env=env, text=True, capture_output=True)
+            result = execute()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("VERIFIED", result.stdout)
+            (root / "m").write_text("echo FORGED")
+            self.assertNotEqual(execute().returncode, 0)

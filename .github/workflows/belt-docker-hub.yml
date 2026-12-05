@@ -17,7 +17,7 @@ jobs:
         run: |
           git fetch --no-tags --depth=1 origin 7ff2cf43e2b400f1858d33a497110e2e161b4294
           sudo apt-get -qq update
-          sudo apt-get -qq install --no-install-recommends proot qemu-user-static
+          sudo apt-get -qq install --no-install-recommends proot qemu-user-static squashfs-tools
           python3 tests/run_belt_openwrt_boot.py
 
   operator-python310:
@@ -165,6 +165,11 @@ jobs:
           docker rm "$cold_xray" >/dev/null
           OWRT_TEST_BUSYBOX="$RUNNER_TEMP/busybox" BELT_AGENT_TEST_UCI="$RUNNER_TEMP/uci/uci" \
             BELT_AGENT_TEST_XRAY="$RUNNER_TEMP/cold-xray" python3 -m unittest -v tests.test_belt_boot
+          git init -q "$RUNNER_TEMP/usign"
+          git -C "$RUNNER_TEMP/usign" fetch --no-tags --depth=1 https://github.com/openwrt/usign.git c4c72b1b07945ee192361dc751291a7c98d6adcd
+          git -C "$RUNNER_TEMP/usign" checkout -q --detach FETCH_HEAD
+          gcc -O2 -o "$RUNNER_TEMP/usign/verify" "$RUNNER_TEMP/usign/"*.c
+          BELT_TEST_USIGN="$RUNNER_TEMP/usign/verify" PYTHONPATH=tests:vps:docker/hub python3 -m unittest -v tests.test_belt_mobile
           OWRT_TEST_BUSYBOX="$RUNNER_TEMP/busybox" PYTHONPATH=tests:vps python3 -m unittest \
             tests.test_file_manager.FileOperationTests.test_dependency_install_uses_busybox_without_a_timeout_command
           mkdir "$RUNNER_TEMP/ash"

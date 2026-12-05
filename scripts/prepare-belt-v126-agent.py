@@ -63,9 +63,13 @@ def agent_source(source):
 \t\texec''')
     source = replace(source, '\t[ "${OWRT_REMOTE_SERVICE_LOG:-0}" = 1 ] || printf',
                      '\tif [ "${OWRT_REMOTE_SERVICE_LOG:-0}" = 1 ]; then logger -t owrt-remote -- "$*"; return; fi\n\tprintf')
-    source = replace(source, 'run_xray() {', (ASSETS / "boot.sh").read_text() + "\nrun_xray() {")
+    source = replace(source, 'run_xray() {', (ASSETS / "boot.sh").read_text() + "\n" + (ASSETS / "fresh-stage.sh").read_text() + "\nrun_xray() {")
     source = replace(source, '\ncase "$cmd" in\n', """
 case "$cmd" in
+    belt-fresh-stage) belt_fresh_stage "$1" ;;
+    belt-boot-cache-dir) belt_cache_store ;;
+    belt-fresh-check) belt_boot_prepare fresh-check "$1" ;;
+    belt-boot-fresh) belt_boot_prepare fresh "$1" ;;
     belt-boot-check) belt_boot_prepare check ;;
     belt-boot-seal) belt_boot_prepare seal ;;
     belt-boot-restore) belt_boot_ready restore ;;
@@ -208,6 +212,8 @@ def prepare_bundle(stage, sequence=None, revision=None):
         return 1
     fi
 """).encode()
+        if name == "etc/init.d/owrt-remote":
+            data = replace(data.decode(), '\t/usr/sbin/owrt-remote wan-cleanup', '\t[ ! -f /tmp/owrt-remote-panel-update/lock/belt-trial ] || return 0\n\t/usr/sbin/owrt-remote wan-cleanup').encode()
         if name == "etc/hotplug.d/iface/99-owrt-remote":
             data = replace(data.decode(), 'if [ "$direct_wan" = 1 ]; then\n\t\t# Heartbeat',
                            '[ ! -d /tmp/owrt-remote-panel-update/lock ] && [ ! -e /etc/owrt-remote/belt-pending-stage ] || exit 0\n\tif [ "$direct_wan" = 1 ]; then\n\t\t# Heartbeat').encode()
@@ -240,6 +246,13 @@ def prepare_bundle(stage, sequence=None, revision=None):
         recovery.write_bytes((ASSETS / recovery.name).read_bytes())
         subprocess.run(["sh", "-n", str(recovery)], check=True)
         assets.append(recovery)
+    if sequence is not None and sequence >= 4:
+        for name in ("mobile.sh", "mobile-worker.sh", "token.sh"):
+            src = ROOT / "tools/set_belt_agent_token.sh" if name == "token.sh" else ASSETS / name
+            dest = stage / name
+            dest.write_text(src.read_text().replace("@SEQUENCE@", str(sequence)).replace("@REVISION@", revision))
+            subprocess.run(["sh", "-n", str(dest)], check=True)
+            assets.append(dest)
     outer = stage / "local.manifest"
     outer.write_text("OWRT_LOCAL_ROUTER_V126 1\n" + "".join(
         f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
@@ -296,7 +309,7 @@ def install_source(sequence=None, version=126):
     was_running="$(cat "$backup/running")" || return 1
     case "$was_running" in 0|1) ;; *) return 1 ;; esac
 """)
-    hooks = pilot_helpers() + (ASSETS / "pilot.sh").read_text()
+    hooks = pilot_helpers() + (ASSETS / "fresh.sh").read_text() + (ASSETS / "pilot.sh").read_text()
     source = replace(source, 'if [ -f "$backup/pending" ];then', hooks + '''
 if [ -f "$backup/pending" ];then
     [ "$action" != check ] || die 'pending agent update requires recovery'
@@ -422,13 +435,52 @@ fi""")
         source = replace(source, '        : >"$backup/complete";', f"""        printf '%s %s\\n' {sequence} "$manifest_hash" >"$trust.new"
         mv -f "$trust.new" "$trust"
         : >"$backup/complete";""")
+    if sequence is not None and sequence >= 4:
+        source = mobile_install_source(source)
     if version != 126:
         source = replace(source, "'version 126'", f"'version {version}'")
         source = replace(source, "'expected version 126'", f"'expected version {version}'")
         source = replace(source, '[ "$version" -lt 126 ] || { [ "$version" = 126 ]',
                          f'[ "$version" -lt {version} ] || {{ [ "$version" = {version} ]')
     return replace(source, "        matches || die 'installed files differ'",
-                   '        [ -n "$ROOT" ] || { pilot_confirm; pilot_activate_logs; }\n        matches || die \'installed files differ\'')
+                   '        [ -n "$ROOT" ] || { pilot_confirm; pilot_activate_logs; pilot_verify_snapshot; }\n        matches || die \'installed files differ\'')
+
+
+def mobile_install_source(source):
+    source = replace(source, 'safe "$key"\n', """if [ "$stage" = /root/.belt-mobile/bundle ] && [ -z "$ROOT" ] &&
+        [ "$(cat /root/.belt-mobile/mode)" = fresh ]; then
+    key="$stage/mobile.key"
+    [ "$(openssl pkey -pubin -in "$key" -outform DER | sha256sum | cut -d' ' -f1)" = 07ae393c94175269659562909b80c4a942ea29e207c948f6e15eeb8458bec506 ] || die 'fresh trust fingerprint mismatch'
+fi
+safe "$key"
+""")
+    source = replace(source, '            pilot_preflight\n', '            if [ "$fresh" = 1 ]; then fresh_preflight; else pilot_preflight; fi\n')
+    source = replace(source, '            : >"$scratch/snapshot.sha256"', """            : >"$scratch/snapshot.sha256"
+            if [ "$fresh" = 1 ]; then
+                : >"$scratch/files/.fresh"
+                (cd "$scratch/files" && sha256sum .fresh) >"$scratch/snapshot.sha256"
+            fi""")
+    source = replace(source, '[ -n "$ROOT" ] || pilot_backup', """if [ "$fresh" = 1 ]; then
+            rm -f "$backup/fresh-restored"
+            echo 1 >"$backup/log-new"
+            echo 0 >"$backup/log-running"
+            store="$(sh "$stage/files/usr/sbin/owrt-remote" belt-boot-cache-dir)" || die 'no persistent cache'
+            cache="$store/belt-xray.$(cat "$stage/fresh-core.sha256").gz"
+            [ -e "$cache" ] || printf '%s\n' "$cache" >"$backup/new-cache"
+            pilot_protected >"$backup/protected"
+        else [ -n "$ROOT" ] || pilot_backup; fi""")
+    source = replace(source, '[ -n "$ROOT" ] || pilot_stop_logs', 'if [ "$fresh" = 1 ]; then fresh_apply; else [ -n "$ROOT" ] || pilot_stop_logs; fi')
+    source = replace(source, '        [ "$was_running" = 0 ] || OWRT_BELT_TRANSACTION_START=1 "$service" restart',
+                     """        if [ "$fresh" = 1 ]; then
+            "$service" enable && OWRT_BELT_TRANSACTION_START=1 "$service" start
+        else [ "$was_running" = 0 ] || OWRT_BELT_TRANSACTION_START=1 "$service" restart; fi""")
+    source = replace(source, '[ -n "$ROOT" ] || { sh "$stage/files/usr/sbin/owrt-remote" belt-boot-restore && pilot_restore; } || return 1',
+                     '''if [ "$fresh" = 1 ]; then fresh_restore || return 1
+    else [ -n "$ROOT" ] || { sh "$stage/files/usr/sbin/owrt-remote" belt-boot-restore && pilot_restore; } || return 1; fi''')
+    source = replace(source, '[ -n "$ROOT" ] || pilot_restore_logs || return 1', '[ -n "$ROOT" ] || [ "$fresh" = 1 ] || pilot_restore_logs || return 1')
+    source = replace(source, '            sh "$stage/files/usr/sbin/owrt-remote" belt-boot-restore || die',
+                     '            [ "$fresh" = 1 ] || sh "$stage/files/usr/sbin/owrt-remote" belt-boot-restore || die')
+    return source
 
 
 if __name__ == "__main__":

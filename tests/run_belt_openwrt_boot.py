@@ -75,8 +75,7 @@ def device(tmp, version, arch, target, emulator):
     if f"DISTRIB_ARCH='{arch}'" not in info or f"DISTRIB_RELEASE='{version}'" not in info:
         raise ValueError("Firmware identity mismatch")
     (root / "var").symlink_to("tmp")
-    # Headers and configuration files supplied by the isolated fixture; all
-    # shell applets, libc, UCI and Xray execute with the requested firmware ABI.
+    # Give the extracted firmware a private UCI configuration and empty tmpfs.
     for folder in ("etc/config", "etc/owrt-remote", "tmp/owrt-xray", "overlay/owrt-remote/xray-cache", "proc"):
         (root / folder).mkdir(parents=True, exist_ok=True)
     (root / "etc/config/owrtremote").write_text("config owrtremote 'main'\n option xray_bin '/tmp/owrt-xray/xray'\n")

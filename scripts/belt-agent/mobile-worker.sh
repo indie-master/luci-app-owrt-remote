@@ -1,0 +1,57 @@
+#!/bin/sh
+set -eu
+set +x
+umask 077
+root=/root/.belt-mobile
+stage=$root/bundle
+cd "$stage"
+hub="$(cat "$root/hub")"
+mode="$(cat "$root/mode")"
+result() { printf '%s\n' "$1" >"$root/result.new" && mv "$root/result.new" "$root/result"; }
+post() {
+    curl -q --proto '=https' --fail --silent --show-error --connect-timeout 4 --max-time 10 --max-filesize 32768 \
+        -H 'Content-Type: application/json' --data-binary @"$2" -o "$root/reply" "$hub/api/belt-mobile/$1"
+}
+failed() {
+    rc=$?
+    [ "$rc" = 0 ] || {
+        post abort "$root/request" || true
+        result "HOLD. Этап: $step. Проверьте /root/.belt-mobile/worker.log и состояние локального восстановления."
+    }
+    exit "$rc"
+}
+step=preflight
+trap failed EXIT
+if [ "$mode" = fresh ]; then
+    step='подготовка чистого OpenWrt'
+    sh files/usr/sbin/owrt-remote belt-fresh-stage "$stage"
+fi
+sh install.sh check "$stage" >"$root/check"
+profile="$(sed -n 's/^BELT_PROFILE=\([a-f0-9]\{64\}\) .*/\1/p' "$root/check")"
+[ "${#profile}" = 64 ]
+sed "s/}$/,\"profile\":\"$profile\"}/" "$root/request" >"$root/begin"
+step='подтверждение исходного состояния'
+i=0
+until post begin "$root/begin"; do
+    i=$((i + 1)); [ "$i" -lt 8 ] || exit 1
+    sleep 3
+done
+BELT_EXPECTED_BASELINE="$(sed -n 's/^BELT_BASELINE=\([a-f0-9]\{64\}\)$/\1/p' "$root/check")"
+[ "${#BELT_EXPECTED_BASELINE}" = 64 ] && export BELT_EXPECTED_BASELINE || exit 1
+step='пробная установка'
+result 'Идёт пробная установка. Ожидание heartbeat, LuCI и SSH.'
+sh install.sh install "$stage"
+step='приёмка после установки'
+i=0
+while [ "$i" -lt 15 ]; do
+    /usr/sbin/owrt-remote heartbeat >/dev/null 2>&1 || true
+    /usr/sbin/owrt-remote logs-sync >/dev/null 2>&1 || true
+    if post finish "$root/request" && [ "$(jsonfilter -i "$root/reply" -e '@.phase')" = complete ]; then
+        result 'PASS. HUB подтвердил работающую сборку после установки, индивидуальный heartbeat, LuCI и SSH.'
+        : >"$root/complete"
+        rm -f "$root/offer" "$root/session" "$root/begin" "$root/request" "$root/reply"
+        exit 0
+    fi
+    sleep 4; i=$((i + 1))
+done
+exit 1
