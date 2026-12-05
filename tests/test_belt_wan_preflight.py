@@ -196,3 +196,25 @@ backup="$BACKUP"
         failed = subprocess.run([self.busybox, "ash", "-ec", shell + "pilot_activate_logs"],
                                 env={**env, "WORKER": "false"}, capture_output=True)
         self.assertEqual(failed.returncode, 23)
+
+    def test_restore_deleted_legacy_ram_journal_without_rewinding_live_cursor(self):
+        journal = self.root / "tmp/owrt-remote-logs"
+        journal.mkdir(parents=True)
+        for name, content in (("current.log", "old records"), ("journal-id", "j1"), ("sync-ack", "j1 4")):
+            (journal / name).write_text(content)
+        subprocess.run([self.busybox, "tar", "-cf", self.root / "global-logs.tar", "-C", self.root,
+                        "tmp/owrt-remote-logs"], check=True)
+        (self.root / "runtime.sha256").write_text(hashlib.sha256((self.root / "global-logs.tar").read_bytes()).hexdigest() + "  global-logs.tar\n")
+        for path in journal.iterdir():
+            path.unlink()
+        source = self.script.replace("for folder in /tmp/owrt-remote-logs /tmp/owrt-remote-log-runtime/fallback;",
+                                     f"for folder in {journal};").replace('member="${folder#/}"',
+                                     'member="tmp/owrt-remote-logs"')
+        run = [self.busybox, "ash", "-ec", source +
+               '\nsafe() { [ ! -L "$1" ]; }; backup=$1; pilot_restore_ram_logs', "test", str(self.root)]
+        subprocess.run(run, check=True)
+        self.assertEqual((journal / "current.log").read_text(), "old records")
+        self.assertEqual((journal / "sync-ack").read_text(), "j1 4")
+        (journal / "sync-ack").write_text("j1 11")
+        subprocess.run(run, check=True)
+        self.assertEqual((journal / "sync-ack").read_text(), "j1 11")

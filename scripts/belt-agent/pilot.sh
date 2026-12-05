@@ -180,7 +180,7 @@ pilot_check_heartbeat() {
 pilot_log_paths() {
     local folder used available
     files=''
-    for folder in /overlay/owrt-remote/logs /etc/owrt-remote/logs /tmp/owrt-remote-log-runtime/fallback; do
+    for folder in /tmp/owrt-remote-logs /overlay/owrt-remote/logs /etc/owrt-remote/logs /tmp/owrt-remote-log-runtime/fallback; do
         if [ -d "$folder" ]; then
             safe "$folder"
             files="$files ${folder#/}"
@@ -238,6 +238,14 @@ pilot_activate_logs() {
         "$service" enable || die 'could not enable Global Logs'
     fi
     if [ "$(cat "$backup/log-new")" = 1 ] || [ "$(cat "$backup/log-running")" = 1 ]; then
+        # Historical migrate discards most of a RAM-only journal if Flash
+        # storage is unavailable. Require successful lossless migration first.
+        if [ -f /tmp/owrt-remote-logs/current.log ] || [ -f /tmp/owrt-remote-logs/previous.log ]; then
+            local storage
+            storage="$(sh /usr/lib/owrt-remote/logs.sh status)" || die 'Global Logs storage unavailable'
+            printf '%s\n' "$storage" | grep -Fxq 'persistent=1' || die 'persistent storage required for the existing RAM journal'
+            sh /usr/lib/owrt-remote/logs.sh migrate || die 'existing Global Logs journal migration failed'
+        fi
         OWRT_BELT_TRANSACTION_START=1 "$service" start || die 'Global Logs did not start'
         local status attempt=0
         while [ "$attempt" -lt 10 ]; do
@@ -310,13 +318,40 @@ pilot_backup() {
     printf '%s\n' "$xray_sha" >"$backup/xray-binary.sha256"
     if [ -n "$files" ]; then tar -C / -cf "$backup/global-logs.tar" $files; fi
     (cd "$backup" && sha256sum log-new log-running S98owrt-remote-logs K11owrt-remote-logs owrtremote client.json client.path xray-version xray-binary.sha256 > runtime.sha256 &&
-        if [ -f global-logs.tar ]; then sha256sum global-logs.tar >>runtime.sha256; fi)
+        if [ -n "$files" ]; then sha256sum global-logs.tar >>runtime.sha256; fi)
 }
+
+# Restore lost tmpfs journals as units. A running or advanced journal
+# keeps its current cursor. Never unpack over live files or process locks.
+pilot_restore_ram_logs() (
+    local folder archive scratch member file
+    archive="$backup/global-logs.tar"
+    grep -Eq '^[a-f0-9]{64}  global-logs[.]tar$' "$backup/runtime.sha256" || return 0
+    scratch="$(mktemp -d /tmp/belt-logs.XXXXXX)" || return 1
+    trap 'rm -rf "$scratch"' EXIT
+    for folder in /tmp/owrt-remote-logs /tmp/owrt-remote-log-runtime/fallback; do
+        member="${folder#/}"
+        [ ! -e "$folder/current.log" ] && [ ! -e "$folder/previous.log" ] && [ ! -e "$folder/state" ] || continue
+        tar -tf "$archive" | grep -Fxq "$member/" || continue
+        safe "$folder"
+        tar -xf "$archive" -C "$scratch" "$member" || return 1
+        mkdir -p "$folder" || return 1
+        for file in "$scratch/$member"/*; do
+            [ -f "$file" ] && [ ! -L "$file" ] || continue
+            case "${file##*/}" in
+                current.log|previous.log|age|journal-id|total|sync-ack|sync-clear-ack|facts|heartbeat-ok|state|part.*) ;;
+                *) continue ;;
+            esac
+            safe "$folder/${file##*/}"
+            [ -e "$folder/${file##*/}" ] || cp -p "$file" "$folder/" || return 1
+        done
+    done
+)
 
 pilot_restore() {
     local path token saved config tmp
     (cd "$backup" && sha256sum -c runtime.sha256 >/dev/null) || return 1
-    pilot_stop_logs || return 1
+    pilot_stop_logs && pilot_restore_ram_logs || return 1
     path="$(cat "$backup/client.path")" || return 1
     case "$path" in /etc/xray/*) ;; *) return 1 ;; esac
     safe "$path"
