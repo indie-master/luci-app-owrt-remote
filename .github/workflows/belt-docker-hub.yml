@@ -6,6 +6,20 @@ on:
 permissions:
   contents: read
 jobs:
+  openwrt-cold-boot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Restore exact Xray on signed ARM64 and MIPS LE OpenWrt userspace
+        run: |
+          git fetch --no-tags --depth=1 origin 7ff2cf43e2b400f1858d33a497110e2e161b4294
+          sudo apt-get -qq update
+          sudo apt-get -qq install --no-install-recommends proot qemu-user-static
+          python3 tests/run_belt_openwrt_boot.py
+
   operator-python310:
     runs-on: ubuntu-22.04
     timeout-minutes: 5
