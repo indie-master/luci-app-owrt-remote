@@ -61,14 +61,20 @@ def main():
     fleet.verify = lambda *a, **k: belt_release.verify(*a, expected_key=test_pin, **k)
     app = hub.App(STATE / "hub.db", "isolated-session", "", URL)
     app.belt_legacy_token = secrets.token_hex(32)
+    migration = os.environ.get("BELT_LAB_MIGRATION") == "1"
     with app.conn() as db:
-        app.agent_token = bridge.initialize(db, STATE, app.belt_legacy_token)
+        if not migration:
+            app.agent_token = bridge.initialize(db, STATE, app.belt_legacy_token)
         db.commit()
         hub.upsert_router(db, dict(id="lab", name="lab", entry_port=18080, ssh_entry_port=19080,
                                    vps_host="127.0.0.1", admin_host="127.0.0.1", admin_port=18081,
                                    ssh_host="127.0.0.1", ssh_port=19081, vps_transport="ws", vless_port=18446,
                                    transport_security="tls"))
         db.execute("update routers set heartbeat_requires_identity=1, vps_transport='ws', transport_security='tls',vless_port=18446 where id='lab'")
+        if migration:
+            db.execute("update routers set heartbeat_requires_identity=0 where id='lab'")
+            db.commit()
+            app.agent_token = bridge.initialize(db, STATE, app.belt_legacy_token)
         row = dict(hub.get_active_router(db, "lab"))
     config = old.make_server_xray_config([row], listen_host="127.0.0.1", listen_port=18443)
     wss, = [v for v in config["inbounds"] if v["tag"] == "owrt-remote-wss"]
@@ -103,7 +109,13 @@ def main():
     # Use the same Owner-authorized creation method; request transport, stage,
     # heartbeat, logs and trial proofs take the real HTTPS routes thereafter.
     with app.conn() as db:
-        code = belt_mobile.issue(db, row, "fresh", fleet.offer(STATE))
+        code = belt_mobile.issue(db, row, "migration" if migration else "fresh", fleet.offer(STATE))
+    if migration:
+        payload = hub.build_openwrt_config_payload(row, URL, legacy_profile=belt_runtime.export_profile(config, row, URL))
+        settings = {k: payload[k] for k in ("vps_host", "vps_host_mode", "vps_port", "vps_transport", "vps_sni", "vps_ws_path",
+                     "vless_uuid", "ssh_vless_uuid", "reverse_tag", "ssh_reverse_tag", "ssh_host", "ssh_port", "admin_host", "admin_port")}
+        settings.update(hub_url=URL, hub_token=app.belt_legacy_token, router_id="lab", enabled="1", xray_bin="/tmp/owrt-xray/xray")
+        Path("/tmp/legacy-uci").write_text("config remote 'main'\n" + "".join(f" option {k} '{v}'\n" for k,v in settings.items()))
     (Path("/tmp") / "invitation").write_text(code)
     (Path("/tmp") / "command").write_text(belt_mobile.command(STATE, URL))
     while proc.poll() is None:
@@ -117,7 +129,10 @@ if __name__ == "__main__":
             db.row_factory = sqlite3.Row
             row = db.execute("select * from routers where id='lab'").fetchone()
             status = json.loads(row["status_json"])
-            assert row["last_seen"] > int(sys.argv[2]) and status.get("belt_applied_profile", {}).get("sha256")
+            assert row["last_seen"] > int(sys.argv[2]) and (status.get("belt_applied_profile") or {}).get("sha256")
+            history = db.execute("select content from router_logs where router_id='lab'").fetchone()[0]
+            text = history.decode("utf-8") if isinstance(history, bytes) else history
+            assert "загрузочная копия Xray и оба канала" in text and sys.argv[3] in text
             assert fleet.reverse_ready(row)
     else:
         main()

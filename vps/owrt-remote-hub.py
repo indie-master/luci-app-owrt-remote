@@ -19651,7 +19651,7 @@ class RouterUpdateManager:
                             if "BELT_BACKUP_AND_BASELINE_OK" not in output.splitlines():
                                 raise RuntimeError("Резервная копия и исходные контрольные суммы не подтверждены")
                             with self.app.conn() as conn:
-                                synced = conn.execute("select last_sync from router_logs where router_id=?", (row["id"],)).fetchone()
+                                synced = conn.execute("select min(last_sync,updated_at) from router_logs where router_id=?", (row["id"],)).fetchone()
                             if not synced or (synced[0] or 0) <= started:
                                 self.wake.wait(self.POLL_SECONDS)
                                 self.wake.clear()

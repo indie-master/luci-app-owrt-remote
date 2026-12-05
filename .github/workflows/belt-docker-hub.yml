@@ -74,7 +74,7 @@ jobs:
           python3 scripts/embed-file-manager.py --check
           python3 scripts/embed-hub-language.py --check
           python3 -m unittest tests.test_v126_tls_default tests.test_security_revision tests.test_reverse_firewall tests.test_xray_port_ownership tests.test_hub_update tests.test_hub_update_components tests.test_file_manager tests.test_mobile_api.MobileApiTests
-          git fetch --no-tags --depth=1 origin "$BELT_SOURCE" 74ceaa7c0d77e28fcc783d75806bef4777add87e e2efaf4a615efd52bb788a7c5ef3d9b97ef21deb 8975bf62f7dde46980c5bfea1642e6238d916ded
+          git fetch --no-tags --depth=1 origin "$BELT_SOURCE" 74ceaa7c0d77e28fcc783d75806bef4777add87e e2efaf4a615efd52bb788a7c5ef3d9b97ef21deb 8975bf62f7dde46980c5bfea1642e6238d916ded 990ed6897bdaf0c3208c37b746b048e16ff39f87
           PYTHONPATH=tests:vps:docker/hub python3 -m unittest tests.test_belt_upgrade_command tests.test_belt_release_pipeline tests.test_router_updates
       - name: Exercise dependency preparation on BusyBox without stat or timeout
         run: |
@@ -188,6 +188,7 @@ jobs:
           BELT_AGENT_TEST_XRAY: ${{ runner.temp }}/cold-xray
         run: |
           image="owrt-v126-ci:$(git rev-parse HEAD)"
+          python3 tests/run_belt_mobile_lab.py "$image" --migrate
           python3 tests/run_belt_mobile_lab.py "$image" --interrupt
           python3 tests/run_belt_mobile_lab.py "$image"
 

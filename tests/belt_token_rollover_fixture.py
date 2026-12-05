@@ -258,27 +258,32 @@ def verify_detached_update(directory, port, identity, known):
         def action(number, verb):
             stage = directory / f"seq{number}"
             return f"OWRT_V126_TEST_ROOT={device} {ash} {stage}/install.sh {verb} {stage}"
-        for number in (2, 3):
+        for number in (2, 3, 4):
             shutil.copytree(FIXTURE / f"seq{number}", directory / f"seq{number}")
         subprocess.run(remote + [action(2, "install")], check=True, stdout=subprocess.DEVNULL)
         build = device / "usr/share/owrt-remote/belt-agent-build"
+        second = build.read_bytes()
+        subprocess.run(remote + [action(3, "install")], check=True, stdout=subprocess.DEVNULL)
         previous = build.read_bytes()
+        assert previous.startswith(b"3 ") and second.startswith(b"2 ")
         gate = directory / "continue"
-        launcher = app.router_update_launch_script("belt3-reverse", f"while [ ! -e {gate} ]; do sleep 1; done; " + action(3, "install"))
+        launcher = app.router_update_launch_script("belt4-reverse", f"while [ ! -e {gate} ]; do sleep 1; done; " + action(4, "install"))
         # The fixture base image uses dash. The router runs BusyBox ash.
         launcher = launcher.replace("/bin/sh", ash)
         with subprocess.Popen(remote + [launcher + "\nsleep 8"], stdout=subprocess.PIPE, text=True) as client:
             assert client.stdout.readline().strip() == "OWRT_UPDATE_STARTED=1"
             client.kill()
         gate.touch()
-        result = Path("/tmp/owrt-remote-update-belt3-reverse/result")
+        result = Path("/tmp/owrt-remote-update-belt4-reverse/result")
         for _ in range(90):
             if result.is_file():
                 break
             time.sleep(1)
-        assert result.read_text().strip() == "0" and build.read_text().startswith("3 ")
-        subprocess.run(remote + [action(3, "rollback")], check=True, stdout=subprocess.DEVNULL)
+        assert result.read_text().strip() == "0" and build.read_text().startswith("4 ")
+        subprocess.run(remote + [action(4, "rollback")], check=True, stdout=subprocess.DEVNULL)
         assert build.read_bytes() == previous
+        subprocess.run(remote + [action(3, "rollback")], check=True, stdout=subprocess.DEVNULL)
+        assert build.read_bytes() == second
     finally:
         subprocess.run(master + ["-O", "exit", host], check=True)
 

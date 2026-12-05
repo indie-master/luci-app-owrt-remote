@@ -212,7 +212,7 @@ def process(handler, hub, action, payload, conn):
         ready = bool(new_heartbeat and status["online"] and live.get("belt_agent_build") == record["build"]
                      and profile.get("sha256") == record["profile"] and reverse_ready(row))
         if action == "finish" and record["phase"] == "approved" and ready:
-            logs = conn.execute("select last_sync from router_logs where router_id=?", (row["id"],)).fetchone()
+            logs = conn.execute("select min(last_sync,updated_at) from router_logs where router_id=?", (row["id"],)).fetchone()
             if not logs or (logs[0] or 0) <= record["started"]:
                 return {"phase": "awaiting_logs"}
             conn.execute("delete from belt_agent_trials where router_id=? and task=?",

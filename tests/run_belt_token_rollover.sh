@@ -44,19 +44,24 @@ openssl genpkey -algorithm Ed25519 -out "$scratch/test-key"
 openssl pkey -in "$scratch/test-key" -pubout -out "$fixture/test-public.pem"
 previous="$scratch/baseline"
 git -C "$root" worktree add --detach "$previous" e2efaf4a615efd52bb788a7c5ef3d9b97ef21deb
-python3 - "$previous" "$root" "$fixture" "$scratch/test-key" <<'PYTHON'
+deployed="$scratch/deployed"
+git -C "$root" worktree add --detach "$deployed" 990ed6897bdaf0c3208c37b746b048e16ff39f87
+python3 - "$previous" "$deployed" "$root" "$fixture" "$scratch/test-key" <<'PYTHON'
 import runpy, subprocess, sys
 from pathlib import Path
-previous, current, fixture, key = map(Path, sys.argv[1:])
-for tree, number in ((previous, 2), (current, 3)):
+previous, deployed, current, fixture, key = map(Path, sys.argv[1:])
+for tree, number in ((previous, 2), (deployed, 3), (current, 4)):
     builder = runpy.run_path(str(tree / "scripts/prepare-belt-v126-agent.py"))
     stage = fixture / f"seq{number}"
     revision = subprocess.check_output(["git", "-C", tree, "rev-parse", "HEAD"], text=True).strip()
     builder["prepare_bundle"](stage, number, revision)
+    if (stage / "mobile.sh").exists():
+        builder["sign"](key, stage / "mobile.sh")
     for name in ("local.manifest", "router-update.manifest"):
         builder["sign"](key, stage / name)
 PYTHON
 git -C "$root" worktree remove "$previous"
+git -C "$root" worktree remove "$deployed"
 ln -s busybox "$fixture/bin/ash"
 install -m 755 "$uci" "$fixture/bin/uci"
 install -m 755 "$busybox" "$fixture/bin/busybox"

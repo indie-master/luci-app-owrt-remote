@@ -202,6 +202,11 @@ def prepare_bundle(stage, sequence=None, revision=None):
             data = agent_source(data.decode()).encode()
         if name == "usr/lib/owrt-remote/control.sh":
             data = control_source(data.decode()).encode()
+        if name == "usr/lib/owrt-remote/logs.sh" and sequence is not None and sequence >= 4:
+            # openssl is already required by the verified installer. Some
+            # stock OpenWrt builds omit the BusyBox base64 applet entirely.
+            data = replace(data.decode(), r"""base64 <"$chunk" | tr -d '\r\n'""",
+                           'openssl base64 -A -in "$chunk" || { rm -f "$chunk"; log_close; return 1; }').encode()
         if name == "etc/init.d/owrt-remote-logs":
             data = replace(data.decode(), "start_service() {\n", """start_service() {
     [ ! -e /etc/owrt-remote/belt-pending-stage ] || [ "${OWRT_BELT_TRANSACTION_START:-0}" = 1 ] || return 1
@@ -486,6 +491,11 @@ safe "$key"
     source = replace(source, '[ -n "$ROOT" ] || pilot_restore_logs || return 1', '[ -n "$ROOT" ] || [ "$fresh" = 1 ] || pilot_restore_logs || return 1')
     source = replace(source, '            sh "$stage/files/usr/sbin/owrt-remote" belt-boot-restore || die',
                      '            [ "$fresh" = 1 ] || sh "$stage/files/usr/sbin/owrt-remote" belt-boot-restore || die')
+    source = replace(source, '        matches || die \'installed files differ\'', """        matches || die 'installed files differ'
+        if [ -z "$ROOT" ] && { [ "$(cat "$backup/log-new")" = 1 ] || [ "$(cat "$backup/log-running")" = 1 ]; }; then
+            sh /usr/lib/owrt-remote/logs.sh event 'Belt: подтверждены сборка агента, загрузочная копия Xray и оба канала' ok </dev/null ||
+                die 'could not journal the verified trial'
+        fi""")
     return source
 
 

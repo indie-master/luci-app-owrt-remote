@@ -31,7 +31,7 @@ class Enrollment(unittest.TestCase):
             primary key(id,vless_uuid));
           create table router_xray_commands(router_id text,status text);
           create table belt_agent_trials(router_id text primary key,task text);
-          create table router_logs(router_id text,last_sync int);
+          create table router_logs(router_id text,last_sync int,updated_at int);
         """)
         self.clock = 100
         self.online = True
@@ -90,7 +90,10 @@ class Enrollment(unittest.TestCase):
             self.db.execute("update routers set last_seen=?", (self.clock,))
         self.assertEqual(self.post("finish")["phase"], "awaiting_logs")
         with self.db:
-            self.db.execute("insert into router_logs values('test',?)", (self.clock,))
+            self.db.execute("insert into router_logs values('test',?,0)", (self.clock,))
+        self.assertEqual(self.post("finish")["phase"], "awaiting_logs")
+        with self.db:
+            self.db.execute("update router_logs set updated_at=?", (self.clock,))
         self.assertEqual(self.post("finish")["phase"], "complete")
         self.assertEqual(self.post("finish")["phase"], "complete")
         self.assertFalse(self.db.execute("select 1 from belt_agent_trials").fetchone())
