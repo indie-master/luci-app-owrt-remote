@@ -19457,9 +19457,14 @@ class RouterUpdateManager:
         if not blockers:
             try:
                 _, check = prepare_script(row, secrets.token_hex(16), data, package, keep_stage=False)
-                preflight = self._ssh(row, check, password, belt=True, timeout=35)
+                preflight = self._ssh(row, check, password, belt=True, timeout=180)
                 if not re.search(r"(?m)^BELT_PROFILE=[a-f0-9]{64} (tcp|ws) (none|tls)$", preflight):
                     raise RuntimeError("Устройство не подтвердило профиль подписанным preflight")
+                if data["sequence"] >= 4:
+                    boot = re.search(r"(?m)^BELT_BOOT_PREFLIGHT=([a-f0-9]{64}) ([1-9][0-9]*)$", preflight)
+                    if not boot:
+                        raise RuntimeError("Устройство не подтвердило возможность холодного запуска Xray")
+                    values["boot"] = boot[1]
                 version = re.search(r"(?m)^BELT_XRAY_VERSION=([0-9]+\.[0-9]+\.[0-9]+)$", preflight)
                 if version:
                     values["xray"] = version[1]
@@ -19468,6 +19473,8 @@ class RouterUpdateManager:
         fields = {"OpenWrt": "release", "Архитектура": "machine", "ABI": "abi", "Агент": "agent", "Xray": "xray",
                   "Транспорт": "transport", "Flash (КиБ)": "flash", "RAM (КиБ)": "ram"}
         diagnostics = [f"{label} · {values.get(key) or 'нет данных'}" for label, key in fields.items()]
+        if values.get("boot"):
+            diagnostics.append("SHA256 Xray для загрузки · " + values["boot"])
         diagnostics.extend(["SSH host key · проверен", "Ключ Belt · " + values.get("key", "нет данных"),
                             "Индивидуальный токен · " + ("подтверждён" if token else "не подтверждён")])
         self._set(index, state="error" if blockers else "success",
@@ -19518,7 +19525,7 @@ class RouterUpdateManager:
                 raise RuntimeError("До обновления не отвечают оба reverse-канала")
             stage, prepare = prepare_script(row, task, data, package)
             self._set(index, state="connecting", message="Проверяю устройство и подпись комплекта")
-            preflight = self._ssh(row, prepare, password, belt=True, timeout=35)
+            preflight = self._ssh(row, prepare, password, belt=True, timeout=180)
             match = re.search(r"(?m)^BELT_PROFILE=([a-f0-9]{64}) (tcp|ws) (none|tls)$", preflight)
             if not match:
                 raise RuntimeError("Устройство не подтвердило совместимость и хеш профиля")

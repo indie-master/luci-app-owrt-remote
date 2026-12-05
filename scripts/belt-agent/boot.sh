@@ -1,0 +1,120 @@
+# Included in the signed Belt agent. Store the identity separately from the
+# compressed payload so a different, internally consistent cache cannot win.
+belt_pin=/etc/owrt-remote/belt-xray-boot.identity
+
+belt_boot_error() { log "Belt Xray boot: $*"; return 1; }
+
+belt_boot_path() {
+    case "$1" in
+        /tmp/owrt-xray/xray|/tmp/owrt-xray/xray_softfloat|/tmp/xray|/tmp/xray_softfloat)
+            return 0 ;;
+        /*) case "$1" in *[!A-Za-z0-9._/-]*|*/../*|*/./*|*//*|*/..|*/.) return 1 ;; esac ;;
+        *) return 1 ;;
+    esac
+    local fs
+    fs="$(xray_cache_mount "$1" | awk '{print $2}')"
+    case "$fs" in squashfs|ubifs|jffs2|ext[234]|f2fs|btrfs) return 0 ;;
+        overlay|overlayfs) xray_cache_dir >/dev/null ;;
+        *) belt_boot_error 'unverified persistent executable path' ;;
+    esac
+}
+
+belt_boot_identity() {
+    [ -s "$belt_pin" ] && [ ! -L "$belt_pin" ] || return 1
+    read -r sha size path extra <"$belt_pin" || return 1
+    case "$sha" in ''|*[!0-9a-f]*) return 1 ;; esac
+    case "$size" in ''|*[!0-9]*|0*) return 1 ;; esac
+    [ "${#sha}" = 64 ] && [ "${#size}" -le 8 ] && [ "$size" -le 67108864 ] &&
+        [ -z "$extra" ] && belt_boot_path "$path"
+}
+
+belt_boot_capacity() {
+    local kib
+    kib=$(( ($1 + 1023) / 1024 + 4096 ))
+    awk -v need="$kib" '/^MemAvailable:/ && $2 >= need {ok=1} END {exit !ok}' /proc/meminfo &&
+        df -Pk /tmp | awk -v need="$kib" 'END {exit !($4 >= need)}' ||
+        belt_boot_error 'insufficient RAM or tmpfs space for cold restore'
+}
+
+belt_boot_cache_valid() {
+    local gz="$1" sha="$2" size="$3"
+    [ -f "$gz" ] && [ ! -L "$gz" ] && [ "$(wc -c <"$gz")" -le 16777216 ] &&
+        gzip -t "$gz" && [ "$(gzip -dc "$gz" | head -c "$((size + 1))" | sha256sum | cut -d' ' -f1)" = "$sha" ]
+}
+
+# check is read-only. seal is called under the signed transaction lock, before
+# any agent/service mutation. A missing pin may only be enrolled from the
+# current procd executable (or the independently authenticated fresh payload).
+belt_boot_prepare() (
+    action="$1"
+    path="$(xray_bin_path)"
+    belt_boot_path "$path" && [ -f "$path" ] && [ -x "$path" ] || return 1
+    sha="$(xray_digest "$path")" || return 1
+    size="$(wc -c <"$path" | tr -d ' ')"
+    [ "$size" -gt 0 ] && [ "$size" -le 67108864 ] || return 1
+    if [ -e "$belt_pin" ] || [ -L "$belt_pin" ]; then
+        original="$sha $size $path"
+        belt_boot_identity && [ "$sha $size $path" = "$original" ] ||
+            { belt_boot_error 'installed binary differs from the enrolled boot identity'; return 1; }
+    fi
+    if [ "$action" != fresh ]; then
+        pid="$(ubus call service list '{"name":"owrt-remote"}' | jsonfilter -e '@["owrt-remote"].instances.xray.pid')"
+        case "$pid" in ''|0|*[!0-9]*) belt_boot_error 'running procd Xray PID unavailable'; return 1 ;; esac
+        [ "$(xray_digest "/proc/$pid/exe")" = "$sha" ] &&
+            tr '\000' '\n' <"/proc/$pid/cmdline" | grep -Fxq -- "$(uci_get xray_config /etc/xray/owrt-remote-client.json)" ||
+            { belt_boot_error 'running Xray does not match the binary and active configuration'; return 1; }
+    else
+        [ "$sha" = "$2" ] || return 1
+    fi
+    case "$path" in /tmp/*)
+        [ ! -L "$path" ] && [ "$(readlink -f "${path%/*}")" = "${path%/*}" ] || return 1
+        belt_boot_capacity "$size" || return 1
+        store="$(xray_cache_dir)" || { belt_boot_error 'no verified persistent cache filesystem'; return 1; }
+        cache="$store/belt-xray.$sha.gz"
+        if ! belt_boot_cache_valid "$cache" "$sha" "$size"; then
+            compressed="$(gzip -c "$path" | wc -c)"
+            parent="$store"
+            while [ ! -d "$parent" ]; do parent="${parent%/*}"; done
+            [ "$compressed" -gt 0 ] && [ "$compressed" -le 16777216 ] &&
+                df -Pk "$parent" | awk -v need="$(( (compressed+1023)/1024 + 2048 ))" 'END {exit !($4 >= need)}' ||
+                { belt_boot_error 'insufficient Flash for compressed exact boot copy'; return 1; }
+            if [ "$action" != check ]; then
+                xray_bootstrap_lock || return 1
+                trap 'xray_bootstrap_unlock' EXIT
+                xray_cache_save "$path" "$sha" && belt_boot_cache_valid "$cache" "$sha" "$size" ||
+                    { belt_boot_error 'verified cache publication failed'; return 1; }
+            fi
+        fi ;;
+    esac
+    [ "$action" != check ] || { printf 'BELT_BOOT_PREFLIGHT=%s %s\n' "$sha" "$size"; return 0; }
+    [ "$(xray_digest "$path")" = "$sha" ] || return 1
+    if [ ! -f "$belt_pin" ]; then
+        umask 077
+        tmp="$(mktemp "$belt_pin.XXXXXX")" || return 1
+        printf '%s %s %s\n' "$sha" "$size" "$path" >"$tmp" && sync &&
+            mv -f "$tmp" "$belt_pin" && sync || { rm -f "$tmp"; return 1; }
+    fi
+)
+
+# During a trial a missing or changed executable is a failed trial. During
+# boot and early rollback only the exact pinned bytes may repopulate tmpfs.
+belt_boot_ready() (
+    mode="$1"
+    belt_boot_identity || { belt_boot_error 'missing or damaged boot identity'; return 1; }
+    if [ -e "$path" ] || [ -L "$path" ]; then
+        [ -x "$path" ] && [ "$(xray_digest "$path")" = "$sha" ] ||
+            { belt_boot_error 'installed Xray checksum differs'; return 1; }
+    else
+        [ "$mode" != trial ] || { belt_boot_error 'trial Xray is missing'; return 1; }
+        case "$path" in /tmp/*) ;; *) belt_boot_error 'pinned Flash binary missing'; return 1 ;; esac
+        dir="${path%/*}"
+        [ ! -L "$dir" ] && { [ ! -e "$dir" ] || [ "$(readlink -f "$dir")" = "$dir" ]; } || return 1
+        belt_boot_capacity "$size" && xray_bootstrap_lock || return 1
+        trap 'xray_bootstrap_unlock' EXIT
+        if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+            xray_cache_restore "$sha" "$path" "$size" ||
+                { belt_boot_error 'exact boot cache missing or corrupt'; return 1; }
+        fi
+    fi
+    [ "$(xray_bin_path)" = "$path" ] && [ "$(xray_digest "$path")" = "$sha" ]
+)

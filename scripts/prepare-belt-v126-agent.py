@@ -22,6 +22,14 @@ def replace(source, old, new, count=1):
 
 
 def agent_source(source):
+    # Keep upstream signed files byte-identical. Apply the reviewed optional
+    # exact-cache parameters only when building the Belt agent.
+    with tempfile.TemporaryDirectory() as work:
+        agent = Path(work) / "files/usr/sbin/owrt-remote"
+        agent.parent.mkdir(parents=True)
+        agent.write_text(source)
+        subprocess.run(["git", "apply", str(ASSETS / "xray-cache.patch")], cwd=work, check=True)
+        source = agent.read_text()
     legacy = subprocess.check_output(
         ["git", "show", f"{BELT_BASE}:files/usr/sbin/owrt-remote"], cwd=ROOT, text=True)
     logs = legacy[legacy.index("log_post_json_bounded()"):legacy.index("heartbeat_base_from_endpoint()")]
@@ -54,17 +62,47 @@ def agent_source(source):
 \t\texec''')
     source = replace(source, '\t[ "${OWRT_REMOTE_SERVICE_LOG:-0}" = 1 ] || printf',
                      '\tif [ "${OWRT_REMOTE_SERVICE_LOG:-0}" = 1 ]; then logger -t owrt-remote -- "$*"; return; fi\n\tprintf')
-    source = replace(source, '\tensure_xray_available_with_retry || die "cannot prepare Xray for tunnel"',
-                     '\t[ -x "$(xray_bin_path)" ] || die "installed Xray is missing"')
-    source = replace(source, '\txray_control_dispatch "$response" || log',
-                     '\t[ -d /tmp/owrt-remote-panel-update/lock ] || xray_control_dispatch "$response" || log')
-    source = replace(source, '\txray_config="$(render_client_config)" || die "cannot create Xray configuration"',
-                     """\tif [ -f /tmp/owrt-remote-panel-update/lock/belt-trial ]; then
+    source = replace(source, 'run_xray() {', (ASSETS / "boot.sh").read_text() + "\nrun_xray() {")
+    source = replace(source, '\ncase "$cmd" in\n', """
+case "$cmd" in
+    belt-boot-check) belt_boot_prepare check ;;
+    belt-boot-seal) belt_boot_prepare seal ;;
+    belt-boot-restore) belt_boot_ready restore ;;
+""")
+    source = replace(source, '\tensure_xray_available >&2 || return 1',
+                     '\tbelt_boot_ready trial >&2 || return 1')
+    start = source.index('\twait_for_selected_wan || return 1\n', source.index('run_xray() {'))
+    end = source.index('\t[ -n "$xray_config" ]', start)
+    source = source[:start] + """    if [ -f /tmp/owrt-remote-panel-update/lock/belt-trial ]; then
+        belt_boot_ready trial || die "trial Xray identity differs"
         xray_config="$(uci_get xray_config /etc/xray/owrt-remote-client.json)"
         validate_xray_config "$xray_config" || return 1
     else
-        xray_config="$(render_client_config)" || die "cannot create Xray configuration"
-    fi""")
+        local delay=5
+        while truthy "$(uci_get enabled 0)" && ! xray_control_stopped; do
+            if belt_boot_ready restore && wait_for_selected_wan &&
+                xray_config="$(render_client_config)"; then break; fi
+            [ "${OWRT_REMOTE_SERVICE_LOG:-0}" = 1 ] || return 1
+            log "Belt Xray: повтор загрузки через ${delay}s"
+            sleep "$delay"
+            delay=60
+        done
+    fi
+    xray_control_stopped && return 0
+    truthy "$(uci_get enabled 0)" || return 1
+    xray_bin="$(xray_bin_path)"
+""" + source[end:]
+    source = replace(source, '\twhile truthy "$(uci_get wan_direct 0)"; do',
+                     '\twhile truthy "$(uci_get wan_direct 0)"; do\n\t\txray_control_stopped && return 1')
+    source = replace(source, 'wan_reconcile_xray() {\n',
+                     'wan_reconcile_xray() {\n\t[ ! -d /tmp/owrt-remote-panel-update/lock ] && [ ! -e /etc/owrt-remote/belt-pending-stage ] || return 0\n')
+    source = replace(source, 'heartbeat_apply_hub_update() {\n',
+                     'heartbeat_apply_hub_update() {\n\t[ ! -d /tmp/owrt-remote-panel-update/lock ] && [ ! -e /etc/owrt-remote/belt-pending-stage ] || return 0\n')
+    source = replace(source, '\txray_control_dispatch "$response" || log',
+                     '\t[ -d /tmp/owrt-remote-panel-update/lock ] || [ -e /etc/owrt-remote/belt-pending-stage ] || xray_control_dispatch "$response" || log')
+    source = replace(source, '\tensure_xray_available\n', '\tbelt_boot_ready trial || return 1\n')
+    source = replace(source, '\txray_prepare_timed install_xray_tmp\n', '\tbelt_boot_ready restore\n')
+    source = replace(source, '\txray_prepare_timed prepare_xray\n', '\tbelt_boot_ready restore\n')
     return source
 
 
@@ -170,8 +208,8 @@ def prepare_bundle(stage, sequence=None, revision=None):
     fi
 """).encode()
         if name == "etc/hotplug.d/iface/99-owrt-remote":
-            data = replace(data.decode(), 'if /etc/init.d/owrt-remote restart',
-                           '[ ! -e /etc/owrt-remote/belt-pending-stage ] || exit 0\n\tif /etc/init.d/owrt-remote restart').encode()
+            data = replace(data.decode(), 'if [ "$direct_wan" = 1 ]; then\n\t\t# Heartbeat',
+                           '[ ! -d /tmp/owrt-remote-panel-update/lock ] && [ ! -e /etc/owrt-remote/belt-pending-stage ] || exit 0\n\tif [ "$direct_wan" = 1 ]; then\n\t\t# Heartbeat').encode()
         if name == "www/cgi-bin/owrt-remote":
             data = b"\n".join(line for line in data.split(b"\n")
                               if b'class="routerNavItem routerDonate"' not in line
@@ -272,7 +310,7 @@ if [ -f "$backup/pending" ];then
         [ -n "$ROOT" ] || pilot_verify_restored_service || return 1
     fi''')
     source = replace(source, '    for path in $paths;do\n        if [ -f "$backup/files/$path.missing" ];then rm',
-                     '''    [ -n "$ROOT" ] || pilot_restore || return 1
+                     '''    [ -n "$ROOT" ] || { sh "$stage/files/usr/sbin/owrt-remote" belt-boot-restore && pilot_restore; } || return 1
     for path in $(printf '%s\n' $paths | grep -Fxv etc/init.d/owrt-remote) etc/init.d/owrt-remote; do
         if [ -f "$backup/files/$path.missing" ];then rm''')
     source = replace(source, 'then rm -f "$ROOT/$path"\n',
@@ -314,6 +352,7 @@ fi""")
         source = replace(source, 'case "$action" in\n', '''case "$action" in
     recover)
         if [ -z "$ROOT" ]; then
+            sh "$stage/files/usr/sbin/owrt-remote" belt-boot-restore || die 'early recovery requires the exact Xray executable'
             if [ -L /etc/rc.d/.belt-S99owrt-remote ] && ! "$service" running; then
                 OWRT_BELT_TRANSACTION_START=1 "$service" start || die 'boot recovery could not start the agent'
             fi

@@ -1,0 +1,68 @@
+diff --git a/files/usr/sbin/owrt-remote b/files/usr/sbin/owrt-remote
+index 5063e60..517fd5d 100644
+--- a/files/usr/sbin/owrt-remote
++++ b/files/usr/sbin/owrt-remote
+@@ -1589,15 +1589,17 @@ xray_digest() {
+ xray_cache_save() (
+ 	# A subshell already isolates these variables (BusyBox ash rejects local here).
+ 	bin="$1"
++	expected="${2:-}"
++	digest="$(xray_digest "$bin")" || return 1
++	[ -z "$expected" ] || [ "$digest" = "$expected" ] || return 1
+ 	[ -s "$bin" ] && [ -x "$bin" ] || return 1
+ 	"$bin" version >/dev/null 2>&1 || return 1
+-	xray_requires_legacy_replacement "$bin" && return 1
++	if [ -z "$expected" ]; then xray_requires_legacy_replacement "$bin" && return 1; fi
+ 	store="$(xray_cache_dir)" || { log 'Xray: постоянный кэш недоступен; после перезагрузки потребуется загрузка из сети'; return 1; }
+-	asset="$(xray_release_asset)" || return 1
+-	digest="$(xray_digest "$bin")" || return 1
++	if [ -n "$expected" ]; then asset=belt-xray; else asset="$(xray_release_asset)" || return 1; fi
+ 	target="$store/$asset.$digest.gz"
+ 	# An existing valid copy requires no Flash writes, including after reboot.
+-	if [ -s "$target" ] && gzip -t "$target" 2>/dev/null && [ "$(gzip -dc "$target" | sha256sum | cut -d' ' -f1)" = "$digest" ]; then return 0; fi
++	if [ ! -L "$target" ] && [ -f "$target" ] && [ -s "$target" ] && gzip -t "$target" 2>/dev/null && [ "$(gzip -dc "$target" | sha256sum | cut -d' ' -f1)" = "$digest" ]; then return 0; fi
+ 	umask 077
+ 	mkdir -p "$store" || return 1
+ 	chmod 700 "$store" || return 1
+@@ -1623,17 +1625,24 @@ xray_cache_save() (
+ 	# bootable copy. No Flash sync is performed by Heartbeat or normal startup.
+ 	sync || return 1
+ 	# Only after publishing the replacement may the previous copy be removed.
+-	for old in "$store"/*.gz; do [ "$old" = "$target" ] || rm -f "$old"; done
++	[ -z "$expected" ] || return 0
++	for old in "$store"/*.gz; do
++		case "${old##*/}" in belt-xray.*.gz) continue ;; esac
++		[ "$old" = "$target" ] || rm -f "$old"
++	done
+ 	log "Xray: сжатая загрузочная копия сохранена на постоянном разделе; bytes=$(wc -c <"$target")"
+ )
+ xray_cache_restore() (
+ 	store="$(xray_cache_dir)" || return 1
+-	dir="$(xray_runtime_dir)"; mkdir -p "$dir" || return 1
++	expected="${1:-}"
++	destination="${2:-$(xray_runtime_dir)/xray}"
++	dir="${destination%/*}"; mkdir -p "$dir" || return 1
+ 	temp="$(mktemp "$dir/.restore.XXXXXX")" || return 1
+ 	trap 'rm -f "$temp"' EXIT
+ 	trap 'exit 1' INT TERM
+ 	for cache in "$store"/*.gz; do
+-		[ -s "$cache" ] || continue
++		[ ! -L "$cache" ] && [ -f "$cache" ] && [ -s "$cache" ] || continue
++		[ -z "$expected" ] || [ "$cache" = "$store/belt-xray.$expected.gz" ] || continue
+ 		[ "$(wc -c <"$cache")" -le 16777216 ] || continue
+ 		digest="${cache%.gz}"; digest="${digest##*.}"
+ 		case "$digest" in ''|*[!0-9a-f]*) continue ;; esac
+@@ -1643,9 +1652,11 @@ xray_cache_restore() (
+ 		gzip -dc "$cache" | head -c 67108865 >"$temp"
+ 		size="$(wc -c <"$temp")"
+ 		[ "$size" -le 67108864 ] && [ "$(xray_digest "$temp")" = "$digest" ] || continue
++		[ -z "$expected" ] || [ "$size" = "$3" ] || return 1
+ 		chmod 755 "$temp" && "$temp" version >/dev/null 2>&1 || continue
+-		xray_validate_transport_binary "$temp" || continue
+-		mv -f "$temp" "$dir/xray" || return 1
++		if [ -z "$expected" ]; then xray_validate_transport_binary "$temp" || continue; fi
++		mv -f "$temp" "$destination" || return 1
++		[ -z "$expected" ] || return 0
+ 		if [ "$(uci_get xray_bin '')" != "$dir/xray" ]; then
+ 			uci set "$CONFIG.$SECTION.xray_bin=$dir/xray" && uci commit "$CONFIG" || return 1
+ 		fi
