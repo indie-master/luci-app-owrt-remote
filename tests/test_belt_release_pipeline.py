@@ -76,7 +76,13 @@ class BeltReleaseTests(unittest.TestCase):
             self.verify(expected_key=fingerprint(self.key))
 
     def test_belt_one_consumes_signed_sequence_two(self):
-        baseline = "74ceaa7c0d77e28fcc783d75806bef4777add87e"
+        self.check_existing_hub("74ceaa7c0d77e28fcc783d75806bef4777add87e", 1)
+
+    def test_belt_two_consumes_signed_sequence_three(self):
+        self.check_existing_hub("e2efaf4a615efd52bb788a7c5ef3d9b97ef21deb", 2)
+
+    def check_existing_hub(self, baseline, previous):
+        self.data["sequence"] = previous + 1
         original = self.root / "belt_one.py"
         original.write_bytes(subprocess.check_output(
             ["git", "show", f"{baseline}:docker/hub/belt_fleet_update.py"], cwd=ROOT))
@@ -85,9 +91,9 @@ class BeltReleaseTests(unittest.TestCase):
         catalog = state / "belt-release"
         catalog.mkdir(parents=True)
         (state / "belt-agent-public-key.pem").write_bytes(self.key.read_bytes())
-        (state / "belt-hub-release.json").write_text(json.dumps({"sequence": 1, "sha256": "b" * 64}))
+        (state / "belt-hub-release.json").write_text(json.dumps({"sequence": previous, "sha256": "b" * 64}))
         bundle = self.root / "bundle"
-        pipeline.builder.prepare_bundle(bundle, 2, self.data["revision"])
+        pipeline.builder.prepare_bundle(bundle, previous + 1, self.data["revision"])
         for name in ("local.manifest", "router-update.manifest"):
             pipeline.builder.sign(self.private, bundle / name)
         package = catalog / "belt-agent.tar.gz"
@@ -99,7 +105,7 @@ class BeltReleaseTests(unittest.TestCase):
         with patch.object(old, "verify", lambda *args, **kw: verify(
                 *args, expected_key=fingerprint(self.key), **kw)):
             offer, payload = old.offer(state, with_agent=True)
-            self.assertEqual(offer["sequence"], 2)
+            self.assertEqual(offer["sequence"], previous + 1)
             self.assertEqual(payload, package.read_bytes())
             _, check = old.prepare_script({"id": "test", "vless_uuid": "luci", "ssh_vless_uuid": "ssh"},
                                           "abc-123", offer, payload)
@@ -294,7 +300,7 @@ pilot_restore || exit 99
         subprocess.run(["python3", checkout / "scripts/prepare-belt-v126-agent.py", "--key", self.private,
                         "--output", pilot_bundle], check=True)
         old = subprocess.check_output(["git", "show", f"{pipeline.builder.BELT_BASE}:files/usr/sbin/owrt-remote"], cwd=ROOT)
-        for previous in ("v119", "agent01"):
+        for previous in ("v119", "agent01", "unmarked", "partial", "complete"):
             with self.subTest(previous=previous):
                 fixture = stock.V126RouterPatchTests()
                 fixture.setUp()
@@ -313,6 +319,18 @@ pilot_restore || exit 99
                     fixture.stage = pilot_bundle
                     result = fixture.action("install")
                     self.assertEqual(result.returncode, 0, result.stderr)
+                log_service = fixture.device / "etc/init.d/owrt-remote-logs"
+                log_helper = fixture.device / "usr/lib/owrt-remote/logs.sh"
+                if previous in ("unmarked", "partial", "complete"):
+                    agent.write_bytes(subprocess.check_output(
+                        ["git", "show", "8975bf62f7dde46980c5bfea1642e6238d916ded:files/usr/sbin/owrt-remote"], cwd=ROOT))
+                    self.assertEqual(file_info(agent)["sha256"], "8aef149674645cc3bb24dae8b9d0a3ccb59ea065906616dba8f64398e390f8d2")
+                    (fixture.device / "usr/share/owrt-remote/panel-version").unlink()
+                    if previous != "unmarked":
+                        log_helper.write_bytes(b"old helper")
+                    if previous == "complete":
+                        log_service.write_bytes(b"old service")
+                saved = {p: p.read_bytes() if p.exists() else None for p in (log_helper, log_service)}
                 previous_agent = agent.read_bytes()
 
                 fixture.stage = self.root / ("candidate-" + previous)
@@ -324,8 +342,12 @@ pilot_restore || exit 99
                 self.assertEqual(result.returncode, 0, result.stderr)
                 build = fixture.device / "usr/share/owrt-remote/belt-agent-build"
                 self.assertEqual(build.read_text().split(), [str(sequence), self.data["revision"]])
+                for p in saved:
+                    self.assertTrue(p.stat().st_mode & 0o111)
                 result = fixture.action("rollback")
                 self.assertEqual(result.returncode, 0, result.stderr)
+                for p, contents in saved.items():
+                    self.assertEqual(p.read_bytes() if p.exists() else None, contents)
                 self.assertEqual(agent.read_bytes(), previous_agent)
                 self.assertFalse(build.exists())
                 fixture.preserved()

@@ -34,3 +34,21 @@ start() {
         return 1
     fi
 }
+
+# A separate session survives loss of SSH or termination of the detached
+# updater group. Only the transaction that armed this helper owns this lock.
+watch_installer() {
+    local pid="$1" expected="$2" started="$3" marker lock
+    marker=/etc/owrt-remote/belt-pending-stage
+    lock=/tmp/owrt-remote-panel-update/lock
+    while [ "$(cat "$marker" 2>/dev/null)" = "$expected" ] &&
+        [ "$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null)" = "$started" ]; do
+        sleep 2
+    done
+    [ "$(cat "$marker" 2>/dev/null)" = "$expected" ] || return 0
+    if [ "$(cat "$lock/pid" 2>/dev/null)" = "$pid" ]; then
+        rm -f "$lock/pid" "$lock/approve" "$lock/heartbeat.json" "$lock/belt-awaiting" "$lock/belt-trial" "$lock/belt-cancel" &&
+            rmdir "$lock" || return 1
+    fi
+    start
+}

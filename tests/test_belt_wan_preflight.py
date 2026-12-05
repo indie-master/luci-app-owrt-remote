@@ -76,10 +76,10 @@ else:
         config = self.root / "owrtremote"
         config.write_text("config owrtremote 'main'\n" + "".join(
             f"option {key} '{value}'\n" for key, value in {
-                "wan_direct": int(direct), "wan_interface": "wan", "wan_dns": "192.0.2.53",
+                "wan_direct": int(bool(direct)), "wan_interface": "wan", "wan_dns": "192.0.2.53",
                 "vps_transport": transport, "tls_server_name": HOST, "vps_ws_path": "/ws/",
                 "vless_uuid": IDS[0], "ssh_vless_uuid": IDS[1], "vps_host": HOST,
-            }.items()))
+            }.items() if key != "wan_direct" or direct is not None))
         if transport == "tcp":
             raw = "\n".join((HOST, "443", *IDS)) + "\n"
             (self.root / "tcp.sha").write_text(hashlib.sha256(raw.encode()).hexdigest())
@@ -130,6 +130,7 @@ else:
 
     def test_direct_disabled_and_legacy_tcp(self):
         self.check(direct=False, addresses=(HOST, HOST), rc=1)
+        self.check(direct=None, addresses=(HOST, HOST), rc=1)
         self.check(direct=False, addresses=(HOST, ADDRESS), failure="vps-ssh-interconn: settings.address")
         self.check(transport="tcp")
 

@@ -87,10 +87,12 @@ def health():
     raise RuntimeError(f"HUB HTTPS did not become ready: {failure}")
 
 
-def heartbeat(identifier, token, accepted=True, *, new=False, ignored=False):
+def heartbeat(identifier, token, accepted=True, *, new=False, ignored=False, unmarked=False):
     # Both shipped shell agents use real curl and TLS verification.
     config = Path("/tmp/fixture-routers") / identifier
     agent = "/fixture/agent-v126" if new else "/fixture/owrt-remote"
+    if unmarked:
+        agent = "/fixture/agent-unmarked"
     setting = "OWRT_REMOTE_CONFIG_DIR" if new else "OWRT_REMOTE_UCI_CONFIG_DIR"
     if new:
         (config / "delta").mkdir(exist_ok=True)
@@ -232,6 +234,55 @@ def verify_password_file_manager(row, directory, hostkey):
     print("File Manager password SSH: pinned key, mkdir, upload, list, download and delete PASS")
 
 
+def verify_detached_update(directory, port, identity, known):
+    """Run the stock launcher over an SSH reverse forward; drop its client mid-task."""
+    import importlib.util
+    import shutil
+    spec = importlib.util.spec_from_file_location("detached_hub", "/opt/owrt-remote/owrt-remote-hub.py")
+    app = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(app)
+    base = ["ssh", "-i", str(identity), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+            "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known}"]
+    host = "root@127.0.0.1"
+    master = base + ["-S", str(directory / "mux"), "-p", str(port)]
+    subprocess.run(master + ["-MNf", host], check=True)
+    try:
+        forward = subprocess.check_output(master + ["-O", "forward", "-R", f"127.0.0.1:0:127.0.0.1:{port}", host], text=True).strip()
+        assert forward.isdecimal()
+        remote = base + ["-o", "HostKeyAlias=belt-fixture", "-p", forward, host]
+        device = directory / "device"
+        trust = device / "etc/owrt-remote"
+        trust.mkdir(parents=True)
+        shutil.copy(FIXTURE / "test-public.pem", trust / "belt-agent-public-key.pem")
+        ash = "/fixture/bin/ash"
+        def action(number, verb):
+            stage = directory / f"seq{number}"
+            return f"OWRT_V126_TEST_ROOT={device} {ash} {stage}/install.sh {verb} {stage}"
+        for number in (2, 3):
+            shutil.copytree(FIXTURE / f"seq{number}", directory / f"seq{number}")
+        subprocess.run(remote + [action(2, "install")], check=True, stdout=subprocess.DEVNULL)
+        build = device / "usr/share/owrt-remote/belt-agent-build"
+        previous = build.read_bytes()
+        gate = directory / "continue"
+        launcher = app.router_update_launch_script("belt3-reverse", f"while [ ! -e {gate} ]; do sleep 1; done; " + action(3, "install"))
+        # The fixture base image uses dash. The router runs BusyBox ash.
+        launcher = launcher.replace("/bin/sh", ash)
+        with subprocess.Popen(remote + [launcher + "\nsleep 8"], stdout=subprocess.PIPE, text=True) as client:
+            assert client.stdout.readline().strip() == "OWRT_UPDATE_STARTED=1"
+            client.kill()
+        gate.touch()
+        result = Path("/tmp/owrt-remote-update-belt3-reverse/result")
+        for _ in range(90):
+            if result.is_file():
+                break
+            time.sleep(1)
+        assert result.read_text().strip() == "0" and build.read_text().startswith("3 ")
+        subprocess.run(remote + [action(3, "rollback")], check=True, stdout=subprocess.DEVNULL)
+        assert build.read_bytes() == previous
+    finally:
+        subprocess.run(master + ["-O", "exit", host], check=True)
+
+
 def live_password_ssh(operator, identifier, token):
     Path("/run/sshd").mkdir(mode=0o755, exist_ok=True)
     row = router(identifier)
@@ -247,10 +298,17 @@ def live_password_ssh(operator, identifier, token):
     known.write_text(f"{entry} {hostkey.with_suffix('.pub').read_text()}")
     untrusted = directory / "untrusted"
     untrusted.write_text("")
+    identity = directory / "client"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", identity], check=True)
+    with known.open("a") as out:
+        out.write("belt-fixture " + hostkey.with_suffix(".pub").read_text())
+    authorized = Path("/run/sshd/belt-fixture.pub")
+    authorized.write_bytes(identity.with_suffix(".pub").read_bytes())
     config = directory / "sshd_config"
     config.write_text(f"""Port {row['ssh_entry_port']}
 ListenAddress 127.0.0.1
 HostKey {hostkey}
+AuthorizedKeysFile {authorized}
 PidFile {directory / 'sshd.pid'}
 PermitRootLogin yes
 PasswordAuthentication yes
@@ -322,6 +380,7 @@ PrintMotd no
             pty_client(untrusted, permit_password=False)
             pty_client(known, permit_password=True)
             verify_password_file_manager(row, directory, hostkey)
+            verify_detached_update(directory, row["ssh_entry_port"], identity, known)
         finally:
             if sshd.poll() is None:
                 sshd.terminate()
@@ -367,7 +426,7 @@ def v126_phase():
     operator = load_operator()
     live_password_ssh(operator, first, token)
     proof = roster()[first]["confirmed_at"]
-    heartbeat(first, token)
+    heartbeat(first, token, unmarked=True)
     assert roster()[first]["confirmed_at"] == proof
     assert request("/api/heartbeat", {"id": first}, SHARED)[0] == 401
     assert roster()[offline]["legacy_allowed"]

@@ -30,6 +30,9 @@ jobs:
           test "$(stat -c '%d:%i' "$root/run/router-orchestrator")" = "$before"
 
   rehearsal:
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     env:
@@ -53,7 +56,7 @@ jobs:
           python3 scripts/embed-file-manager.py --check
           python3 scripts/embed-hub-language.py --check
           python3 -m unittest tests.test_v126_tls_default tests.test_security_revision tests.test_reverse_firewall tests.test_xray_port_ownership tests.test_hub_update tests.test_hub_update_components tests.test_file_manager tests.test_mobile_api.MobileApiTests
-          git fetch --no-tags --depth=1 origin "$BELT_SOURCE" 74ceaa7c0d77e28fcc783d75806bef4777add87e
+          git fetch --no-tags --depth=1 origin "$BELT_SOURCE" 74ceaa7c0d77e28fcc783d75806bef4777add87e e2efaf4a615efd52bb788a7c5ef3d9b97ef21deb 8975bf62f7dde46980c5bfea1642e6238d916ded
           PYTHONPATH=tests:vps:docker/hub python3 -m unittest tests.test_belt_upgrade_command tests.test_belt_release_pipeline tests.test_router_updates
       - name: Exercise dependency preparation on BusyBox without stat or timeout
         run: |
@@ -183,10 +186,26 @@ jobs:
           python3 "$tree/scripts/belt-release.py" stage --image "belt-synthetic:$sha" --output "$RUNNER_TEMP/synthetic-candidate"
           jq -e --arg sha "$sha" '.revision == $sha and .sequence > 1' "$RUNNER_TEMP/synthetic-candidate/candidate.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        id: candidate
         with:
           name: belt-candidate-${{ github.sha }}
           path: ${{ runner.temp }}/belt-candidate
           if-no-files-found: error
+
+      - name: Download original candidate ZIP and independently verify its digest and contents
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.candidate.outputs.artifact-id }}
+        run: |
+          python3 - <<'PYTHON'
+          import os, runpy, tempfile
+          from pathlib import Path
+          release = runpy.run_path("scripts/belt-release.py")
+          with tempfile.TemporaryDirectory() as root:
+              _, data = release["verify_archive_contents"](os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"],
+                      Path(root), artifact_id=int(os.environ["ARTIFACT_ID"]))
+              print("Verified original CI archive", os.environ["ARTIFACT_ID"], data["revision"], data["docker_image_id"])
+          PYTHON
 
   host-probe:
     name: host-${{ matrix.os.version }}-${{ matrix.arch.name }}

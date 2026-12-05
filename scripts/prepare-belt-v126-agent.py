@@ -141,9 +141,13 @@ def prepare_bundle(stage, sequence=None, revision=None):
     files = dict(inventory())
     if sequence is not None:
         files["usr/share/owrt-remote/belt-agent-build"] = "0644"
+    log_files = ("etc/init.d/owrt-remote-logs", "usr/lib/owrt-remote/logs.sh")
+    files.update(dict.fromkeys(log_files, "0755"))
     for name, mode in files.items():
         if name == "usr/share/owrt-remote/belt-agent-build":
             data = f"{sequence} {revision}\n".encode()
+        elif name in log_files:
+            data = subprocess.check_output(["git", "show", f"{BELT_BASE}:files/{name}"], cwd=ROOT)
         elif name == "usr/lib/owrt-remote/panel-update.sh":
             data = (ASSETS / "panel-update.sh").read_bytes()
         elif name == "usr/lib/owrt-remote/upgrade.sh":
@@ -276,6 +280,10 @@ if [ -f "$backup/pending" ];then
     source = replace(source, '        printf \'%s\\n\' \'V126_ROUTER_STAGE=backup\'',
                      '''        [ "$action" != check ] || exit 0
         printf '%s\\n' 'V126_ROUTER_STAGE=backup' ''')
+    source = replace(source, '    rm -f "$backup/pending" || return 1',
+                     '    [ -n "$ROOT" ] || pilot_restore_logs || return 1\n    rm -f "$backup/pending" || return 1')
+    source = replace(source, '        printf \'%s\\n\' "$stage" >"$lock/belt-trial"',
+                     '        printf \'%s\\n\' "$stage" >"$lock/belt-trial"\n        [ -n "$ROOT" ] || pilot_stop_logs')
     if sequence is not None:
         source = replace(source, 'belt-v126-r${candidate_release}-backup', f'belt-fork-{sequence}-backup')
         source = replace(source, 'if [ -f "$backup/pending" ];then', """for pending in "$ROOT"/etc/owrt-remote/belt-*/pending; do
@@ -364,7 +372,7 @@ fi""")
         source = replace(source, '[ "$version" -lt 126 ] || { [ "$version" = 126 ]',
                          f'[ "$version" -lt {version} ] || {{ [ "$version" = {version} ]')
     return replace(source, "        matches || die 'installed files differ'",
-                   '        [ -n "$ROOT" ] || pilot_confirm\n        matches || die \'installed files differ\'')
+                   '        [ -n "$ROOT" ] || { pilot_confirm; pilot_activate_logs; }\n        matches || die \'installed files differ\'')
 
 
 if __name__ == "__main__":

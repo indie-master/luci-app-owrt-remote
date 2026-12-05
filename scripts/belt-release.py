@@ -214,6 +214,10 @@ def security_gate(artifact):
 
 def verify_candidate(run, revision, root, local_zip=None, artifact_id=None):
     reviewed_run(run, revision)
+    return verify_archive_contents(run, revision, root, local_zip, artifact_id)
+
+
+def verify_archive_contents(run, revision, root, local_zip=None, artifact_id=None):
     if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip() != revision or (
             subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT)):
         raise ValueError("Verification requires the exact clean reviewed checkout")

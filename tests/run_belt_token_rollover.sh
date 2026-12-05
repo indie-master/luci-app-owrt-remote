@@ -38,6 +38,26 @@ git -C "$root" show "$base:vps/owrt-remote-hub.py" > "$fixture/old.py"
 git -C "$root" show "$base:files/usr/sbin/owrt-remote" > "$fixture/owrt-remote"
 cp "$root/files/usr/sbin/owrt-remote" "$fixture/agent-v126"
 git -C "$root" show "$base:files/usr/lib/owrt-remote/wan.sh" > "$fixture/wan.sh"
+git -C "$root" show 8975bf62f7dde46980c5bfea1642e6238d916ded:files/usr/sbin/owrt-remote > "$fixture/agent-unmarked"
+echo "8aef149674645cc3bb24dae8b9d0a3ccb59ea065906616dba8f64398e390f8d2  $fixture/agent-unmarked" | sha256sum -c
+openssl genpkey -algorithm Ed25519 -out "$scratch/test-key"
+openssl pkey -in "$scratch/test-key" -pubout -out "$fixture/test-public.pem"
+previous="$scratch/baseline"
+git -C "$root" worktree add --detach "$previous" e2efaf4a615efd52bb788a7c5ef3d9b97ef21deb
+python3 - "$previous" "$root" "$fixture" "$scratch/test-key" <<'PYTHON'
+import runpy, subprocess, sys
+from pathlib import Path
+previous, current, fixture, key = map(Path, sys.argv[1:])
+for tree, number in ((previous, 2), (current, 3)):
+    builder = runpy.run_path(str(tree / "scripts/prepare-belt-v126-agent.py"))
+    stage = fixture / f"seq{number}"
+    revision = subprocess.check_output(["git", "-C", tree, "rev-parse", "HEAD"], text=True).strip()
+    builder["prepare_bundle"](stage, number, revision)
+    for name in ("local.manifest", "router-update.manifest"):
+        builder["sign"](key, stage / name)
+PYTHON
+git -C "$root" worktree remove "$previous"
+ln -s busybox "$fixture/bin/ash"
 install -m 755 "$uci" "$fixture/bin/uci"
 install -m 755 "$busybox" "$fixture/bin/busybox"
 cp "$root/tests/belt_token_rollover_fixture.py" "$root/tools/"{set_belt_agent_token.sh,migrate_belt_agent_tokens.py} "$fixture"

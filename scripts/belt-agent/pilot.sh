@@ -127,7 +127,7 @@ pilot_preflight() {
     [ ! -d /tmp/owrt-remote-control/worker-lock ] &&
         [ ! -d /tmp/owrt-remote-control/dispatch-lock ] || die 'Xray or VPS host command is active'
     [ -z "$(uci -q changes owrtremote)" ] || die 'unsaved router settings'
-    [ -x /etc/init.d/owrt-remote-logs ] && [ -r /usr/lib/owrt-remote/logs.sh ] || die 'existing log service missing'
+    pilot_logs_state
     [ ! -e /etc/owrt-remote/control/stopped ] || die 'Xray was stopped by operator'
     hub="$(pilot_uci hub_url)"
     case "$hub" in https://*) ;; *) die 'existing HTTPS Hub URL required' ;; esac
@@ -189,7 +189,77 @@ pilot_log_paths() {
     fi
 }
 
+# Only these two stock rc.common links belong to the journal. Keep exact
+# pre-existing link targets, including dangling links on partial installs.
+pilot_logs_state() {
+    local link target
+    log_service=/etc/init.d/owrt-remote-logs
+    log_helper=/usr/lib/owrt-remote/logs.sh
+    for target in "$log_service" "$log_helper"; do
+        safe "$target"
+        [ ! -e "$target" ] || [ -f "$target" ] || die 'unexpected Global Logs component type'
+    done
+    for link in /etc/rc.d/S98owrt-remote-logs /etc/rc.d/K11owrt-remote-logs; do
+        if [ -e "$link" ] || [ -L "$link" ]; then
+            case "$(readlink "$link")" in ../init.d/owrt-remote-logs|/etc/init.d/owrt-remote-logs) ;;
+                *) die 'conflicting Global Logs boot entry' ;;
+            esac
+        fi
+    done
+    # Ask procd independently of the installed script (which may be missing).
+    local instances
+    instances="$(ubus call service list '{"name":"owrt-remote-logs"}')" || die 'Global Logs procd state unavailable'
+    log_running=0
+    if printf '%s' "$instances" | jsonfilter -e '@["owrt-remote-logs"].instances.*.running' | grep -Fxq true; then
+        log_running=1
+        [ -x "$log_service" ] && [ -r "$log_helper" ] || die 'running Global Logs has incomplete recovery components'
+    fi
+}
+
+pilot_stop_logs() {
+    if [ -x /etc/init.d/owrt-remote-logs ] && /etc/init.d/owrt-remote-logs running; then
+        /etc/init.d/owrt-remote-logs stop || return 1
+    fi
+}
+
+pilot_activate_logs() {
+    local service=/etc/init.d/owrt-remote-logs
+    if [ "$(cat "$backup/log-new")" = 1 ]; then
+        "$service" enable || die 'could not enable Global Logs'
+    fi
+    if [ "$(cat "$backup/log-new")" = 1 ] || [ "$(cat "$backup/log-running")" = 1 ]; then
+        "$service" start && "$service" running || die 'Global Logs did not start'
+    fi
+}
+
+pilot_restore_logs() {
+    local link target
+    for link in S98owrt-remote-logs K11owrt-remote-logs; do
+        target="$(cat "$backup/$link")" || return 1
+        case "$target" in ''|../init.d/owrt-remote-logs|/etc/init.d/owrt-remote-logs) ;; *) return 1 ;; esac
+        if [ -L "/etc/rc.d/$link" ]; then
+            case "$(readlink "/etc/rc.d/$link")" in ../init.d/owrt-remote-logs|/etc/init.d/owrt-remote-logs) ;; *) return 1 ;; esac
+        elif [ -e "/etc/rc.d/$link" ]; then return 1
+        fi
+        if [ -n "$target" ]; then ln -sfn "$target" "/etc/rc.d/$link" || return 1
+        else rm -f "/etc/rc.d/$link" || return 1
+        fi
+    done
+    case "$(cat "$backup/log-running")" in
+        0) pilot_stop_logs ;;
+        1) /etc/init.d/owrt-remote-logs start && /etc/init.d/owrt-remote-logs running ;;
+        *) return 1 ;;
+    esac
+}
+
 pilot_backup() {
+    local link
+    pilot_logs_state
+    printf '%s\n' "$log_running" >"$backup/log-running"
+    if [ -x "$log_service" ] && [ -r "$log_helper" ]; then echo 0; else echo 1; fi >"$backup/log-new"
+    for link in S98owrt-remote-logs K11owrt-remote-logs; do
+        readlink "/etc/rc.d/$link" >"$backup/$link" || [ ! -L "/etc/rc.d/$link" ]
+    done
     pilot_log_paths
     cp -p /etc/config/owrtremote "$backup/owrtremote"
     cp -p "$xray_config" "$backup/client.json"
@@ -197,13 +267,14 @@ pilot_backup() {
     "$xray_bin" version >"$backup/xray-version"
     printf '%s\n' "$xray_sha" >"$backup/xray-binary.sha256"
     if [ -n "$files" ]; then tar -C / -cf "$backup/global-logs.tar" $files; fi
-    (cd "$backup" && sha256sum owrtremote client.json client.path xray-version xray-binary.sha256 > runtime.sha256 &&
+    (cd "$backup" && sha256sum log-new log-running S98owrt-remote-logs K11owrt-remote-logs owrtremote client.json client.path xray-version xray-binary.sha256 > runtime.sha256 &&
         if [ -f global-logs.tar ]; then sha256sum global-logs.tar >>runtime.sha256; fi)
 }
 
 pilot_restore() {
     local path token saved config tmp
     (cd "$backup" && sha256sum -c runtime.sha256 >/dev/null) || return 1
+    pilot_stop_logs || return 1
     path="$(cat "$backup/client.path")" || return 1
     case "$path" in /etc/xray/*) ;; *) return 1 ;; esac
     safe "$path"
@@ -283,6 +354,10 @@ pilot_arm_recovery() {
     fi
     printf '%s\n' "$stage" >"$marker.new"
     mv -f "$marker.new" "$marker"
+    local started
+    started="$(awk '{print $22}' "/proc/$$/stat")"
+    [ -n "$started" ] || die 'installer process identity unavailable'
+    setsid sh -c '. "$1"; watch_installer "$2" "$3" "$4"' sh "$helper" "$$" "$stage" "$started" </dev/null >/dev/null 2>&1 &
     sync
     if [ -L "$boot" ]; then mv "$boot" "$parked"; fi
     sync
