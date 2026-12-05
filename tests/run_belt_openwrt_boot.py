@@ -1,5 +1,4 @@
 """Run exact cache restoration on official signed OpenWrt userspace under QEMU user-mode."""
-import gzip
 import hashlib
 import io
 import os
@@ -14,7 +13,6 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 KEYRING = "fbae29d730f81c892f52e0ff00fe867444aeeae6"
-USIGN = "c4c72b1b07945ee192361dc751291a7c98d6adcd"
 
 
 def get(url):
@@ -56,63 +54,37 @@ def extract(ipk, root):
 def device(tmp, version, arch, target, emulator):
     root = tmp / f"{version}-{arch}"
     root.mkdir()
-    packages = {}
-    base = f"https://downloads.openwrt.org/releases/{version}"
-    for feed in [f"{base}/targets/{target}/packages", f"{base}/packages/{arch}/base"]:
-        index = gzip.decompress(get(feed + "/Packages.gz"))
-        (tmp / "Packages").write_bytes(index)
-        (tmp / "Packages.sig").write_bytes(get(feed + "/Packages.sig"))
-        subprocess.run([tmp / "verify", "-V", "-P", tmp / "keyring/usign", "-m", tmp / "Packages"], check=True)
-        for block in index.decode().split("\n\n"):
-            fields = dict(line.split(": ", 1) for line in block.splitlines() if ": " in line and not line.startswith(" "))
-            name = fields.get("Package", "")
-            if re.fullmatch(r"busybox|libc|libgcc1|uci|lib(?:uci|ubox|ubus|json-c|blobmsg-json)[0-9-]*", name):
-                packages[name] = feed, fields
-    # OpenWrt's ipkg-make-index.sh deliberately omits libc and kernel.
-    # The target ImageBuilder ships these essential packages in its archive.
-    target_url = f"{base}/targets/{target}"
+    target_url = f"https://downloads.openwrt.org/releases/{version}/targets/{target}"
     sums = get(target_url + "/sha256sums")
     (tmp / "sha256sums").write_bytes(sums)
     (tmp / "sha256sums.asc").write_bytes(get(target_url + "/sha256sums.asc"))
     subprocess.run(["gpg", "--homedir", tmp / "gpg", "--batch", "--verify",
                     tmp / "sha256sums.asc", tmp / "sha256sums"], check=True)
-    name = "openwrt-imagebuilder-" + version + "-" + target.replace("/", "-") + ".Linux-x86_64.tar."
-    digest, filename = next((h, f.lstrip("*")) for h, f in
-                            (l.split() for l in sums.decode().splitlines()) if f.lstrip("*").startswith(name))
-    artifact = tmp / filename
-    with urllib.request.urlopen(target_url + "/" + filename, timeout=60) as response, artifact.open("wb") as stream:
-        shutil.copyfileobj(response, stream)
-    with artifact.open("rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
-            raise ValueError("ImageBuilder digest mismatch")
-    member, = [m for m in subprocess.check_output(["tar", "-tf", artifact], text=True).splitlines()
-               if re.fullmatch(r"[^/]+/packages/libc_[^/]+\.ipk", m)]
-    extract(subprocess.check_output(["tar", "-xOf", artifact, member]), root)
-    artifact.unlink()
-    for name in ("busybox", "uci"):
-        if name not in packages:
-            raise ValueError(f"{arch}: missing required package {name}")
-    for feed, fields in packages.values():
-        ipk = get(feed + "/" + fields["Filename"])
-        if hashlib.sha256(ipk).hexdigest() != fields["SHA256sum"]:
-            raise ValueError("Unsigned OpenWrt package bytes")
-        extract(ipk, root)
+    board = "glinet_gl-mt6000" if arch == "aarch64_cortex-a53" else "netis_n6"
+    filename = f"openwrt-{version}-{target.replace('/', '-')}-{board}-squashfs-sysupgrade.bin"
+    digest, = [h for h, f in (l.split() for l in sums.decode().splitlines()) if f.lstrip("*") == filename]
+    image = get(target_url + "/" + filename)
+    if hashlib.sha256(image).hexdigest() != digest:
+        raise ValueError("Signed firmware digest mismatch")
+    with tarfile.open(fileobj=io.BytesIO(image), mode="r:*") as archive:
+        fs, = [m for m in archive if m.isfile() and re.fullmatch(r"sysupgrade-[^/]+/root", m.name)]
+        (tmp / "root.squashfs").write_bytes(archive.extractfile(fs).read())
+    subprocess.run(["unsquashfs", "-no-progress", "-no-xattrs", "-f", "-d", root, tmp / "root.squashfs",
+                    "bin", "sbin", "lib", "usr/bin", "usr/sbin", "usr/lib", "etc/openwrt_release"], check=True)
+    info = (root / "etc/openwrt_release").read_text()
+    if f"DISTRIB_ARCH='{arch}'" not in info or f"DISTRIB_RELEASE='{version}'" not in info:
+        raise ValueError("Firmware identity mismatch")
+    (root / "var").symlink_to("tmp")
     # Headers and configuration files supplied by the isolated fixture; all
     # shell applets, libc, UCI and Xray execute with the requested firmware ABI.
     for folder in ("etc/config", "etc/owrt-remote", "tmp/owrt-xray", "overlay/owrt-remote/xray-cache", "proc"):
         (root / folder).mkdir(parents=True, exist_ok=True)
-    (root / "etc/openwrt_release").write_text(f"DISTRIB_ARCH='{arch}'\nDISTRIB_RELEASE='{version}'\n")
     (root / "etc/config/owrtremote").write_text("config owrtremote 'main'\n option xray_bin '/tmp/owrt-xray/xray'\n")
     def run(*args, capture=False):
-        return subprocess.run(["proot", "-r", root, "-b", "/proc", "-b", "/dev", "-w", "/", "-q", emulator,
+        return subprocess.run(["proot", "-0", "-r", root, "-b", "/proc", "-b", "/dev", "-w", "/", "-q", emulator,
                                *args], env={**os.environ, "PATH": "/bin:/sbin:/usr/bin:/usr/sbin:" + os.environ["PATH"]},
                               check=True, timeout=120, stdout=subprocess.PIPE if capture else None)
 
-    applets = "ash sh cat awk cut cp chmod date df dirname echo gzip grep head ln mkdir mktemp mv readlink rm rmdir sha256sum sleep sync tr wc".split()
-    for name in applets:
-        path = root / "bin" / name
-        if not path.exists() and not path.is_symlink() and "/" not in name:
-            path.symlink_to("busybox")
     uci = run("/sbin/uci", "-q", "get", "owrtremote.main.xray_bin", capture=True)
     assert uci.stdout.strip() == b"/tmp/owrt-xray/xray"
     tag = "v26.10.21"
@@ -150,9 +122,6 @@ if __name__ == "__main__":
         (tmp / "gpg").mkdir(mode=0o700)
         subprocess.run(["gpg", "--homedir", tmp / "gpg", "--batch", "--import",
                         *sorted((tmp / "keyring/gpg").glob("*.asc"))], check=True)
-        git_tree("usign", USIGN, tmp / "usign")
-        subprocess.run(["gcc", "-O2", "-o", tmp / "verify",
-                        *sorted((tmp / "usign").glob("*.c"))], check=True)
         for version in ("23.05.6", "24.10.5"):
             for arch, target, emulator in [("aarch64_cortex-a53", "mediatek/filogic", "qemu-aarch64-static"),
                                             ("mipsel_24kc", "ramips/mt7621", "qemu-mipsel-static")]:
