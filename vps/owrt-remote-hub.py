@@ -22776,7 +22776,7 @@ byId('refresh').addEventListener('click',refresh);render();refresh();setInterval
                                 belt_mobile.revoke(conn, record)
                             result = {"ok": True}
                         elif action == "install-state":
-                            record = conn.execute("select phase,expires,mode from belt_mobile_enroll where router=?", (row["id"],)).fetchone()
+                            record = conn.execute("select phase,expires,mode,step from belt_mobile_enroll where router=?", (row["id"],)).fetchone()
                             result = {"ok": True, "enrollment": dict(record) if record else None}
                         else:
                             mode = payload.get("mode") or ("fresh" if row["id"] in belt_pending_ids(conn) else "migration")
@@ -22790,8 +22790,10 @@ byId('refresh').addEventListener('click',refresh);render();refresh();setInterval
                             else:
                                 result = {"ok": True, "ready": True, "hold": hold, "mode": mode, "sequence": release["sequence"]}
                                 if action == "invite":
-                                    result.update(command=belt_mobile.command(STATE_DIR, self.app.public_url, mode),
-                                                  code=belt_mobile.issue(conn, row, mode, release),
+                                    code = belt_mobile.issue(conn, row, mode, release)
+                                    ticket = belt_mobile.secret_hash(code)[:16]
+                                    result.update(command=belt_mobile.command(STATE_DIR, self.app.public_url, mode, ticket),
+                                                  code=code,
                                                   expires=int(time.time()) + belt_mobile.TTL)
                     self.send_json(200, result, belt_mobile.NOSTORE)
                     return
@@ -24622,7 +24624,7 @@ exit 127
 
     def do_POST(self):
         path = self.parsed().path
-        mobile = re.fullmatch(r"/api/belt-mobile/(claim|resume|begin|probe|finish|abort)", path)
+        mobile = re.fullmatch(r"/api/belt-mobile/(claim|resume|begin|probe|finish|abort|progress)", path)
         if DOCKER_RUNTIME and mobile:
             self.belt_mobile_api(mobile[1])
             return

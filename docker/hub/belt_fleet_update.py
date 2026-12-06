@@ -212,12 +212,12 @@ def _banner(port, timeout, report):
 
 def _probe(check, deadline):
     last = "таймаут"
-    for _ in range(2):
+    for limit in (2.0, 4.0):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         try:
-            return "OK" if check(min(2.0, remaining)) else "неожиданный ответ протокола"
+            return "OK" if check(min(limit, remaining)) else "неожиданный ответ протокола"
         except (TimeoutError, ConnectionError, http.client.RemoteDisconnected) as exc:
             last = "таймаут" if isinstance(exc, TimeoutError) else "соединение недоступно"
         except (OSError, http.client.HTTPException):
@@ -230,7 +230,7 @@ def reverse_ready(row):
         luci, ssh = _loopback_ports(row)
     except (TypeError, ValueError):
         return False
-    deadline = time.monotonic() + 3.5
+    deadline = time.monotonic() + 7
     return (_probe(lambda timeout: _luci(luci, timeout), deadline) == "OK"
             and _probe(lambda timeout: _banner(ssh, timeout, {}), deadline) == "OK")
 
@@ -238,10 +238,10 @@ def reverse_ready(row):
 def channel_diagnostics(row, state):
     """Read-only Owner diagnostic. Never use a default or unverified host key."""
     luci, ssh = _loopback_ports(row)
-    report = {"LuCI": _probe(lambda t: _luci(luci, t), time.monotonic() + 4),
+    report = {"LuCI": _probe(lambda t: _luci(luci, t), time.monotonic() + 6),
               "TCP SSH": "нет соединения", "SSH banner": "не проверен",
               "Key exchange": "не проверен", "Host key": "не проверен", "Аутентификация": "не проверена"}
-    report["SSH banner"] = _probe(lambda t: _banner(ssh, t, report), time.monotonic() + 4)
+    report["SSH banner"] = _probe(lambda t: _banner(ssh, t, report), time.monotonic() + 6)
     if report["SSH banner"] != "OK":
         return report
     try:
@@ -270,3 +270,62 @@ def channel_diagnostics(row, state):
     report["Аутентификация"] = ("OK" if result.returncode == 0 else
                                  "нет входа штатным ключом HUB; пароль в диагностике не запрашивается")
     return report
+
+
+def enrollment_keys(values):
+    """Parse only public host keys from the locally authenticated SSH endpoint."""
+    import re
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    if not isinstance(values, list) or not 1 <= len(values) <= 4:
+        raise ValueError("Требуется открытый SSH host key устройства")
+    keys = []
+    for value in values:
+        if not isinstance(value, str) or not re.fullmatch(
+                r"(?:ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|ssh-rsa) [A-Za-z0-9+/=]{32,1400}", value):
+            raise ValueError("Недопустимый SSH host key")
+        parsed = serialization.load_ssh_public_key(value.encode())
+        if isinstance(parsed, rsa.RSAPublicKey) and parsed.key_size < 2048:
+            raise ValueError("Ключ RSA слишком короткий")
+        if value not in keys:
+            keys.append(value)
+    return keys
+
+
+def enrolled_ssh_ready(row, state, keys):
+    """Prove possession through the assigned reverse port. Never alter known_hosts."""
+    import tempfile
+    _, port = _loopback_ports(row)
+    entry = f"[127.0.0.1]:{port}"
+    pin = state / "belt-known_hosts"
+    if pin.exists() or pin.is_symlink():
+        strict_ssh([], state)
+        lookup = subprocess.run(["ssh-keygen", "-F", entry, "-f", pin], capture_output=True, timeout=3)
+        if lookup.returncode not in {0, 1} or lookup.stderr:
+            return False
+        if lookup.returncode == 0:
+            existing = [line.split() for line in lookup.stdout.decode().splitlines() if not line.startswith("#")]
+            if any(not parts or parts[0].startswith("@") for parts in existing):
+                return False
+            keys = [key for key in keys if any(parts[1:3] == key.split() for parts in existing)]
+    if not keys:
+        return False
+    algorithms = [k.split()[0] for k in keys]
+    with tempfile.NamedTemporaryFile(mode="w") as trusted:
+        for key in keys:
+            trusted.write(entry + " " + key + "\n")
+        trusted.flush()
+        args = ["ssh", "-F", "/dev/null", "-vv", "-T", "-o", "BatchMode=yes", "-o", "PreferredAuthentications=none",
+                "-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UpdateHostKeys=no",
+                "-o", "UserKnownHostsFile=" + trusted.name, "-o", "ConnectTimeout=3",
+                "-o", "HostKeyAlgorithms=" + ",".join(algorithms).replace("ssh-rsa", "rsa-sha2-512,rsa-sha2-256"),
+                "-p", str(port), "root@127.0.0.1", "true"]
+        try:
+            result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    trace = result.stderr.lower()
+    # Userauth service is entered only after verifying the KEX signature.
+    return (b"is known and matches the" in trace and
+            (result.returncode == 0 or b"authentications that can continue:" in trace))

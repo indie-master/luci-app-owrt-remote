@@ -28,6 +28,7 @@ def run(*args, **kw):
 def prep(root):
     release = runpy.run_path(str(ROOT / "scripts/belt-release.py"))
     b = release["builder"]
+    run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", root / "client")
     key = root / "lab.key"
     run("openssl", "genpkey", "-algorithm", "Ed25519", "-out", key)
     state = root / "state"
@@ -136,7 +137,7 @@ def lab(image, interrupted=False, migration=False, recovery=False):
                 raise RuntimeError("HUB could not prepare historical fixture")
             run("docker", "cp", helper + ":/tmp/legacy-uci", str(root / "legacy-uci"))
         router = run("docker", "run", "-d", "--network", f"container:{helper}", *mounts,
-                     "--tmpfs", "/tmp:rw,exec,size=256m,mode=1777", "--entrypoint", "/bin/ash", ROUTER, "-ec", """
+                     "--tmpfs", "/tmp:rw,exec,size=256m,mode=1777", "--env", "BELT_LAB_NO_SSH=" + str(int(interrupted)), "--entrypoint", "/bin/ash", ROUTER, "-ec", """
             unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
             mkdir -p /var/run/ubus /var/lock /root/.belt-mobile
             for tool in openssl curl; do
@@ -156,6 +157,19 @@ def lab(image, interrupted=False, migration=False, recovery=False):
                 mkdir -p /tmp/owrt-xray /etc/owrt-remote
                 cp /lab/xray /tmp/owrt-xray/xray
                 /etc/init.d/owrt-remote enable
+            fi
+            mkdir -p /etc/dropbear
+            key=/etc/dropbear/dropbear_ed25519_host_key
+            [ -s "$key" ] || dropbearkey -t ed25519 -f "$key" >/dev/null 2>&1
+            cp /lab/client.pub /etc/dropbear/authorized_keys
+            chmod 600 /etc/dropbear/authorized_keys
+            if [ "$BELT_LAB_NO_SSH" = 0 ]; then
+                (
+                    if [ -f /lab/legacy-uci ] && [ ! -s /usr/share/owrt-remote/belt-agent-build ]; then
+                        until [ -e /tmp/owrt-remote-panel-update/lock/belt-trial ]; do sleep 1; done
+                    fi
+                    exec dropbear -F -s -p 127.0.0.1:19081 -r "$key"
+                ) >/tmp/dropbear-test.log 2>&1 &
             fi
             /etc/init.d/log start
             logger -t belt-mobile-lab "OpenWrt cold start"
@@ -186,8 +200,10 @@ def lab(image, interrupted=False, migration=False, recovery=False):
                     size=$(wc -c </tmp/owrt-xray/xray)
                     printf '%s %s /tmp/owrt-xray/xray\n' "$sha" "$size" >/etc/owrt-remote/belt-xray-boot.identity
                     gzip -c /tmp/owrt-xray/xray >"/etc/owrt-remote/xray-cache/belt-xray.$sha.gz"
-                    rm /usr/sbin/owrt-remote /tmp/owrt-xray/xray
+                    rm /usr/sbin/owrt-remote /etc/rc.d/S99owrt-remote /etc/init.d/owrt-remote /tmp/owrt-xray/xray
                 """)
+            if recovery:
+                saved_uci = router_cmd("sha256sum /etc/config/owrtremote")
             if migration:
                 run("docker", "exec", helper, "env", "OWRT_REMOTE_STATE_DIR=/tmp/state",
                     "python", "/src/tests/belt_mobile_lab_hub.py", "offline")
@@ -224,15 +240,23 @@ def lab(image, interrupted=False, migration=False, recovery=False):
                 run("docker", "kill", router)
                 run("docker", "start", router)
                 backup = f"/etc/owrt-remote/belt-fork-{SEQ}-backup"
+                settled = "test ! -e /etc/owrt-remote/belt-pending-stage && test ! -e /usr/sbin/owrt-remote"
+                if not recovery:
+                    settled += f" && test -f {backup}/fresh-restored"
                 for _ in range(60):
-                    if router_cmd(f"if [ -f {backup}/fresh-restored ] && [ ! -e /etc/owrt-remote/belt-pending-stage ] && [ ! -e /usr/sbin/owrt-remote ]; then echo restored; fi") == "restored":
+                    if router_cmd(f"if {settled}; then echo restored; fi") == "restored":
                         break
                     time.sleep(1)
                 else:
-                    raise RuntimeError("early recovery did not restore fresh device")
-                router_cmd("test ! -e /etc/config/owrtremote && test ! -e /tmp/owrt-xray/xray && test ! -e /etc/owrt-remote/belt-agent-public-key.pem && test ! -e /etc/rc.d/S99owrt-remote")
+                    raise RuntimeError("early recovery did not restore the previous device state")
+                router_cmd("test ! -e /etc/init.d/owrt-remote && test ! -L /etc/rc.d/S99owrt-remote")
+                if recovery:
+                    assert saved_uci == router_cmd("sha256sum /etc/config/owrtremote")
+                    assert old_core == router_cmd("sha256sum /tmp/owrt-xray/xray /etc/xray/owrt-remote-client.json")
+                else:
+                    router_cmd("test ! -e /etc/config/owrtremote && test ! -e /tmp/owrt-xray/xray && test ! -e /etc/owrt-remote/belt-agent-public-key.pem")
                 assert original == router_cmd(protected)
-                print("PASS fresh trial interrupted with tmpfs loss; early boot restored absent files and protected configuration", flush=True)
+                print("PASS", "offline Recovery" if recovery else "Fresh", "power loss; early boot restored previous files and protected configuration", flush=True)
                 return
             for _ in range(150):
                 result = router_cmd("cat /root/.belt-mobile/result")

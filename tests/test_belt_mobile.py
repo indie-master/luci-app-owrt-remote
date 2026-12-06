@@ -51,6 +51,13 @@ class Enrollment(unittest.TestCase):
             p = patch("belt_mobile." + name, value)
             p.start()
             self.addCleanup(p.stop)
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        self.hostkey = Ed25519PrivateKey.generate().public_key().public_bytes(
+            serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
+        witness = patch("belt_mobile.enrolled_ssh_ready", return_value=True)
+        self.ssh_ready = witness.start()
+        self.addCleanup(witness.stop)
         self.session = secrets.token_hex(32)
 
     def row(self):
@@ -61,7 +68,7 @@ class Enrollment(unittest.TestCase):
             return mobile.issue(self.db, self.row(), mode, self.release)
 
     def post(self, action, **args):
-        payload = {"session": self.session, "build": "5 " + self.release["revision"], **args}
+        payload = {"host_keys": [self.hostkey], "session": self.session, "build": "5 " + self.release["revision"], **args}
         with self.db:
             return mobile.process(self.handler, self.api, action, payload, self.db)
 
@@ -83,6 +90,9 @@ class Enrollment(unittest.TestCase):
         self.reverse = False
         self.assertEqual(self.post("probe")["phase"], "trial")
         self.reverse = True
+        self.ssh_ready.return_value = False
+        self.assertEqual(self.post("probe")["phase"], "trial")
+        self.ssh_ready.return_value = True
         self.assertEqual(self.post("probe")["phase"], "approved")
         self.assertEqual(self.post("finish")["phase"], "approved")
         self.clock += 2
@@ -158,7 +168,33 @@ class Enrollment(unittest.TestCase):
             self.db.execute("update routers set last_seen=?", (self.clock,))
         self.assertEqual(self.post("probe")["phase"], "trial")
         self.reverse = True
+        self.ssh_ready.return_value = False
+        self.assertEqual(self.post("probe")["phase"], "trial")
+        self.ssh_ready.return_value = True
         self.assertEqual(self.post("probe")["phase"], "approved")
+
+    def test_wizard_allocates_distinct_default_wss_cards_and_checks_conflicts(self):
+        from tests.test_router_updates import hub
+        with tempfile.TemporaryDirectory() as work, patch("belt_mobile.adapter", return_value={"config":{"inbounds":[{"port":18080}]}}), patch(
+                "belt_mobile.bundle", return_value=(self.release, b"verified")):
+            with hub.connect(Path(work) / "wizard.db") as db, patch.object(hub, "DOCKER_RUNTIME", True):
+                hub.init_db(db)
+                first, second = [mobile.allocate_card(hub, db, "Роутер", "https://hub.invalid") for _ in range(2)]
+                self.assertNotEqual(first, second)
+                cards = [hub.get_active_router(db, i) for i in (first, second)]
+                self.assertEqual(len({r[k] for r in cards for k in ("vless_uuid", "ssh_vless_uuid")}), 4)
+                ports = {r[k] for r in cards for k in ("entry_port", "ssh_entry_port")}
+                self.assertEqual(len(ports), 4)
+                self.assertNotIn(18080, ports)
+                self.assertTrue(all(r["vps_transport"] == "ws" and r["transport_security"] == "tls"
+                                    and r["heartbeat_requires_identity"] == 1 for r in cards))
+                row = cards[0]
+                self.assertEqual(mobile.admission(hub, db, row, "fresh", Path(work), "https://hub.invalid"), self.release)
+                with self.assertRaises(ValueError):
+                    mobile.admission(hub, db, row, "recovery", Path(work), "https://hub.invalid")
+                db.execute("insert into belt_agent_trials values(?,?)", (first, "fleet"))
+                with self.assertRaisesRegex(ValueError, "операция"):
+                    mobile.admission(hub, db, row, "fresh", Path(work), "https://hub.invalid")
 
     @unittest.skipUnless(os.environ.get("BELT_TEST_USIGN"), "needs the OpenWrt usign binary")
     def test_owner_command_checks_real_usign_before_execution(self):

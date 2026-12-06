@@ -11,7 +11,7 @@ import time
 from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives import serialization
-from belt_fleet_update import bundle_flash_kib, offer, reverse_ready
+from belt_fleet_update import bundle_flash_kib, enrolled_ssh_ready, enrollment_keys, offer, reverse_ready
 from belt_release import KEY_FINGERPRINT
 from belt_runtime import adapter, export_profile
 from belt_token_bridge import ROSTER, authorize
@@ -23,6 +23,11 @@ SCHEMA = """create table if not exists belt_mobile_enroll (
     mode text not null, expires integer not null, build text not null,
     phase text not null, started integer not null default 0, profile text not null default ''
 )"""
+
+# Fixed vocabulary only. Router stderr, UCI values and credentials never enter
+# the Owner status response or the enrollment table.
+STEPS = {"preflight", "packages", "baseline", "install", "verify", "rollback_pending"}
+
 
 
 def sha(value):
@@ -97,13 +102,15 @@ def bootstrap(state):
     return out.getvalue()
 
 
-def command(state, url, mode=None):
+def command(state, url, mode=None, ticket=""):
+    if ticket and (not mode or not re.fullmatch(r"[a-f0-9]{16}", ticket)):
+        raise ValueError("Недопустимый номер приглашения")
     if mode not in (None, "migration", "fresh", "recovery"):
         raise ValueError("Недопустимый режим приглашения")
     return (f'(d=$(mktemp -d)&&cd "$d"||exit 1;trap \'rm -rf "$d"\' EXIT;h={shlex.quote(origin(url))};'
             f'wget -qO- "$h/api/belt-mobile/bootstrap"|head -c 131073 >a;'
             f'echo "{sha(bootstrap(state))}  a"|sha256sum -c - && '
-            f'tar -xf a && usign -V -p k -m m && sh m "$h"{(" " + mode) if mode else ""})')
+            f'tar -xf a && usign -V -p k -m m && sh m "$h"{(" " + mode) if mode else ""}{(" " + ticket) if ticket else ""})')
 
 
 
@@ -138,6 +145,11 @@ def retire(conn, record):
 
 def expire(conn):
     conn.execute(SCHEMA)
+    columns = {col[1] for col in conn.execute("pragma table_info(belt_mobile_enroll)")}
+    for name in ("step", "host_keys"):
+        if name not in columns:
+            conn.execute(f"alter table belt_mobile_enroll add column {name} text not null default ''")
+
     for record in conn.execute("select * from belt_mobile_enroll where expires<=? and phase not in ('complete','failed','expired','cancelled')", (int(time.time()),)).fetchall():
         retire(conn, record)
         conn.execute("insert into belt_mobile_enroll(router,binding,mode,expires,build,phase) values(?,?,?,?,?, 'expired')",
@@ -182,7 +194,7 @@ def issue(conn, row, mode, release):
     return code
 
 
-def process(handler, hub, action, payload, conn):
+def process(handler, hub, action, payload, conn, *, witness=None):
     conn.execute("begin immediate")
     expire(conn)
     invite = action == "claim"
@@ -211,12 +223,13 @@ def process(handler, hub, action, payload, conn):
                 raise ValueError("Историческая идентичность не подтверждена")
         elif row["id"] not in hub.belt_pending_ids(conn):
             raise ValueError("Новая карточка уже использована")
+        keys = enrollment_keys(payload.get("host_keys")) if data["sequence"] >= 5 else []
         session = secret_hash(payload.get("session"))
         if busy(conn, row["id"]):
             raise ValueError("Устройство занято другой операцией")
         conn.execute("insert into belt_agent_trials values(?,?)", (row["id"], "mobile-" + session))
-        conn.execute("update belt_mobile_enroll set invite=null, session=?, phase='claimed', started=? where router=?",
-                     (session, int(time.time()), row["id"]))
+        conn.execute("update belt_mobile_enroll set invite=null, session=?, phase='claimed', started=?, host_keys=? where router=?",
+                     (session, int(time.time()), json.dumps(keys), row["id"]))
     if action in ("claim", "resume"):
         if not invite and record["phase"] != "claimed":
             raise ValueError("Подготовка уже завершена")
@@ -242,12 +255,29 @@ def process(handler, hub, action, payload, conn):
         conn.execute("update belt_mobile_enroll set phase='trial',profile=?,started=?,expires=? where router=?",
                      (payload["profile"], int(time.time()), int(time.time()) + TTL, row["id"]))
         return {"phase": "trial"}
+    if action == "progress":
+        step = payload.get("step")
+        if step not in STEPS or record["phase"] not in {"claimed", "trial", "approved"}:
+            raise ValueError("Недействительный этап")
+        conn.execute("update belt_mobile_enroll set step=? where router=?", (step, row["id"]))
+        return {"phase": record["phase"]}
     if action in ("probe", "finish"):
         status = hub.row_to_router(row)
         live = status["status"]
         profile = live.get("belt_applied_profile") or {}
         ready = bool(new_heartbeat and status["online"] and live.get("belt_agent_build") == record["build"]
-                     and profile.get("sha256") == record["profile"] and reverse_ready(row))
+                     and profile.get("sha256") == record["profile"])
+        if ready and (action, record["phase"]) in {("probe", "trial"), ("finish", "approved")}:
+            snapshot = tuple(record[k] for k in ("session", "binding", "build", "phase", "profile", "started"))
+            if witness is None:
+                # Heartbeats, revoke and changes on other routers must be able
+                # to commit while slow reverse channels are being measured.
+                conn.commit()
+                passed = reverse_ready(row)
+                if passed and data["sequence"] >= 5:
+                    passed = enrolled_ssh_ready(row, hub.STATE_DIR, enrollment_keys(json.loads(record["host_keys"])))
+                return process(handler, hub, action, payload, conn, witness=(snapshot, passed))
+            ready = witness == (snapshot, True)
         if action == "finish" and record["phase"] == "approved" and ready:
             logs = conn.execute("select min(last_sync,updated_at) from router_logs where router_id=?", (row["id"],)).fetchone()
             if not logs or (logs[0] or 0) <= record["started"]:
@@ -266,7 +296,10 @@ def process(handler, hub, action, payload, conn):
             return {"phase": "complete"}
         conn.execute("delete from belt_agent_trials where router_id=? and task=?",
                      (row["id"], "mobile-" + record["session"]))
-        conn.execute("update belt_mobile_enroll set phase='failed',session=null where router=?", (row["id"],))
+        step = payload.get("step", record["step"])
+        if step not in STEPS:
+            step = "preflight"
+        conn.execute("update belt_mobile_enroll set phase='failed',session=null,step=? where router=?", (step, row["id"]))
         return {"phase": "cancelled"}
     raise ValueError("Неизвестное действие")
 
@@ -311,7 +344,7 @@ def admission(hub, conn, row, mode, state, url):
         raise ValueError("Состояние карточки не подходит для выбранного режима")
     if busy(conn, row["id"]):
         raise ValueError("Для роутера уже выполняется операция")
-    release = offer(state)
+    release, _ = bundle(state)
     if release["sequence"] < 5:
         raise ValueError("Мастеру требуется подписанный каталог Belt 5 или новее")
     if mode == "recovery" and not confirmed_identity(conn, row):

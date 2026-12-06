@@ -11,10 +11,53 @@ python3 scripts/belt-release.py verify-candidate --run "$RUN" --revision "$REV" 
 python3 scripts/belt-release.py sign --run "$RUN" --revision "$REV" --artifact-id "$ID" --ci-zip "$CI_ZIP" --key "$BELT_SIGNING_KEY" --output "$SIGNED_RELEASE"
 ```
 
-По разрешению владельца проверьте реестр и текущий SHA, сделайте штатное обновление только контейнера HUB. Сохраните путь checkpoint. На закрытом стенде активируйте подписанный комплект через `tools/fetch_belt_release.py` из доступного проверенного источника либо используйте процедуру локальной активации из инструкции Belt 4 с проверяемым переходом 4 → 5. Сверьте номер и ревизию предложения в мастере. Действия с Xray требуют отдельного разрешения.
+По разрешению владельца проверьте реестр и текущий SHA, сделайте штатное обновление только контейнера HUB. Сохраните путь checkpoint. После проверки HUB активируйте каталог следующей командой. Сверьте номер и ревизию предложения в мастере. Действия с Xray требуют отдельного разрешения.
 
 ```sh
 sudo python3 tools/upgrade_belt_hub.py --revision "$REV" --release "$SIGNED_RELEASE"
+```
+
+На проверенном стенде выполните этот блок с UID/GID владельца state (23088), после проверки REV, SIGNED_RELEASE и HUB_STATE. Он проверяет исходный подписанный слот, полный новый комплект и ожидаемый Git SHA до атомарной смены указателя 4 → 5.
+
+```sh
+PYTHONPATH=docker/hub python3 - "$HUB_STATE" "$SIGNED_RELEASE" "$REV" <<'PY'
+import fcntl, hashlib, os, shutil, sys, tempfile
+from pathlib import Path
+from belt_release import ASSETS, verify, verify_asset
+os.umask(0o077)
+state, source = map(Path, sys.argv[1:3])
+key = state / "belt-agent-public-key.pem"
+cache = state / "belt-release-cache"
+cache.mkdir(mode=0o700, exist_ok=True)
+pointer = state / "belt-release-current"
+with (cache / ".refresh.lock").open("a") as lock, tempfile.TemporaryDirectory(dir=cache) as tmp:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    slot = pointer.read_text().strip() if pointer.exists() else None
+    if slot not in (None, "4", "5"):
+        raise ValueError("unexpected active sequence")
+    prior = cache / ("belt-" + slot) if slot else state / "belt-release"
+    raw = (prior / "belt-release.json").read_bytes()
+    old = verify(raw, (prior / "belt-release.json.sig").read_bytes(), key)
+    if old["sequence"] not in (4, 5):
+        raise ValueError("unexpected signed baseline")
+    dest = cache / "belt-5"
+    stage = dest if dest.exists() else Path(tmp) / "verified"
+    if not stage.exists():
+        stage.mkdir(mode=0o700)
+        for name in ("belt-release.json", "belt-release.json.sig", *ASSETS):
+            shutil.copyfile(source / name, stage / name)
+    data = verify((stage / "belt-release.json").read_bytes(), (stage / "belt-release.json.sig").read_bytes(),
+                  key, minimum=old["sequence"], previous_digest=hashlib.sha256(raw).hexdigest())
+    if data["sequence"] != 5 or data["revision"] != sys.argv[3]:
+        raise ValueError("wrong signed release")
+    for name in ASSETS:
+        verify_asset(data, stage / name)
+    if stage != dest:
+        stage.rename(dest)
+    updated = Path(tmp) / "pointer"
+    updated.write_text("5\n")
+    os.replace(updated, pointer)
+PY
 ```
 
 Откат HUB выполняется командой `sudo python3 tools/upgrade_belt_hub.py --rollback "$CHECKPOINT"`. Сохраните оба подписанных комплекта и действующий индивидуальный токен. Установленные агенты сохраняют свой счётчик anti-rollback.
@@ -27,9 +70,9 @@ sudo python3 tools/upgrade_belt_hub.py --revision "$REV" --release "$SIGNED_RELE
 | --- | --- |
 | Новый роутер | Введите название и создайте отдельную карточку. HUB выделит ID, два UUID и пару портов. Проверьте WSS. Если требуется изменение серверного профиля, изучите предпросмотр. Применение требует подтверждения и доступного Host Adapter. Production HOLD блокирует применение. |
 | Миграция | Найдите существующую карточку по названию или ID. Локальный агент должен уметь отправить индивидуальный heartbeat через HTTPS. Начать можно при недоступных старых reverse-каналах. Для исторического TCP требуется подтверждение именно сохранённого адреса, порта и пары UUID. |
-| Восстановление | Выберите существующую карточку с ранее подтверждённым индивидуальным токеном. Локальная UCI должна содержать тот же HUB, токен, оба UUID и подтверждаемый профиль. Установщик использует подписанные компоненты и прежний JSON. Для повреждённого старого агента требуется остановившаяся служба. При активной ручной остановке Xray установка заблокирована. |
+| Восстановление | Выберите существующую карточку с ранее подтверждённым индивидуальным токеном. Локальная UCI должна содержать тот же HUB, токен, оба UUID и подтверждаемый профиль. Установщик использует подписанные компоненты и прежний JSON. Если повреждённый бинарник всё ещё обслуживает активную службу, для Recovery требуется её контролируемая остановка из проверенной локальной сессии по отдельному разрешению. Исправный старый агент может проходить Миграцию со своим работающим heartbeat даже при остановившемся Xray. При активной ручной остановке Xray установка заблокирована. |
 
-Нажмите **Проверить готовность → Выдать на 15 минут → Скопировать команду**. Вставьте команду в локальную SSH-сессию и отдельно введите код в скрытом приглашении. Сверяются HTTPS, SHA256 загрузочного архива, Ed25519, fingerprint и подписанный инвентарь. Скопированная команда не содержит токена или кода. Этап и результат доступны на странице выбранной карточки после отключения телефона. На устройстве используйте `cat /root/.belt-mobile/result`.
+Нажмите **Проверить готовность → Выдать на 15 минут → Скопировать команду**. Вставьте команду в локальную SSH-сессию и отдельно введите код в скрытом приглашении. Сверяются HTTPS, SHA256 загрузочного архива, Ed25519, fingerprint и подписанный инвентарь. Скопированная команда не содержит токена или кода. В этом приглашении HUB получает открытые host keys из локальной SSH-сессии. При подтверждении он проверяет владение ключом через реальный SSH key exchange на выделенном reverse-порту. Существующая запись оператора в belt-known_hosts должна совпадать. Запись ключей на сервер не выполняется автоматически. Этап и результат доступны на странице выбранной карточки после отключения телефона. На устройстве используйте `cat /root/.belt-mobile/result`.
 
 Для AX3000T-Shteinberg выберите прежнюю карточку. Если сохранился только разрешённый общий токен и агент исправен, пользуйтесь Миграцией. Если агент повреждён и индивидуальное удостоверение ранее не подтверждено HUB, Recovery будет остановлен. Сначала требуется отдельное восстановление исторической идентичности по доверенной локальной копии.
 

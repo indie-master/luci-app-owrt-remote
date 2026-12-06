@@ -519,6 +519,13 @@ safe "$backup"
     source = replace(source, '[ "$action" = recover ] || { "$service" running',
                      '[ "$action" = recover ] || [ "$repair" = 1 ] || { "$service" running')
     source = replace(source, 'if matches; then', 'if [ "$repair" = 0 ] && matches; then')
+    # A damaged historical device may have zero surviving managed files.
+    # Include absence witnesses in the snapshot that rollback actually verifies.
+    source = replace(source, '                else : >"$scratch/files/$path.missing";fi',
+                     """                else
+                    : >"$scratch/files/$path.missing"
+                    (cd "$scratch/files" && sha256sum "$path.missing") >>"$scratch/snapshot.sha256"
+                fi""")
     # Stop only the newly installed procd service before restoring damaged/missing
     # files. Never execute the damaged old init or agent for discovery or rollback.
     source = replace(source, '    if [ "$fresh" = 1 ]; then fresh_restore', """    if [ "$repair" = 1 ] || { [ -z "$ROOT" ] && [ "$was_running" = 0 ] && [ "$fresh" = 0 ] && [ "$stage" = /root/.belt-mobile/bundle ]; }; then

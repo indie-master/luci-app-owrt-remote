@@ -199,6 +199,7 @@ jobs:
           BELT_AGENT_TEST_XRAY: ${{ runner.temp }}/cold-xray
         run: |
           image="owrt-v126-ci:$(git rev-parse HEAD)"
+          python3 tests/run_belt_mobile_lab.py "$image" --recover --interrupt
           python3 tests/run_belt_mobile_lab.py "$image" --recover
           python3 tests/run_belt_mobile_lab.py "$image" --migrate
           python3 tests/run_belt_mobile_lab.py "$image" --interrupt

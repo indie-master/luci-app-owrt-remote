@@ -9,8 +9,12 @@ hub="$(cat "$root/hub")"
 mode="$(cat "$root/mode")"
 result() { printf '%s\n' "$1" >"$root/result.new" && mv "$root/result.new" "$root/result"; }
 post() {
-    curl -q --proto '=https' --fail --silent --show-error --connect-timeout 4 --max-time 10 --max-filesize 32768 \
+    curl -q --proto '=https' --fail --silent --show-error --connect-timeout 4 --max-time 16 --max-filesize 32768 \
         -H 'Content-Type: application/json' --data-binary @"$2" -o "$root/reply" "$hub/api/belt-mobile/$1"
+}
+report() {
+    sed "s/}$/,\"step\":\"$2\"}/" "$root/request" >"$root/progress"
+    post "$1" "$root/progress" >/dev/null 2>&1 || true
 }
 failed() {
     rc=$?
@@ -18,23 +22,30 @@ failed() {
         # A committed installation can lose the final HTTPS response. Keep
         # its scoped session for finish. A pending rollback keeps its lock.
         if [ "$step" != 'приёмка после установки' ] && [ ! -e /etc/owrt-remote/belt-pending-stage ]; then
-            post abort "$root/request" || true
+            report abort "$stage_code"
+        elif [ -e /etc/owrt-remote/belt-pending-stage ]; then
+            report progress rollback_pending
+        else
+            report progress verify
         fi
         result "HOLD. Этап: $step. Проверьте /root/.belt-mobile/worker.log и состояние локального восстановления."
     }
     exit "$rc"
 }
 install_trial() {
-    step=preflight
+    step=preflight; stage_code=preflight
+    report progress "$stage_code"
     if [ "$mode" = fresh ]; then
-        step='подготовка чистого OpenWrt'
+        step='подготовка чистого OpenWrt'; stage_code=packages
+        report progress "$stage_code"
         sh files/usr/sbin/owrt-remote belt-fresh-stage "$stage"
     fi
     sh install.sh check "$stage" >"$root/check"
     profile="$(sed -n 's/^BELT_PROFILE=\([a-f0-9]\{64\}\) .*/\1/p' "$root/check")"
     [ "${#profile}" = 64 ]
     sed "s/}$/,\"profile\":\"$profile\"}/" "$root/request" >"$root/begin"
-    step='подтверждение исходного состояния'
+    step='подтверждение исходного состояния'; stage_code=baseline
+    report progress "$stage_code"
     i=0
     until post begin "$root/begin"; do
         i=$((i + 1)); [ "$i" -lt 20 ] || exit 1
@@ -47,7 +58,8 @@ install_trial() {
     done
     BELT_EXPECTED_BASELINE="$(sed -n 's/^BELT_BASELINE=\([a-f0-9]\{64\}\)$/\1/p' "$root/check")"
     [ "${#BELT_EXPECTED_BASELINE}" = 64 ] && export BELT_EXPECTED_BASELINE || exit 1
-    step='пробная установка'
+    step='пробная установка'; stage_code=install
+    report progress "$stage_code"
     result 'Идёт пробная установка. Ожидание heartbeat, LuCI и SSH.'
     if grep -Fqx V126_ROUTER_ALREADY_INSTALLED "$root/check"; then
         # The same immutable build can be admitted again after a Fleet install.
@@ -65,10 +77,11 @@ install_trial() {
     fi
     sh install.sh install "$stage"
 }
-step=preflight
+step=preflight; stage_code=preflight
 trap failed EXIT
 if [ "${1:-}" != finish ]; then install_trial; fi
-step='приёмка после установки'
+step='приёмка после установки'; stage_code=verify
+report progress verify
 i=0
 while [ "$i" -lt 15 ]; do
     /usr/sbin/owrt-remote heartbeat >/dev/null 2>&1 || true

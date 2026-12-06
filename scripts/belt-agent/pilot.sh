@@ -420,7 +420,7 @@ pilot_confirm() {
         if [ "${stage:-}" = /root/.belt-mobile/bundle ]; then
             local hub phase
             hub="$(cat /root/.belt-mobile/hub)" || return 1
-            if curl -q --proto '=https' --silent --fail --connect-timeout 2 --max-time 4 --max-filesize 4096 \
+            if curl -q --proto '=https' --silent --fail --connect-timeout 2 --max-time 16 --max-filesize 4096 \
                 -H 'Content-Type: application/json' --data-binary @/root/.belt-mobile/request \
                 -o "$lock/mobile-reply" "$hub/api/belt-mobile/probe"; then
                 phase="$(jsonfilter -i "$lock/mobile-reply" -e '@.phase')"
@@ -489,7 +489,7 @@ pilot_finish_recovery() {
         sync || return 1
     fi
     if [ "${repair:-0}" = 1 ] && [ "$(cat "$backup/old-autostart")" = 0 ]; then
-        if [ -f "$backup/complete" ]; then
+        if [ "$action" = install ] && [ -f "$backup/complete" ]; then
             [ -L "$boot" ] || ln -s ../init.d/owrt-remote "$boot" || return 1
         elif [ -L "$boot" ]; then
             [ "$(readlink "$boot")" = ../init.d/owrt-remote ] && rm "$boot" || return 1

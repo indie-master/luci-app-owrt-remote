@@ -14,6 +14,10 @@ stage=$root/bundle
 [ "$(id -u)" = 0 ] || die 'Требуется root'
 [ ! -L "$root" ] && [ ! -L "$stage" ] || die 'Небезопасный путь установки'
 requested=${2:-auto}
+ticket=${3:-}
+case "$ticket" in *[!0-9a-f]*) die 'Некорректный номер приглашения' ;; esac
+[ -z "$ticket" ] || [ "${#ticket}" = 16 ] || die 'Некорректный номер приглашения'
+resume_ticket="$(cat "$root/ticket" 2>/dev/null || true)"
 tmp="$(mktemp -d /tmp/belt-mobile.XXXXXX)"
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP TERM INT
@@ -23,7 +27,12 @@ case "$release" in 23.05.*|24.10.*) ;; *) die 'Эта версия OpenWrt не 
 case "$abi" in aarch64_cortex-a53|mipsel_24kc) ;; *) die 'Этот ABI ещё не проверен для мобильного пилота' ;; esac
 awk '/^MemAvailable:/ && $2>=16384 {ok=1} END{exit !ok}' /proc/meminfo || die 'Требуется 16 МиБ свободной RAM'
 df -Pk /root | awk 'END{exit !($4>=8192)}' || die 'Требуется 8 МиБ свободной Flash для комплекта и резервной копии'
-if [ "$requested" = recovery ]; then
+pending=/etc/owrt-remote/belt-pending-stage
+if [ -e "$pending" ]; then
+    [ ! -L "$pending" ] && [ "$(cat "$pending")" = "$stage" ] || die 'Завершите ранее начатую транзакцию Fleet через штатное восстановление'
+    mode="$(cat "$root/mode")"
+    case "$mode" in recovery|fresh|migration) ;; *) die 'Повреждён режим прерванной установки' ;; esac
+elif [ "$requested" = recovery ]; then
     [ -s /etc/config/owrtremote ] && [ ! -L /etc/config/owrtremote ] || die 'Recovery требует сохранённую UCI'
     mode=recovery
 elif [ -f /etc/config/owrtremote ] && [ -x /usr/sbin/owrt-remote ] && [ -x /etc/init.d/owrt-remote ]; then
@@ -35,6 +44,9 @@ else
 fi
 # A completed Fresh installation now has a full agent. Its original command
 # may resume finish; a Fresh invitation never overwrites an existing device.
+if [ ! -e "$pending" ] && [ "$mode" != fresh ] && [ -e /etc/owrt-remote/control/stopped ]; then
+    die 'Xray остановлен оператором'
+fi
 installed="$(cat /usr/share/owrt-remote/belt-agent-build 2>/dev/null || true)"
 if [ "$requested" != auto ] && [ "$mode" != "$requested" ]; then
     [ "$installed" = "$SEQ $REV" ] && [ "$requested" = fresh ] && [ "$(cat "$root/mode" 2>/dev/null)" = fresh ] ||
@@ -65,6 +77,13 @@ fi
 # Lock a stable root-owned directory, without changing device state before claim.
 exec 8</root
 flock -xn 8 || die 'Установка уже выполняется. Статус: cat /root/.belt-mobile/result'
+old_lock=0
+if [ -e "$root/prepare.lock" ] || [ -L "$root/prepare.lock" ]; then
+    [ -f "$root/prepare.lock" ] && [ ! -L "$root/prepare.lock" ] || die 'Неверный тип блокировки Belt'
+    exec 9<"$root/prepare.lock"
+    flock -xn 9 || die 'Предыдущий мобильный установщик ещё работает'
+    old_lock=1
+fi
 if [ -d /tmp/owrt-remote-panel-update/lock ] || [ -d /tmp/owrt-remote-control/worker-lock ] ||
     [ -d /tmp/owrt-remote-control/dispatch-lock ]; then die 'Выполняется штатная транзакция'; fi
 request() {
@@ -123,12 +142,17 @@ fi
 if [ -s /etc/owrt-remote/belt-pending-stage ]; then
     # The previously armed transaction authenticates its own inventory.
     ( . "$tmp/verified/recovery.sh"; start ) || die 'Не удалось восстановить прерванную транзакцию'
+    [ ! -e "$pending" ] || die 'Требуется локальная проверка незавершённой операции'
+    if [ "$old_lock" = 1 ]; then flock -u 9; fi
+    flock -u 8
+    sh "$tmp/verified/mobile.sh" "$hub" "$requested" "$ticket"
+    exit $?
 fi
 same=0
 if [ -d "$stage" ] && cmp -s "$stage/local.manifest" "$tmp/outer" &&
     (cd "$stage" && tail -n +2 local.manifest | sha256sum -c - >/dev/null &&
         tail -n +4 router-update.manifest | awk '{print $1 "  files/" $3}' | sha256sum -c - >/dev/null); then same=1; fi
-if [ "$same" = 1 ] && [ "$installed" = "$SEQ $REV" ] &&
+if [ "$same" = 1 ] && [ "$ticket" = "$resume_ticket" ] && [ "$installed" = "$SEQ $REV" ] &&
     sh "$tmp/verified/files/usr/sbin/owrt-remote" belt-boot-check &&
     sh "$stage/install.sh" status "$stage" | grep -Fxq V126_ROUTER_STATUS=installed; then
     if [ -f "$root/complete" ]; then cat "$root/result"; exit 0; fi
@@ -139,7 +163,7 @@ if [ "$same" = 1 ] && [ "$installed" = "$SEQ $REV" ] &&
         exit 0
     fi
 fi
-if [ "$same" = 1 ] && [ -s "$root/session" ]; then cp "$root/session" "$tmp/session"
+if [ "$same" = 1 ] && [ "$ticket" = "$resume_ticket" ] && [ -s "$root/session" ]; then cp "$root/session" "$tmp/session"
 else openssl rand -hex 32 >"$tmp/session"; fi
 session="$(cat "$tmp/session")"
 common="\"build\":\"$SEQ $REV\",\"session\":\"$session\""
@@ -152,6 +176,14 @@ if ! request resume "$tmp/request" "$tmp/offer" 2>/dev/null; then
     printf '\n' >/dev/tty
     case "$code" in *[!0-9a-f]*|'') die 'Неверный формат кода' ;; esac
     [ "${#code}" = 64 ] || die 'Неверная длина кода'
+    if [ -n "$ticket" ]; then
+        [ "$(printf '%s' "$code" | sha256sum | cut -c1-16)" = "$ticket" ] || die 'Код другого приглашения'
+    fi
+    # Always rotate the session on a new claim, including reissue after revoke.
+    openssl rand -hex 32 >"$tmp/session"
+    session="$(cat "$tmp/session")"
+    common="\"build\":\"$SEQ $REV\",\"session\":\"$session\""
+    printf '{%s}' "$common" >"$tmp/request"
     extra=''
     if [ "$mode" != fresh ]; then
         for key in router_id vless_uuid ssh_vless_uuid hub_token; do
@@ -162,10 +194,27 @@ if ! request resume "$tmp/request" "$tmp/offer" 2>/dev/null; then
         done
         [ "$(uci -q get owrtremote.main.hub_url | sed 's@/$@@')" = "$hub" ] || die 'Адрес существующего HUB отличается'
     fi
+    # Send public keys through the scoped HTTPS claim. The HUB proves
+    # possession via key exchange on the assigned loopback port after trial.
+    pubs="$tmp/host-keys"
+    : >"$pubs"
+    for file in /etc/dropbear/dropbear_*_host_key /etc/ssh/ssh_host_*_key.pub; do
+        [ -f "$file" ] && [ ! -L "$file" ] || continue
+        case "$file" in *.pub) cat "$file" ;; *) dropbearkey -y -f "$file" 2>/dev/null ;; esac |
+            awk '$1=="ssh-ed25519" || $1=="ssh-rsa" || $1 ~ /^ecdsa-sha2-nistp(256|384|521)$/ {
+                if ($2 ~ /^[A-Za-z0-9+\/=]+$/ && length($2)<=1400) print $1 " " $2
+            }' >>"$pubs"
+    done
+    keys="$(awk '!seen[$0]++ && n<4 {printf "%s\"%s\"",n?",":"",$0;n++}' "$pubs")"
+    [ -n "$keys" ] || die 'Не удалось прочитать открытый SSH host key устройства'
+    extra="$extra,\"host_keys\":[$keys]"
     printf '{%s,"code":"%s","mode":"%s"%s}' "$common" "$code" "$mode" "$extra" >"$tmp/claim"
-    request claim "$tmp/claim" "$tmp/offer" || die 'HUB не подтвердил карточку, приглашение или действующий профиль Xray'
+    request claim "$tmp/claim" "$tmp/offer" || request resume "$tmp/request" "$tmp/offer" || die 'HUB не подтвердил карточку, приглашение или действующий профиль Xray'
 fi
 [ "$(jsonfilter -i "$tmp/offer" -e '@.mode')" = "$mode" ] || die 'Неверный режим'
+# If preparation fails after authenticated claim, allow an immediate reissue.
+# No raw error messages or device secrets are submitted as status details.
+trap 'rc=$?; if [ "$rc" != 0 ]; then request abort "$tmp/request" "$tmp/abort" >/dev/null 2>&1 || true; fi; rm -rf "$tmp"' EXIT
 if [ "$mode" = recovery ]; then
     [ ! -e /etc/owrt-remote/control/stopped ] || die 'Xray остановлен оператором'
     [ -z "$(uci -q changes owrtremote)" ] || die 'Есть несохранённые изменения UCI'
@@ -194,6 +243,11 @@ if [ "$mode" = recovery ]; then
 fi
 mkdir -p "$root"
 chmod 700 "$root"
+if [ "$old_lock" = 0 ]; then
+    [ ! -L "$root/prepare.lock" ] || die 'Недопустимая блокировка'
+    exec 9>>"$root/prepare.lock"
+    flock -xn 9 || die 'Предыдущий мобильный установщик ещё работает'
+fi
 if [ "$same" != 1 ]; then
     scratch="$(mktemp -d "$root/.bundle.XXXXXX")"
     cp -Rp "$tmp/verified/." "$scratch/"
@@ -207,6 +261,8 @@ fi
 printf '%s\n' "$hub" >"$root/hub"
 cp "$tmp/request" "$root/request"
 cp "$tmp/session" "$root/session"
+printf '%s\n' "$ticket" >"$root/ticket"
+rm -f "$root/complete"
 if [ "$mode" = recovery ]; then sha256sum "$tmp/session" | cut -d' ' -f1 >"$root/recovery-id"; fi
 cp "$tmp/key" "$stage/mobile.key"
 mv "$tmp/offer" "$root/offer.new" && mv "$root/offer.new" "$root/offer"

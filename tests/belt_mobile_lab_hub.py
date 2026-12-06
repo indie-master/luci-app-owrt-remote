@@ -6,7 +6,6 @@ from pathlib import Path
 import secrets
 import select
 import socket
-import socketserver
 import ssl
 import sqlite3
 import subprocess
@@ -49,10 +48,6 @@ def main():
             self.end_headers()
             self.wfile.write(b"mobile reverse LuCI fixture")
 
-    class Banner(socketserver.BaseRequestHandler):
-        def handle(self):
-            self.request.sendall(b"SSH-2.0-OpenWrt-mobile-fixture\r\n")
-
     migration = os.environ.get("BELT_LAB_MIGRATION") == "1"
     channels = threading.Event()
     channel_lock = threading.Lock()
@@ -61,8 +56,6 @@ def main():
             if channels.is_set():
                 return
             serve(ThreadingHTTPServer(("127.0.0.1", 18081), Luci))
-            if os.environ.get("BELT_LAB_NO_REVERSE") != "1":
-                serve(socketserver.ThreadingTCPServer(("127.0.0.1", 19081), Banner))
             channels.set()
     if not migration:
         start_channels()
@@ -135,7 +128,7 @@ def main():
         settings.update(hub_url=URL, hub_token=bridge.scoped(row, app.agent_token) if mode == "recovery" else app.belt_legacy_token, router_id="lab", enabled="1", xray_bin="/tmp/owrt-xray/xray")
         Path("/tmp/legacy-uci").write_text("config remote 'main'\n" + "".join(f" option {k} '{v}'\n" for k,v in settings.items()))
     (Path("/tmp") / "invitation").write_text(code)
-    (Path("/tmp") / "command").write_text(belt_mobile.command(STATE, URL, mode))
+    (Path("/tmp") / "command").write_text(belt_mobile.command(STATE, URL, mode, belt_mobile.secret_hash(code)[:16]))
     while proc.poll() is None:
         time.sleep(2)
     raise RuntimeError("fixture Xray server exited")
@@ -154,5 +147,14 @@ if __name__ == "__main__":
             text = history.decode("utf-8") if isinstance(history, bytes) else history
             assert "загрузочная копия Xray и оба канала" in text and sys.argv[3] in text
             assert fleet.reverse_ready(row)
+            record = db.execute("select host_keys from belt_mobile_enroll where router='lab' and phase='complete'").fetchone()
+            keys = fleet.enrollment_keys(json.loads(record[0]))
+            assert fleet.enrolled_ssh_ready(row, STATE, keys)
+            pin = STATE / "lab-reverse-known"
+            pin.write_text("".join(f"[127.0.0.1]:19080 {public}\n" for public in keys))
+            subprocess.run(["ssh","-F","/dev/null","-o","StrictHostKeyChecking=yes","-o","GlobalKnownHostsFile=/dev/null",
+                            "-o","UserKnownHostsFile=" + str(pin), "-o","BatchMode=yes","-o","ConnectTimeout=3",
+                            "-o","IdentitiesOnly=yes","-i","/lab/client","-p","19080","root@127.0.0.1",
+                            "test -x /usr/sbin/owrt-remote"], check=True, timeout=7)
     else:
         main()
