@@ -89,7 +89,7 @@ while [ "$i" -lt 15 ]; do
     if post finish "$root/request" && [ "$(jsonfilter -i "$root/reply" -e '@.phase')" = complete ]; then
         result 'PASS. HUB подтвердил работающую сборку после установки, индивидуальный heartbeat, LuCI и SSH.'
         : >"$root/complete"
-        rm -f "$root/offer" "$root/session" "$root/begin" "$root/request" "$root/reply"
+        rm -f "$root/offer" "$root/session" "$root/begin" "$root/request" "$root/reply" "$root/progress"
         exit 0
     fi
     sleep 4; i=$((i + 1))

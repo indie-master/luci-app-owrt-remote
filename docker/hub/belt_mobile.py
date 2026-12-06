@@ -40,10 +40,13 @@ def secret_hash(value):
     return sha(value.encode())
 
 
-def binding(row):
-    return sha(json.dumps([row[k] for k in ("id", "vless_uuid", "ssh_vless_uuid", "entry_port",
-                                            "ssh_entry_port", "vps_host", "vless_port", "vps_transport",
-                                            "reverse_tag", "ssh_reverse_tag")]).encode())
+def binding(row, sequence):
+    fields = ("id", "vless_uuid", "ssh_vless_uuid", "entry_port", "ssh_entry_port",
+              "vps_host", "vless_port", "vps_transport", "reverse_tag", "ssh_reverse_tag")
+    if sequence >= 5:
+        fields += tuple(k for k in ("admin_host", "admin_port", "ssh_host", "ssh_port", "transport_security",
+                                    "tls_server_name", "vless_flow", "vless_encryption") if k in row.keys())
+    return sha(json.dumps([row[k] for k in fields]).encode())
 
 
 def origin(url):
@@ -190,7 +193,7 @@ def issue(conn, row, mode, release):
     code = secrets.token_hex(32)
     build = f"{release['sequence']} {release['revision']}"
     conn.execute("insert into belt_mobile_enroll(router,binding,invite,mode,expires,build,phase) values(?,?,?,?,?,?,?)",
-                 (row["id"], binding(row), secret_hash(code), mode, int(time.time()) + TTL, build, "issued"))
+                 (row["id"], binding(row, release["sequence"]), secret_hash(code), mode, int(time.time()) + TTL, build, "issued"))
     return code
 
 
@@ -205,7 +208,7 @@ def process(handler, hub, action, payload, conn, *, witness=None):
         raise ValueError("Приглашение недействительно, истекло или отозвано")
     row = hub.get_active_router(conn, record["router"])
     data = offer(hub.STATE_DIR)
-    if (not row or binding(row) != record["binding"] or
+    if (not row or binding(row, data["sequence"]) != record["binding"] or
             record["build"] != f"{data['sequence']} {data['revision']}" or payload.get("build") != record["build"]):
         raise ValueError("Карточка или подписанный каталог изменились")
     if record["phase"] == "revoked" and action != "abort":

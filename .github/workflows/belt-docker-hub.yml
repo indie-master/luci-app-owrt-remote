@@ -67,7 +67,8 @@ jobs:
     env:
       BELT_SOURCE: 7ff2cf43e2b400f1858d33a497110e2e161b4294
       BRIDGE_SOURCE: daca8a5d35b7dbaf9959a379d19ed986aa942cc2
-      PRODUCTION_BASE: 42d1fc7d80f7b89a7bb9fe8ab77477de006f0aad
+      AGENT01_BASE: 42d1fc7d80f7b89a7bb9fe8ab77477de006f0aad
+      PRODUCTION_BASE: 5b3aff578c83d4965a26f05da8dde3ab766f0fca
       UCI: 74f6277aabffc943d026f406df57c22595134c42
       BUSYBOX_IMAGE: busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
       XRAY: ghcr.io/xtls/xray-core@sha256:447ffc750a0b87d6e4f2c38425f68105bfc8c789e59c22d83b94eb7e1e648c50
@@ -117,7 +118,7 @@ jobs:
           fixture=$(mktemp -d)
           trap 'rm -rf -- "$fixture"' EXIT
           chmod 755 "$fixture"
-          git fetch --no-tags --depth=1 origin "$BELT_SOURCE" "$BRIDGE_SOURCE" "$PRODUCTION_BASE"
+          git fetch --no-tags --depth=1 origin "$BELT_SOURCE" "$BRIDGE_SOURCE" "$PRODUCTION_BASE" "$AGENT01_BASE"
           git show "$BELT_SOURCE:vps/owrt-remote-hub.py" > "$fixture/belt.py"
           git show "$BRIDGE_SOURCE:vps/owrt-remote-hub.py" > "$fixture/bridge.py"
           git show "$BRIDGE_SOURCE:docker/hub/belt_token_bridge.py" > "$fixture/belt_token_bridge.py"
@@ -153,7 +154,8 @@ jobs:
             --build-arg HUB_SOURCE_SHA256="$source" -f "$RUNNER_TEMP/bridge/docker/hub/Dockerfile" \
             -t belt-bridge:ci "$RUNNER_TEMP/bridge"
           git worktree add --detach "$RUNNER_TEMP/baseline" "$PRODUCTION_BASE"
-          BELT_AGENT01_CHECKOUT="$RUNNER_TEMP/baseline" PYTHONPATH=tests:vps:docker/hub python3 -m unittest -v \
+          git worktree add --detach "$RUNNER_TEMP/accepted-pilot" "$AGENT01_BASE"
+          BELT_AGENT01_CHECKOUT="$RUNNER_TEMP/accepted-pilot" PYTHONPATH=tests:vps:docker/hub python3 -m unittest -v \
             tests.test_belt_release_pipeline.BeltReleaseTests.test_signed_candidate_from_v119_and_the_reviewed_pilot
           source=$(sha256sum "$RUNNER_TEMP/baseline/vps/owrt-remote-hub.py" | cut -d' ' -f1)
           docker build --platform linux/amd64 --build-arg HUB_GIT_SHA="$PRODUCTION_BASE" \
