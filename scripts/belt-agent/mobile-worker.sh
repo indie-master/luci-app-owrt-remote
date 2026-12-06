@@ -49,6 +49,20 @@ install_trial() {
     [ "${#BELT_EXPECTED_BASELINE}" = 64 ] && export BELT_EXPECTED_BASELINE || exit 1
     step='пробная установка'
     result 'Идёт пробная установка. Ожидание heartbeat, LuCI и SSH.'
+    if grep -Fqx V126_ROUTER_ALREADY_INSTALLED "$root/check"; then
+        # The same immutable build can be admitted again after a Fleet install.
+        sh /usr/sbin/owrt-remote belt-boot-check || return 1
+        i=0
+        while [ "$i" -lt 30 ]; do
+            /usr/sbin/owrt-remote heartbeat >/dev/null 2>&1 || true
+            if post probe "$root/request" && [ "$(jsonfilter -i "$root/reply" -e '@.phase')" = approved ]; then
+                sh /usr/lib/owrt-remote/logs.sh event 'Belt: повторная проверка установленной сборки' ok </dev/null
+                return
+            fi
+            sleep 3; i=$((i + 1))
+        done
+        return 1
+    fi
     sh install.sh install "$stage"
 }
 step=preflight

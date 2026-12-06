@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Установка роутера · OWRT Hub</title>__STYLE__
+<style>
+.beltTool main{max-width:48rem}.beltTool label{display:block;margin:1rem 0 .3rem}
+.beltTool input,.beltTool select,.beltTool textarea{box-sizing:border-box;width:100%;min-height:44px;font:inherit;font-size:16px}
+.beltTool button{min-height:44px}.beltTool textarea{min-height:6rem;resize:vertical}.beltTool output{overflow-wrap:anywhere}
+.beltTool [hidden]{display:none!important}.beltTool .actions{margin-top:1rem}
+</style></head>
+<body class="beltTool" data-csrf="__CSRF__" data-xray="__XRAY_CSRF__"><main>
+<a class="btn" href="/">← OWRT Hub</a><h1>Установка роутера</h1>
+<section class="panel"><label for="mode">Режим</label><select id="mode">
+<option value="fresh">Новый роутер</option><option value="migration">Миграция существующего</option><option value="recovery">Восстановление существующего</option></select>
+<p id="help"></p>
+<div id="newCard"><label for="name">Имя нового роутера</label><input id="name" maxlength="80" autocomplete="off"><button type="button" id="create">Создать WSS-карточку</button></div>
+<label for="filter">Поиск по названию или ID</label><input type="search" id="filter" autocomplete="off" autocapitalize="off" spellcheck="false">
+<label for="card">Карточка роутера</label><select id="card"><option value="">Выберите карточку</option></select>
+<p role="status" id="check"></p><div class="actions"><button id="review">Проверить готовность</button><button id="preview" hidden>Предпросмотр WSS</button><button id="apply" hidden>Применить профиль WSS</button><button id="diagnose">Диагностика каналов</button></div>
+<ul id="checks"></ul></section>
+<section class="panel"><h2>Приглашение</h2><p id="phase" role="status"></p><div class="actions"><button id="issue" disabled>Выдать на 15 минут</button><button id="revoke" disabled>Отозвать</button></div>
+<div id="credentials" hidden><label for="command">Команда для локального SSH</label><textarea id="command" readonly></textarea><button id="copy">Скопировать команду</button>
+<p>Одноразовый код для скрытого ввода на устройстве</p><output id="code"></output></div>
+<p id="timer"></p><p id="error" role="alert"></p></section></main>
+<script>
+'use strict';
+const el=id=>document.getElementById(id);
+const phases={issued:'Ожидается ввод кода',claimed:'Устройство подтвердило приглашение. Подготовка',trial:'Пробная установка и проверка двух каналов',approved:'Сборка подтверждена. Ожидание нового heartbeat и журналов',complete:'PASS · Установка подтверждена',failed:'HOLD · Установка прервана. Проверьте локальный результат и восстановление',revoked:'Отозвано. Ожидание завершения транзакции',cancelled:'Приглашение отозвано',expired:'Срок приглашения истёк'};
+const hints={fresh:'Создайте отдельную карточку или выберите ещё не подключённую. Для WSS потребуются два свободных reverse-порта.',migration:'Используйте прежнюю карточку. Старый агент должен подтвердить индивидуальный heartbeat через HTTPS.',recovery:'Требуются прежняя UCI, индивидуальный токен и оба UUID. После установки HUB проверит heartbeat, LuCI, SSH и новые Global Logs.'};
+let rows=[],generation=0,expires=0,currentPhase='',preview=null,ready=false,busy=false;
+async function api(url,data,xray=false){
+  const options={cache:'no-store',credentials:'same-origin'};
+  if(data){options.method='POST';options.headers={'Content-Type':'application/json',[xray?'X-Xray-Control-CSRF':'X-Router-Update-CSRF']:xray?document.body.dataset.xray:document.body.dataset.csrf};options.body=JSON.stringify(data);}
+  const response=await fetch(url,options), result=await response.json();
+  if(!response.ok||!result.ok)throw Error(result.error||'Ошибка запроса HUB');return result;
+}
+const post=(action,body={})=>api('/api/router-updates/'+action,{router_id:el('card').value,mode:el('mode').value,...body});
+function clearCode(){el('code').textContent='';el('command').value='';el('credentials').hidden=true;}
+function buttons(){const id=el('card').value;el('issue').disabled=busy||!ready||!id;el('review').disabled=el('diagnose').disabled=busy||!id;el('revoke').disabled=busy||!['issued','claimed','trial','approved'].includes(currentPhase);el('create').disabled=busy||!el('name').value.trim();el('mode').disabled=el('filter').disabled=el('card').disabled=busy;}
+function reset(){generation++;expires=0;ready=false;currentPhase='';preview=null;clearCode();el('phase').textContent=el('timer').textContent=el('error').textContent=el('check').textContent='';el('checks').replaceChildren();el('preview').hidden=el('apply').hidden=true;buttons();}
+function options(id){const query=el('filter').value.toLocaleLowerCase();el('card').replaceChildren(new Option('Выберите карточку',''));for(const r of rows){if((r.name+' '+r.id).toLocaleLowerCase().includes(query))el('card').add(new Option(r.name+' · '+r.id,r.id));}el('card').value=id||'';buttons();}
+async function state(){const stamp=generation;if(!el('card').value)return;const data=await post('install-state');if(stamp!==generation)return;const entry=data.enrollment;currentPhase=entry?.phase||'';expires=entry?.expires||0;el('phase').textContent=phases[currentPhase]||'Действующего приглашения нет';if(currentPhase!=='issued')clearCode();buttons();tick();}
+function tick(){const secs=Math.max(0,expires-Math.floor(Date.now()/1000));el('timer').textContent=currentPhase==='issued'&&secs?'Осталось '+Math.floor(secs/60)+' мин '+secs%60+' с':'';if(!secs&&currentPhase==='issued')clearCode();}
+async function check(){const data=await post('install-check');ready=data.ready;preview=null;el('apply').hidden=true;el('check').textContent=(data.ready?'Серверный профиль и каталог проверены · Belt '+data.sequence:data.reason)+(data.hold?' · Production HOLD':'');el('preview').hidden=data.ready||el('mode').value!=='fresh';await state();}
+function action(id,fn){el(id).onclick=async()=>{if(busy)return;generation++;busy=true;buttons();el('error').textContent='';try{await fn();}catch(e){el('error').textContent=e.message;}finally{busy=false;buttons();}};}
+action('review',check);
+action('create',async()=>{const r=await post('install-card',{name:el('name').value});rows=(await api('/api/router-updates')).routers;el('filter').value='';el('name').value='';reset();options(r.id);await check();});
+const xray=(action,body)=>api('/api/router/'+encodeURIComponent(el('card').value)+'/belt-xray/'+action,body,true);
+action('preview',async()=>{preview=await xray('preview',{});el('check').textContent='Проверен новый WSS-профиль. Применение перезапускает серверный Xray.';const d=await post('install-check');el('apply').hidden=d.hold;if(d.hold)el('check').textContent+=' Применение заблокировано Production HOLD.';});
+action('apply',async()=>{if(preview&&confirm('Применить проверенный профиль и перезапустить серверный Xray?')){await xray('apply',{confirm:true,sha256:preview.sha256,candidate_sha256:preview.candidate_sha256});await check();}});
+action('issue',async()=>{clearCode();const data=await post('invite');el('code').textContent=data.code;el('command').value=data.command;el('credentials').hidden=false;await state();});
+action('revoke',async()=>{await post('revoke');clearCode();await state();});
+action('copy',async()=>{try{await navigator.clipboard.writeText(el('command').value);}catch{el('command').focus();el('command').select();if(!document.execCommand('copy'))throw Error('Выделите и скопируйте команду');}});
+action('diagnose',async()=>{const d=await post('install-diagnostics');el('checks').replaceChildren(...Object.entries(d.checks).map(([k,v])=>{const li=document.createElement('li');li.textContent=k+' · '+v;return li;}));});
+el('card').onchange=()=>{reset();state().catch(e=>el('error').textContent=e.message);};
+el('filter').oninput=()=>{const prev=el('card').value;options(prev);if(el('card').value!==prev)reset();};
+el('name').oninput=buttons;el('mode').onchange=()=>{reset();el('help').textContent=hints[el('mode').value];el('newCard').hidden=el('mode').value!=='fresh';options('');};
+el('mode').onchange();api('/api/router-updates').then(r=>{rows=r.routers;options('');}).catch(e=>el('error').textContent=e.message);
+setInterval(tick,1000);let polling=false;setInterval(async()=>{if(!busy&&!polling&&!document.hidden){polling=true;try{await state();}catch(e){el('error').textContent=e.message;}finally{polling=false;}}},5000);
+</script></body></html>

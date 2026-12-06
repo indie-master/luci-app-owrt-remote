@@ -125,7 +125,26 @@ pilot_preflight() {
     [ "$manager" != unknown ] || die 'OpenWrt package manager not found'
     pilot_platform
     awk '/^MemAvailable:/ && $2 >= 16384 {ok=1} END {exit !ok}' /proc/meminfo || die 'less than 16 MiB available RAM'
-    [ "$was_running" = 1 ] || die 'existing service must be running'
+    offline_core=0
+    if [ "${repair:-0}" = 1 ]; then
+        local state
+        state="$(ubus call service list '{"name":"owrt-remote"}')" || die 'procd unavailable'
+        if printf '%s' "$state" | jsonfilter -e '@["owrt-remote"].instances.*.running' | grep -Fxq true; then
+            die 'Recovery requires a quiescent old service; use Migration for a running agent'
+        fi
+        [ ! -e /etc/owrt-remote/control/stopped ] && truthy "$(uci_get enabled 0)" || die 'agent manually stopped or disabled'
+        offline_core=1
+    elif [ "$stage" = /root/.belt-mobile/bundle ] && [ "$(cat /root/.belt-mobile/mode)" = migration ]; then
+        local state
+        state="$(ubus call service list '{"name":"owrt-remote"}')" || die 'procd unavailable'
+        if ! printf '%s' "$state" | jsonfilter -e '@["owrt-remote"].instances.xray.running' | grep -Fxq true; then
+            [ ! -e /etc/owrt-remote/control/stopped ] && truthy "$(uci_get enabled 0)" || die 'agent manually stopped or disabled'
+            offline_core=1
+        fi
+    else [ "$was_running" = 1 ] || die 'existing service must be running'; fi
+    if [ "$offline_core" = 1 ]; then
+        sh "$stage/files/usr/sbin/owrt-remote" belt-recovery-core || die 'cannot verify previous core or cache'
+    fi
     [ -s /etc/config/owrtremote ] || die 'current UCI missing'
     [ ! -e /etc/owrt-remote/belt-pending-stage ] || die 'recover the earlier Belt transaction first'
     [ ! -d /tmp/owrt-remote-control/worker-lock ] &&
@@ -145,7 +164,7 @@ pilot_preflight() {
     case "$xray_config" in /etc/xray/*) ;; *) die 'unexpected Xray configuration path' ;; esac
     safe "$xray_config"
     [ -s "$xray_config" ] && [ -x "$xray_bin" ] || die 'installed Xray or active JSON missing'
-    sh "$stage/files/usr/sbin/owrt-remote" belt-boot-plan || die 'exact Xray boot recovery preflight failed'
+    [ "${offline_core:-0}" = 1 ] || sh "$stage/files/usr/sbin/owrt-remote" belt-boot-plan || die 'exact Xray boot recovery preflight failed'
     "$xray_bin" version 2>&1 |
         sed -nE 's/^Xray[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+)([[:space:]].*)?$/BELT_XRAY_VERSION=\1/p' | sed -n '1p'
     pilot_profile "$host" "$port"
@@ -306,11 +325,14 @@ pilot_restore_logs() {
 
 pilot_backup() {
     local link
-    sh "$stage/files/usr/sbin/owrt-remote" belt-boot-seal || die 'no independently recoverable Xray; update stopped'
+    [ "${offline_core:-0}" = 1 ] || sh "$stage/files/usr/sbin/owrt-remote" belt-boot-seal || die 'no independently recoverable Xray; update stopped'
     sh "$stage/files/usr/sbin/owrt-remote" belt-boot-remember "$uci_sha" "$json_sha" || die 'boot profile checkpoint failed'
     pilot_logs_state
     printf '%s\n' "$log_running" >"$backup/log-running"
     if [ -x "$log_service" ]; then echo 0; else echo 1; fi >"$backup/log-new"
+    if [ "${repair:-0}" = 1 ]; then
+        if [ -L /etc/rc.d/S99owrt-remote ]; then echo 1; else echo 0; fi >"$backup/old-autostart"
+    fi
     for link in S98owrt-remote-logs K11owrt-remote-logs; do
         readlink "/etc/rc.d/$link" >"$backup/$link" || [ ! -L "/etc/rc.d/$link" ]
     done
@@ -465,6 +487,13 @@ pilot_finish_recovery() {
         [ ! -e "$boot" ] && [ ! -L "$boot" ] || return 1
         mv "$parked" "$boot" || return 1
         sync || return 1
+    fi
+    if [ "${repair:-0}" = 1 ] && [ "$(cat "$backup/old-autostart")" = 0 ]; then
+        if [ -f "$backup/complete" ]; then
+            [ -L "$boot" ] || ln -s ../init.d/owrt-remote "$boot" || return 1
+        elif [ -L "$boot" ]; then
+            [ "$(readlink "$boot")" = ../init.d/owrt-remote ] && rm "$boot" || return 1
+        fi
     fi
     rm -f /etc/owrt-remote/belt-pending-stage || return 1
     if [ "${fresh:-0}" = 1 ] && [ -f "$backup/fresh-restored" ]; then

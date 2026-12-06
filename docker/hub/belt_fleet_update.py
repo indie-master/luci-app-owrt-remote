@@ -7,6 +7,8 @@ import io
 import json
 import shlex
 import socket
+import subprocess
+import time
 import tarfile
 
 from belt_release import KEY_FINGERPRINT, verify, verify_asset
@@ -185,20 +187,86 @@ if [ -e /etc/owrt-remote/belt-pending-stage ] || [ -d /tmp/owrt-remote-panel-upd
 """
 
 
-def reverse_ready(row):
-    """Probe the registered, distinct loopback ports without following redirects."""
-    luci, ssh = int(row["entry_port"]), int(row["ssh_entry_port"])
-    if luci == ssh or not all(1024 <= port <= 65535 for port in (luci, ssh)):
-        return False
-    connection = http.client.HTTPConnection("127.0.0.1", luci, timeout=2)
+def _loopback_ports(row):
+    ports = int(row["entry_port"]), int(row["ssh_entry_port"])
+    if ports[0] == ports[1] or not all(1024 <= p <= 65535 for p in ports):
+        raise ValueError("Некорректная пара reverse-портов")
+    return ports
+
+
+def _luci(port, timeout):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         connection.request("GET", "/cgi-bin/luci/")
-        if connection.getresponse().status not in {200, 301, 302, 303, 307, 308, 401, 403}:
-            return False
-        with socket.create_connection(("127.0.0.1", ssh), timeout=2) as channel:
-            with channel.makefile("rb") as stream:
-                return stream.readline(256).startswith(b"SSH-2.0-")
-    except (OSError, http.client.HTTPException):
-        return False
+        return connection.getresponse().status in {200, 301, 302, 303, 307, 308, 401, 403}
     finally:
         connection.close()
+
+
+def _banner(port, timeout, report):
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as channel:
+        report["TCP SSH"] = "OK"
+        with channel.makefile("rb") as stream:
+            return stream.readline(256).startswith(b"SSH-2.0-")
+
+
+def _probe(check, deadline):
+    last = "таймаут"
+    for _ in range(2):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            return "OK" if check(min(2.0, remaining)) else "неожиданный ответ протокола"
+        except (TimeoutError, ConnectionError, http.client.RemoteDisconnected) as exc:
+            last = "таймаут" if isinstance(exc, TimeoutError) else "соединение недоступно"
+        except (OSError, http.client.HTTPException):
+            return "ошибка канала"
+    return last
+
+
+def reverse_ready(row):
+    try:
+        luci, ssh = _loopback_ports(row)
+    except (TypeError, ValueError):
+        return False
+    deadline = time.monotonic() + 3.5
+    return (_probe(lambda timeout: _luci(luci, timeout), deadline) == "OK"
+            and _probe(lambda timeout: _banner(ssh, timeout, {}), deadline) == "OK")
+
+
+def channel_diagnostics(row, state):
+    """Read-only Owner diagnostic. Never use a default or unverified host key."""
+    luci, ssh = _loopback_ports(row)
+    report = {"LuCI": _probe(lambda t: _luci(luci, t), time.monotonic() + 4),
+              "TCP SSH": "нет соединения", "SSH banner": "не проверен",
+              "Key exchange": "не проверен", "Host key": "не проверен", "Аутентификация": "не проверена"}
+    report["SSH banner"] = _probe(lambda t: _banner(ssh, t, report), time.monotonic() + 4)
+    if report["SSH banner"] != "OK":
+        return report
+    try:
+        args = strict_ssh(["ssh", "-F", "/dev/null", "-vv", "-T", "-o", "BatchMode=yes",
+                           "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                           "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UpdateHostKeys=no",
+                           "-o", "ConnectTimeout=4", "-p", str(ssh), "root@127.0.0.1", "true"], state)
+    except ValueError:
+        report["Host key"] = "требуется проверенный файл known_hosts"
+        return report
+    try:
+        result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, timeout=7, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        report["Key exchange"] = "проверка не завершилась"
+        return report
+    trace = result.stderr.lower()
+    if b"server host key:" not in trace:
+        report["Key exchange"] = "согласование не завершилось"
+        return report
+    report["Key exchange"] = "OK"
+    if b"is known and matches the" not in trace:
+        report["Host key"] = "ключ неизвестен или изменился"
+        return report
+    report["Host key"] = "OK"
+    report["Аутентификация"] = ("OK" if result.returncode == 0 else
+                                 "нет входа штатным ключом HUB; пароль в диагностике не запрашивается")
+    return report

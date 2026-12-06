@@ -53,15 +53,24 @@ def main():
         def handle(self):
             self.request.sendall(b"SSH-2.0-OpenWrt-mobile-fixture\r\n")
 
-    serve(ThreadingHTTPServer(("127.0.0.1", 18081), Luci))
-    if os.environ.get("BELT_LAB_NO_REVERSE") != "1":
-        serve(socketserver.ThreadingTCPServer(("127.0.0.1", 19081), Banner))
+    migration = os.environ.get("BELT_LAB_MIGRATION") == "1"
+    channels = threading.Event()
+    channel_lock = threading.Lock()
+    def start_channels():
+        with channel_lock:
+            if channels.is_set():
+                return
+            serve(ThreadingHTTPServer(("127.0.0.1", 18081), Luci))
+            if os.environ.get("BELT_LAB_NO_REVERSE") != "1":
+                serve(socketserver.ThreadingTCPServer(("127.0.0.1", 19081), Banner))
+            channels.set()
+    if not migration:
+        start_channels()
     test_pin = belt_release.fingerprint(STATE / "belt-agent-public-key.pem")
     belt_mobile.KEY_FINGERPRINT = test_pin
     fleet.verify = lambda *a, **k: belt_release.verify(*a, expected_key=test_pin, **k)
     app = hub.App(STATE / "hub.db", "isolated-session", "", URL)
     app.belt_legacy_token = secrets.token_hex(32)
-    migration = os.environ.get("BELT_LAB_MIGRATION") == "1"
     with app.conn() as db:
         if not migration:
             app.agent_token = bridge.initialize(db, STATE, app.belt_legacy_token)
@@ -87,6 +96,11 @@ def main():
     import belt_runtime
     belt_mobile.adapter = belt_runtime.adapter = current
     class Handler(hub.Handler):
+        def do_POST(self):
+            if migration and self.path == "/api/belt-mobile/probe":
+                start_channels()
+            super().do_POST()
+
         def do_GET(self):
             if self.path != "/owrt-ws/":
                 return super().do_GET()
@@ -108,23 +122,29 @@ def main():
     serve(server)
     # Use the same Owner-authorized creation method; request transport, stage,
     # heartbeat, logs and trial proofs take the real HTTPS routes thereafter.
+    mode = "migration" if migration else "fresh"
     with app.conn() as db:
-        code = belt_mobile.issue(db, row, "migration" if migration else "fresh", fleet.offer(STATE))
+        if os.environ.get("BELT_LAB_RECOVERY") == "1":
+            mode = "recovery"
+            bridge.confirm(db, row)
+        code = belt_mobile.issue(db, row, mode, fleet.offer(STATE))
     if migration:
         payload = hub.build_openwrt_config_payload(row, URL, legacy_profile=belt_runtime.export_profile(config, row, URL))
         settings = {k: payload[k] for k in ("vps_host", "vps_host_mode", "vps_port", "vps_transport", "vps_sni", "vps_ws_path",
                      "vless_uuid", "ssh_vless_uuid", "reverse_tag", "ssh_reverse_tag", "ssh_host", "ssh_port", "admin_host", "admin_port")}
-        settings.update(hub_url=URL, hub_token=app.belt_legacy_token, router_id="lab", enabled="1", xray_bin="/tmp/owrt-xray/xray")
+        settings.update(hub_url=URL, hub_token=bridge.scoped(row, app.agent_token) if mode == "recovery" else app.belt_legacy_token, router_id="lab", enabled="1", xray_bin="/tmp/owrt-xray/xray")
         Path("/tmp/legacy-uci").write_text("config remote 'main'\n" + "".join(f" option {k} '{v}'\n" for k,v in settings.items()))
     (Path("/tmp") / "invitation").write_text(code)
-    (Path("/tmp") / "command").write_text(belt_mobile.command(STATE, URL))
+    (Path("/tmp") / "command").write_text(belt_mobile.command(STATE, URL, mode))
     while proc.poll() is None:
         time.sleep(2)
     raise RuntimeError("fixture Xray server exited")
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["proof"]:
+    if sys.argv[1:2] == ["offline"]:
+        assert not fleet.reverse_ready({"entry_port": 18080, "ssh_entry_port": 19080})
+    elif sys.argv[1:2] == ["proof"]:
         with sqlite3.connect(STATE / "hub.db") as db:
             db.row_factory = sqlite3.Row
             row = db.execute("select * from routers where id='lab'").fetchone()

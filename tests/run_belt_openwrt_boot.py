@@ -113,7 +113,7 @@ def device(tmp, version, arch, target):
     # proot uses a host-backed directory in place of flash. The native test
     # exercises mount selection separately, here use only that mount seam.
     (root / "belt").write_text(src + '\nxray_cache_dir() { echo /overlay/owrt-remote/xray-cache; }\n'
-                              'case "$1" in seal) belt_boot_prepare fresh "$2";; restore) belt_boot_ready restore;; esac\n')
+                              'case "$1" in seal) belt_boot_prepare fresh "$2";; restore) belt_boot_ready restore;; recovery) belt_recovery_core;; esac\n')
     run("/bin/ash", "/belt", "seal", digest)
     for _ in range(2):
         shutil.rmtree(root / "tmp")
@@ -121,6 +121,12 @@ def device(tmp, version, arch, target):
         run("/bin/ash", "/belt", "restore")
         assert hashlib.sha256(binary.read_bytes()).hexdigest() == digest
         run("/tmp/owrt-xray/xray", "version")
+    # Historical offline recovery has no Belt identity record, no old agent,
+    # no live procd process. Use only its one independently reviewed cache.
+    (root / "etc/owrt-remote/belt-xray-boot.identity").unlink()
+    binary.unlink()
+    run("/bin/ash", "/belt", "recovery")
+    assert hashlib.sha256(binary.read_bytes()).hexdigest() == digest
     if arch == "aarch64_cortex-a53":
         # Reproduce the already-deployed sequence 3 offline rescue. Device
         # and backup identities stay authoritative; do not start a service.

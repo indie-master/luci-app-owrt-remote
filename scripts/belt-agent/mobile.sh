@@ -13,31 +13,40 @@ root=/root/.belt-mobile
 stage=$root/bundle
 [ "$(id -u)" = 0 ] || die 'Требуется root'
 [ ! -L "$root" ] && [ ! -L "$stage" ] || die 'Небезопасный путь установки'
-mkdir -p "$root"
-chmod 700 "$root"
-if [ -f "$root/result" ]; then cat "$root/result"; fi
+requested=${2:-auto}
+tmp="$(mktemp -d /tmp/belt-mobile.XXXXXX)"
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP TERM INT
 release="$(sed -n "s/^DISTRIB_RELEASE='\([^']*\)'$/\1/p" /etc/openwrt_release)"
 abi="$(sed -n "s/^DISTRIB_ARCH='\([^']*\)'$/\1/p" /etc/openwrt_release)"
 case "$release" in 23.05.*|24.10.*) ;; *) die 'Эта версия OpenWrt не проверена' ;; esac
 case "$abi" in aarch64_cortex-a53|mipsel_24kc) ;; *) die 'Этот ABI ещё не проверен для мобильного пилота' ;; esac
 awk '/^MemAvailable:/ && $2>=16384 {ok=1} END{exit !ok}' /proc/meminfo || die 'Требуется 16 МиБ свободной RAM'
 df -Pk /root | awk 'END{exit !($4>=8192)}' || die 'Требуется 8 МиБ свободной Flash для комплекта и резервной копии'
-if [ -f /etc/config/owrtremote ] && [ -x /usr/sbin/owrt-remote ] && [ -x /etc/init.d/owrt-remote ]; then
+if [ "$requested" = recovery ]; then
+    [ -s /etc/config/owrtremote ] && [ ! -L /etc/config/owrtremote ] || die 'Recovery требует сохранённую UCI'
+    mode=recovery
+elif [ -f /etc/config/owrtremote ] && [ -x /usr/sbin/owrt-remote ] && [ -x /etc/init.d/owrt-remote ]; then
     mode=migration
 elif [ ! -e /etc/config/owrtremote ] && [ ! -e /usr/sbin/owrt-remote ] && [ ! -e /etc/init.d/owrt-remote ]; then
     mode=fresh
 else
-    die 'Обнаружена неполная установка. Сохраните имеющиеся файлы и проверьте локальное восстановление.'
+    die 'Неполная установка. Выберите восстановление существующей карточки в HUB.'
+fi
+# A completed Fresh installation now has a full agent. Its original command
+# may resume finish; a Fresh invitation never overwrites an existing device.
+installed="$(cat /usr/share/owrt-remote/belt-agent-build 2>/dev/null || true)"
+if [ "$requested" != auto ] && [ "$mode" != "$requested" ]; then
+    [ "$installed" = "$SEQ $REV" ] && [ "$requested" = fresh ] && [ "$(cat "$root/mode" 2>/dev/null)" = fresh ] ||
+        die 'Режим приглашения отличается от состояния устройства'
 fi
 printf 'OpenWrt %s · %s · %s\n' "$release" "$abi" "$mode"
-exec 8>"$root/prepare.lock"
-# opkg serializes package transactions. Hold a process-bound lock through
-# installation once the OpenWrt flock utility is available.
 deps=''
 for pair in openssl:openssl-util curl:curl flock:flock setsid:setsid jsonfilter:jsonfilter; do
     command -v "${pair%:*}" >/dev/null || deps="$deps ${pair#*:}"
 done
 if [ -n "$deps" ]; then
+    [ "$mode" != recovery ] || die "Для проверки личности в Recovery необходимы команды из пакетов:$deps"
     command -v opkg >/dev/null && grep -Eq '^option[[:space:]]+check_signature([[:space:]]+(1|true))?[[:space:]]*$' /etc/opkg.conf ||
         die 'Требуется штатный opkg с проверкой подписей'
     printf 'Установить отсутствующие пакеты из подписанных репозиториев OpenWrt?%s [y/N] ' "$deps" >/dev/tty
@@ -48,16 +57,16 @@ if [ -n "$deps" ]; then
             if ($3 !~ /^https:\/\/downloads[.]openwrt[.]org\//) exit 1
         }' "$conf" || die 'Требуется проверка настроенных репозиториев opkg'
     done
-    opkg update && opkg --noaction install $deps >"$root/package-plan" 2>&1 || die 'Подготовка пакетов не удалась'
-    cat "$root/package-plan"
-    if grep -Ei 'upgrading|downgrading|removing|reinstalling' "$root/package-plan"; then die 'План меняет установленные пакеты'; fi
+    opkg update && opkg --noaction install $deps >"$tmp/package-plan" 2>&1 || die 'Подготовка пакетов не удалась'
+    cat "$tmp/package-plan"
+    if grep -Ei 'upgrading|downgrading|removing|reinstalling' "$tmp/package-plan"; then die 'План меняет установленные пакеты'; fi
     opkg install $deps || die 'Установка пакетов не удалась'
 fi
+# Lock a stable root-owned directory, without changing device state before claim.
+exec 8</root
 flock -xn 8 || die 'Установка уже выполняется. Статус: cat /root/.belt-mobile/result'
-if [ -s /etc/owrt-remote/belt-pending-stage ] || [ -d /tmp/owrt-remote-panel-update/lock ] ||
-    [ -d /tmp/owrt-remote-control/worker-lock ] || [ -d /tmp/owrt-remote-control/dispatch-lock ]; then
-    die 'Выполняется штатная транзакция или требуется её восстановление'
-fi
+if [ -d /tmp/owrt-remote-panel-update/lock ] || [ -d /tmp/owrt-remote-control/worker-lock ] ||
+    [ -d /tmp/owrt-remote-control/dispatch-lock ]; then die 'Выполняется штатная транзакция'; fi
 request() {
     curl -q --proto '=https' --fail --silent --show-error --connect-timeout 5 --max-time 15 \
         --max-filesize 32768 -H 'Content-Type: application/json' --data-binary @"$2" -o "$3" "$hub/api/belt-mobile/$1"
@@ -66,9 +75,6 @@ get() {
     curl -q --proto '=https' --silent --fail --show-error --connect-timeout 6 --max-time 90 --max-filesize "$3" \
         -o "$2" "$hub/api/belt-mobile/$REV/$1"
 }
-tmp="$(mktemp -d /tmp/belt-mobile.XXXXXX)"
-trap 'rm -rf "$tmp"' EXIT
-trap 'exit 1' HUP TERM INT
 get key "$tmp/key" 256
 openssl pkey -pubin -in "$tmp/key" -outform DER -out "$tmp/der"
 echo '07ae393c94175269659562909b80c4a942ea29e207c948f6e15eeb8458bec506  der' | (cd "$tmp" && sha256sum -c -) || die 'Недоверенный ключ Belt'
@@ -97,41 +103,48 @@ tar -tzf "$tmp/bundle.tgz" >"$tmp/names"
 awk '/[^A-Za-z0-9_.\/-]|^\/|(^|\/)\.\.?($|\/)|\/\/|\/$/ || seen[$0]++ {exit 1} END {if(NR>128) exit 1}' "$tmp/names" ||
     die 'Недопустимый инвентарь файлов'
 tar -tvzf "$tmp/bundle.tgz" | awk 'substr($0,1,1)!="-" {exit 1}' || die 'В комплекте есть ссылки'
-if [ ! -e "$stage" ]; then
-    scratch="$(mktemp -d "$root/.extract.XXXXXX")"
-    tar -xzf "$tmp/bundle.tgz" -C "$scratch" && mv "$scratch" "$stage" || die 'Ошибка распаковки'
-fi
+mkdir "$tmp/verified"
+tar -xzf "$tmp/bundle.tgz" -C "$tmp/verified" || die 'Ошибка распаковки'
 # Check the actual stage against the signed archive on every resume. Never
 # trust an old, separately signed inventory with a newer catalog.
-(cd "$stage" &&
+(cd "$tmp/verified" &&
     tar -xzOf "$tmp/bundle.tgz" local.manifest >"$tmp/outer" && cmp -s local.manifest "$tmp/outer" &&
     openssl pkeyutl -verify -pubin -inkey "$tmp/key" -rawin -in local.manifest -sigfile local.manifest.sig >/dev/null &&
     tail -n +2 local.manifest | sha256sum -c - >/dev/null &&
     openssl pkeyutl -verify -pubin -inkey "$tmp/key" -rawin -in router-update.manifest -sigfile router-update.manifest.sig >/dev/null &&
     tail -n +4 router-update.manifest | awk '{print $1 "  files/" $3}' | sha256sum -c - >/dev/null) || die 'Ошибка подписанного инвентаря'
+if [ "${seen:-0}" = "$SEQ" ]; then
+    [ "$old" = "$(sha256sum "$tmp/verified/router-update.manifest" | cut -d' ' -f1)" ] || die 'Повторное использование sequence с другим инвентарём'
+fi
 trust=/etc/owrt-remote/belt-agent-public-key.pem
 if [ -e "$trust" ]; then
     [ ! -L "$trust" ] && cmp -s "$tmp/key" "$trust" || die 'На устройстве сохранён другой ключ'
 fi
-if [ -f /usr/share/owrt-remote/belt-agent-build ] &&
-    [ "$(cat /usr/share/owrt-remote/belt-agent-build)" = "$SEQ $REV" ]; then
-    sh /usr/sbin/owrt-remote belt-boot-check || die 'Проверьте загрузочную копию работающей сборки'
+if [ -s /etc/owrt-remote/belt-pending-stage ]; then
+    # The previously armed transaction authenticates its own inventory.
+    ( . "$tmp/verified/recovery.sh"; start ) || die 'Не удалось восстановить прерванную транзакцию'
+fi
+same=0
+if [ -d "$stage" ] && cmp -s "$stage/local.manifest" "$tmp/outer" &&
+    (cd "$stage" && tail -n +2 local.manifest | sha256sum -c - >/dev/null &&
+        tail -n +4 router-update.manifest | awk '{print $1 "  files/" $3}' | sha256sum -c - >/dev/null); then same=1; fi
+if [ "$same" = 1 ] && [ "$installed" = "$SEQ $REV" ] &&
+    sh "$tmp/verified/files/usr/sbin/owrt-remote" belt-boot-check &&
+    sh "$stage/install.sh" status "$stage" | grep -Fxq V126_ROUTER_STATUS=installed; then
     if [ -f "$root/complete" ]; then cat "$root/result"; exit 0; fi
     if [ -s "$root/request" ] && [ -f "/etc/owrt-remote/belt-fork-$SEQ-backup/complete" ]; then
         [ "$(cat "$root/hub")" = "$hub" ] || die 'Адрес HUB изменился'
         setsid sh "$stage/mobile-worker.sh" finish </dev/null >"$root/worker.log" 2>&1 8>&8 &
-        echo 'Возобновлена проверка установленной сборки. Статус: cat /root/.belt-mobile/result'
+        echo 'Возобновлена проверка установленной сборки'
         exit 0
     fi
 fi
-printf '%s\n' "$hub" >"$root/hub"
-if [ ! -s "$root/session" ]; then
-    openssl rand -hex 32 >"$root/session.new" && mv "$root/session.new" "$root/session"
-fi
-session="$(cat "$root/session")"
+if [ "$same" = 1 ] && [ -s "$root/session" ]; then cp "$root/session" "$tmp/session"
+else openssl rand -hex 32 >"$tmp/session"; fi
+session="$(cat "$tmp/session")"
 common="\"build\":\"$SEQ $REV\",\"session\":\"$session\""
-printf '{%s}' "$common" >"$root/request"
-if ! request resume "$root/request" "$tmp/offer" 2>/dev/null; then
+printf '{%s}' "$common" >"$tmp/request"
+if ! request resume "$tmp/request" "$tmp/offer" 2>/dev/null; then
     printf 'Введите одноразовый код Owner: ' >/dev/tty
     # OpenWrt /bin/sh is BusyBox ash. Its silent read restores terminal
     # flags itself, including on interruption, without a coreutils-stty package.
@@ -140,7 +153,7 @@ if ! request resume "$root/request" "$tmp/offer" 2>/dev/null; then
     case "$code" in *[!0-9a-f]*|'') die 'Неверный формат кода' ;; esac
     [ "${#code}" = 64 ] || die 'Неверная длина кода'
     extra=''
-    if [ "$mode" = migration ]; then
+    if [ "$mode" != fresh ]; then
         for key in router_id vless_uuid ssh_vless_uuid hub_token; do
             value="$(uci -q get "owrtremote.main.$key")"
             case "$value" in ''|*[!A-Za-z0-9._~-]*) die 'Не удалось проверить историческую идентичность' ;; esac
@@ -153,9 +166,51 @@ if ! request resume "$root/request" "$tmp/offer" 2>/dev/null; then
     request claim "$tmp/claim" "$tmp/offer" || die 'HUB не подтвердил карточку, приглашение или действующий профиль Xray'
 fi
 [ "$(jsonfilter -i "$tmp/offer" -e '@.mode')" = "$mode" ] || die 'Неверный режим'
+if [ "$mode" = recovery ]; then
+    [ ! -e /etc/owrt-remote/control/stopped ] || die 'Xray остановлен оператором'
+    [ -z "$(uci -q changes owrtremote)" ] || die 'Есть несохранённые изменения UCI'
+    for field in vps_host vps_port vps_transport reverse_tag ssh_reverse_tag; do
+        case "$field" in reverse_tag) default=reverse-in ;; ssh_reverse_tag) default="$(uci -q get owrtremote.main.reverse_tag || echo reverse-in)-ssh" ;; vps_transport) default=tcp ;; *) default='' ;; esac
+        actual="$(uci -q get "owrtremote.main.$field" || printf '%s' "$default")"
+        [ "$actual" = "$(jsonfilter -i "$tmp/offer" -e "@.config.$field")" ] || die "Сохранённый профиль отличается: $field"
+    done
+    cfg="$(uci -q get owrtremote.main.xray_config || echo /etc/xray/owrt-remote-client.json)"
+    case "$cfg" in /etc/xray/*) ;; *) die 'Неподтверждённый путь JSON' ;; esac
+    [ -s "$cfg" ] && [ "$(readlink -f "$cfg")" = "$cfg" ] || die 'Не удалось проверить сохранённый JSON'
+    for tag in vps-interconn vps-ssh-interconn; do
+        for property in security network; do
+            case "$property" in security) field=transport_security ;; network) field=vps_transport ;; esac
+            [ "$(jsonfilter -i "$cfg" -e "@.outbounds[@.tag=\"$tag\"].streamSettings.$property")" = "$(jsonfilter -i "$tmp/offer" -e "@.config.$field")" ] || die "Профиль $tag отличается: $property"
+        done
+        if [ "$(jsonfilter -i "$tmp/offer" -e '@.config.transport_security')" = tls ]; then
+            [ "$(jsonfilter -i "$cfg" -e "@.outbounds[@.tag=\"$tag\"].streamSettings.tlsSettings.serverName")" = "$(jsonfilter -i "$tmp/offer" -e '@.config.tls_server_name')" ] || die "Отличается SNI $tag"
+        fi
+        if [ "$(jsonfilter -i "$tmp/offer" -e '@.config.vps_transport')" = ws ]; then
+            [ "$(jsonfilter -i "$cfg" -e "@.outbounds[@.tag=\"$tag\"].streamSettings.wsSettings.path")" = "$(jsonfilter -i "$tmp/offer" -e '@.config.vps_ws_path')" ] || die "Отличается WS path $tag"
+        fi
+    done
+    [ "$(uci -q get owrtremote.main.hub_token)" = "$(jsonfilter -i "$tmp/offer" -e '@.config.hub_token')" ] ||
+        die 'Recovery требует индивидуальных учётных данных'
+fi
+mkdir -p "$root"
+chmod 700 "$root"
+if [ "$same" != 1 ]; then
+    scratch="$(mktemp -d "$root/.bundle.XXXXXX")"
+    cp -Rp "$tmp/verified/." "$scratch/"
+    if [ -d "$stage" ]; then
+        previous="$(mktemp -d "$root/previous.XXXXXX")"
+        mv "$stage" "$previous/bundle"
+    fi
+    mv "$scratch" "$stage"
+    rm -f "$root/complete"
+fi
+printf '%s\n' "$hub" >"$root/hub"
+cp "$tmp/request" "$root/request"
+cp "$tmp/session" "$root/session"
+if [ "$mode" = recovery ]; then sha256sum "$tmp/session" | cut -d' ' -f1 >"$root/recovery-id"; fi
 cp "$tmp/key" "$stage/mobile.key"
 mv "$tmp/offer" "$root/offer.new" && mv "$root/offer.new" "$root/offer"
-if [ "$mode" = migration ]; then
+if [ "$mode" != fresh ]; then
     if [ ! -e "$trust" ]; then
         mkdir -p /etc/owrt-remote
         cp "$tmp/key" "$trust.new" && chmod 644 "$trust.new" && mv "$trust.new" "$trust"
@@ -172,6 +227,8 @@ if [ "$mode" = migration ]; then
         if [ -e "$target" ]; then cmp -s "$root/tcp" "$target" || die 'Действующее разрешение TCP отличается'
         else cp "$root/tcp" "$target.new" && mv "$target.new" "$target"; fi
     fi
+fi
+if [ "$mode" = migration ]; then
     token="$(uci -q get owrtremote.main.hub_token)"
     { for key in id vless_uuid ssh_vless_uuid hub_url; do jsonfilter -i "$root/offer" -e "@.config.$key"; done
       printf '%s' "$token" | sha256sum | cut -d' ' -f1

@@ -17,7 +17,8 @@ from contextlib import ExitStack
 ROOT = Path(__file__).resolve().parents[1]
 ROUTER = "openwrt/rootfs@sha256:46c12e45e9071aa5afb23ee0a1cda75e6a34f49eb0cf4f6fd171c6be2ce0162f"
 IPK = "openwrt-xray_26.11.9-1_x86_64.ipk"
-REV = "4" * 40
+SEQ = json.loads((ROOT / "deploy/belt/release-input.json").read_text())["sequence"]
+REV = "5" * 40
 
 
 def run(*args, **kw):
@@ -35,7 +36,7 @@ def prep(root):
     run("openssl", "pkey", "-in", key, "-pubout", "-out", public)
     pin = release["fingerprint"](public)
     stage = root / "agent"
-    b.prepare_bundle(stage, 4, REV)
+    b.prepare_bundle(stage, SEQ, REV)
     # The disposable native lab uses its own key and x86_64 OpenWrt image.
     # Docker's persistent root is overlay-on-overlay. Substitute only that
     # storage classification; the production mount and ABI gates stay intact.
@@ -68,7 +69,7 @@ def prep(root):
     package = release_dir / "belt-agent.tar.gz"
     release["archive"](stage, package)
     meta = json.loads((ROOT / "deploy/belt/release-input.json").read_text())
-    meta.update(schema=1, sequence=4, revision=REV, docker_image_id="sha256:" + "1" * 64,
+    meta.update(schema=1, sequence=SEQ, revision=REV, docker_image_id="sha256:" + "1" * 64,
                 compatibility=release["COMPATIBILITY"], assets={n: {"size": 1, "sha256": "1" * 64} for n in release["ASSETS"]})
     meta["assets"][package.name] = release["file_info"](package)
     catalog = release_dir / "belt-release.json"
@@ -87,7 +88,8 @@ def prep(root):
     shutil.copy2(os.environ["BELT_AGENT_TEST_XRAY"], root / "xray")
 
 
-def lab(image, interrupted=False, migration=False):
+def lab(image, interrupted=False, migration=False, recovery=False):
+    migration = migration or recovery
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="belt-mobile-lab.")))
         prep(root)
@@ -108,6 +110,7 @@ def lab(image, interrupted=False, migration=False):
         mounts = ["--env", "https_proxy=", "--env", "http_proxy=", "--env", "HTTP_PROXY=", "--env", "HTTPS_PROXY=", "-v", f"{root}:/lab:ro", "-v", f"{ROOT}:/src:ro"]
         helper = run("docker", "run", "-d", "--network", "none", "--user", "0:0", *mounts,
                      "--env", "BELT_LAB_MIGRATION=" + str(int(migration)),
+                     "--env", "BELT_LAB_RECOVERY=" + str(int(recovery)),
                      "--env", "BELT_LAB_NO_REVERSE=" + str(int(interrupted)),
                      "--entrypoint", "sh", image, "-c", "cp -a /lab/state /tmp/state && OWRT_REMOTE_STATE_DIR=/tmp/state exec python /src/tests/belt_mobile_lab_hub.py")
         stack.callback(subprocess.run, ["docker", "rm", "-f", helper], stdout=subprocess.DEVNULL)
@@ -175,6 +178,19 @@ def lab(image, interrupted=False, migration=False):
             if migration:
                 router_cmd("owrt-remote heartbeat >/dev/null && test ! -e /usr/share/owrt-remote/panel-version && test ! -e /etc/init.d/owrt-remote-logs")
                 old_core = router_cmd("sha256sum /tmp/owrt-xray/xray /etc/xray/owrt-remote-client.json")
+            if recovery:
+                router_cmd("""set -e
+                    /etc/init.d/owrt-remote stop
+                    mkdir -p /etc/owrt-remote/xray-cache
+                    sha=$(sha256sum /tmp/owrt-xray/xray | cut -d' ' -f1)
+                    size=$(wc -c </tmp/owrt-xray/xray)
+                    printf '%s %s /tmp/owrt-xray/xray\n' "$sha" "$size" >/etc/owrt-remote/belt-xray-boot.identity
+                    gzip -c /tmp/owrt-xray/xray >"/etc/owrt-remote/xray-cache/belt-xray.$sha.gz"
+                    rm /usr/sbin/owrt-remote /tmp/owrt-xray/xray
+                """)
+            if migration:
+                run("docker", "exec", helper, "env", "OWRT_REMOTE_STATE_DIR=/tmp/state",
+                    "python", "/src/tests/belt_mobile_lab_hub.py", "offline")
             cmd = "unset https_proxy http_proxy HTTPS_PROXY HTTP_PROXY; " + run("docker", "exec", helper, "cat", "/tmp/command")
             code = run("docker", "exec", helper, "cat", "/tmp/invitation")
             master, slave = pty.openpty()
@@ -207,7 +223,7 @@ def lab(image, interrupted=False, migration=False):
                     raise RuntimeError("interruption test never reached a running trial")
                 run("docker", "kill", router)
                 run("docker", "start", router)
-                backup = "/etc/owrt-remote/belt-fork-4-backup"
+                backup = f"/etc/owrt-remote/belt-fork-{SEQ}-backup"
                 for _ in range(60):
                     if router_cmd(f"if [ -f {backup}/fresh-restored ] && [ ! -e /etc/owrt-remote/belt-pending-stage ] && [ ! -e /usr/sbin/owrt-remote ]; then echo restored; fi") == "restored":
                         break
@@ -227,6 +243,7 @@ def lab(image, interrupted=False, migration=False):
                 time.sleep(2)
             else:
                 raise RuntimeError("no post-install acceptance")
+            assert "PASS" in router_cmd(cmd)
             raw = router_cmd("sha256sum /tmp/owrt-xray/xray /etc/config/owrtremote /etc/xray/owrt-remote-client.json")
             if migration:
                 assert old_core == router_cmd("sha256sum /tmp/owrt-xray/xray /etc/xray/owrt-remote-client.json")
@@ -256,7 +273,7 @@ def lab(image, interrupted=False, migration=False):
                 router_cmd("test ! -e /tmp/cold-marker")
                 assert raw == router_cmd("sha256sum /tmp/owrt-xray/xray /etc/config/owrtremote /etc/xray/owrt-remote-client.json")
                 assert original == router_cmd(protected)
-            print("PASS mobile", "historical migration" if migration else "fresh", "detached install, signed confirmation, logs and two cold boots", flush=True)
+            print("PASS mobile", "historical migration" if migration and not recovery else "offline recovery" if recovery else "fresh", "detached install, signed confirmation, logs and two cold boots", flush=True)
         except Exception:
             subprocess.run(["docker", "exec", router, "ash", "-c",
                 "unset https_proxy http_proxy; wget -O /dev/null https://127.0.0.1:18446/health; curl -sS https://127.0.0.1:18446/health; ubus list service"])
@@ -267,4 +284,4 @@ def lab(image, interrupted=False, migration=False):
 
 
 if __name__ == "__main__":
-    lab(sys.argv[1], "--interrupt" in sys.argv[2:], "--migrate" in sys.argv[2:])
+    lab(sys.argv[1], "--interrupt" in sys.argv[2:], "--migrate" in sys.argv[2:], "--recover" in sys.argv[2:])

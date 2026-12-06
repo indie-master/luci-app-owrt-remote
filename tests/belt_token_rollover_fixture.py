@@ -258,7 +258,7 @@ def verify_detached_update(directory, port, identity, known):
         def action(number, verb):
             stage = directory / f"seq{number}"
             return f"OWRT_V126_TEST_ROOT={device} {ash} {stage}/install.sh {verb} {stage}"
-        for number in (2, 3, 4):
+        for number in (2, 3, 4, 5):
             shutil.copytree(FIXTURE / f"seq{number}", directory / f"seq{number}")
         subprocess.run(remote + [action(2, "install")], check=True, stdout=subprocess.DEVNULL)
         build = device / "usr/share/owrt-remote/belt-agent-build"
@@ -266,20 +266,25 @@ def verify_detached_update(directory, port, identity, known):
         subprocess.run(remote + [action(3, "install")], check=True, stdout=subprocess.DEVNULL)
         previous = build.read_bytes()
         assert previous.startswith(b"3 ") and second.startswith(b"2 ")
+        subprocess.run(remote + [action(4, "install")], check=True, stdout=subprocess.DEVNULL)
+        installed = build.read_bytes()
+        assert installed.startswith(b"4 ")
         gate = directory / "continue"
-        launcher = app.router_update_launch_script("belt4-reverse", f"while [ ! -e {gate} ]; do sleep 1; done; " + action(4, "install"))
+        launcher = app.router_update_launch_script("belt5-reverse", f"while [ ! -e {gate} ]; do sleep 1; done; " + action(5, "install"))
         # The fixture base image uses dash. The router runs BusyBox ash.
         launcher = launcher.replace("/bin/sh", ash)
         with subprocess.Popen(remote + [launcher + "\nsleep 8"], stdout=subprocess.PIPE, text=True) as client:
             assert client.stdout.readline().strip() == "OWRT_UPDATE_STARTED=1"
             client.kill()
         gate.touch()
-        result = Path("/tmp/owrt-remote-update-belt4-reverse/result")
+        result = Path("/tmp/owrt-remote-update-belt5-reverse/result")
         for _ in range(90):
             if result.is_file():
                 break
             time.sleep(1)
-        assert result.read_text().strip() == "0" and build.read_text().startswith("4 ")
+        assert result.read_text().strip() == "0" and build.read_text().startswith("5 ")
+        subprocess.run(remote + [action(5, "rollback")], check=True, stdout=subprocess.DEVNULL)
+        assert build.read_bytes() == installed
         subprocess.run(remote + [action(4, "rollback")], check=True, stdout=subprocess.DEVNULL)
         assert build.read_bytes() == previous
         subprocess.run(remote + [action(3, "rollback")], check=True, stdout=subprocess.DEVNULL)
@@ -385,6 +390,17 @@ PrintMotd no
                 raise TimeoutError("SSH fixture never listened")
             pty_client(untrusted, permit_password=False)
             pty_client(known, permit_password=True)
+            from belt_fleet_update import channel_diagnostics
+            diagdir = directory / "diagnostics"
+            diagdir.mkdir()
+            pin = diagdir / "belt-known_hosts"
+            pin.write_bytes(known.read_bytes())
+            proof = channel_diagnostics(row, diagdir)
+            assert all(proof[field] == "OK" for field in ("TCP SSH", "SSH banner", "Key exchange", "Host key")), proof
+            assert proof["Аутентификация"] != "OK"
+            pin.write_text(entry + " " + identity.with_suffix(".pub").read_text())
+            changed = channel_diagnostics(row, diagdir)
+            assert changed["Host key"] != "OK" and changed["Аутентификация"] == "не проверена", changed
             verify_password_file_manager(row, directory, hostkey)
             verify_detached_update(directory, row["ssh_entry_port"], identity, known)
         finally:

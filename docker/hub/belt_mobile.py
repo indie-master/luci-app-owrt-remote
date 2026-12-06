@@ -76,16 +76,35 @@ def usign_key(state):
     return b"Ed" + bytes.fromhex(KEY_FINGERPRINT[:16]), raw
 
 
-def command(state, url):
-    data, raw = bundle(state)
+def bootstrap(state):
+    _, raw = bundle(state)
     prefix, key = usign_key(state)
-    script = member(raw, "mobile.sh")
-    pub = base64.b64encode(prefix + key).decode()
-    base = origin(url) + "/api/belt-mobile/" + data["revision"]
-    return (f"(umask 077; d=$(mktemp -d) && cd \"$d\" || exit 1; trap 'rm -rf \"$d\"' EXIT; "
-            f"u={shlex.quote(base)}; wget -qO m \"$u/m\" && wget -qO m.sig \"$u/sig\" && "
-            f"printf 'untrusted comment: Belt\\n%s\\n' {pub} >k && usign -V -p k -m m && "
-            f"echo '{sha(script)}  m' | sha256sum -c - && sh m {shlex.quote(origin(url))})")
+    signature = member(raw, "mobile.sh.sig")
+    if len(signature) != 64:
+        raise ValueError("Недопустимая подпись установщика")
+    # Bind the reviewed key, detached signature and script to one constant-size
+    # inventory. The phone pins these bytes before tar or shell sees them.
+    header = b"untrusted comment: Belt\n"
+    parts = {"k": header + base64.b64encode(prefix + key) + b"\n",
+             "m": member(raw, "mobile.sh"),
+             "m.sig": header + base64.b64encode(prefix + signature) + b"\n"}
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        for name, body in parts.items():
+            entry = tarfile.TarInfo(name)
+            entry.size = len(body)
+            tar.addfile(entry, io.BytesIO(body))
+    return out.getvalue()
+
+
+def command(state, url, mode=None):
+    if mode not in (None, "migration", "fresh", "recovery"):
+        raise ValueError("Недопустимый режим приглашения")
+    return (f'(d=$(mktemp -d)&&cd "$d"||exit 1;trap \'rm -rf "$d"\' EXIT;h={shlex.quote(origin(url))};'
+            f'wget -qO- "$h/api/belt-mobile/bootstrap"|head -c 131073 >a;'
+            f'echo "{sha(bootstrap(state))}  a"|sha256sum -c - && '
+            f'tar -xf a && usign -V -p k -m m && sh m "$h"{(" " + mode) if mode else ""})')
+
 
 
 def asset(handler, revision, name, state):
@@ -119,8 +138,10 @@ def retire(conn, record):
 
 def expire(conn):
     conn.execute(SCHEMA)
-    for record in conn.execute("select * from belt_mobile_enroll where expires<=?", (int(time.time()),)).fetchall():
+    for record in conn.execute("select * from belt_mobile_enroll where expires<=? and phase not in ('complete','failed','expired','cancelled')", (int(time.time()),)).fetchall():
         retire(conn, record)
+        conn.execute("insert into belt_mobile_enroll(router,binding,mode,expires,build,phase) values(?,?,?,?,?, 'expired')",
+                     tuple(record[k] for k in ("router", "binding", "mode", "expires", "build")))
 
 
 def revoke(conn, record):
@@ -128,13 +149,30 @@ def revoke(conn, record):
         conn.execute("update belt_mobile_enroll set phase='revoked' where router=?", (record["router"],))
     else:
         retire(conn, record)
+        conn.execute("insert into belt_mobile_enroll(router,binding,mode,expires,build,phase) values(?,?,?,?,?, 'cancelled')",
+                     tuple(record[k] for k in ("router", "binding", "mode", "expires", "build")))
+
+
+def confirmed_identity(conn, row):
+    return conn.execute(f"select 1 from {ROSTER} where id=? and vless_uuid=? and confirmed_at>0 and legacy_allowed=0",
+                        (row["id"], row["vless_uuid"])).fetchone()
+
+
+def busy(conn, router_id):
+    return (conn.execute("select 1 from belt_agent_trials where router_id=?", (router_id,)).fetchone()
+            or conn.execute("select 1 from router_xray_commands where router_id=? and status in ('queued','delivered','running')",
+                            (router_id,)).fetchone())
 
 
 def issue(conn, row, mode, release):
     expire(conn)
+    if mode not in {"migration", "fresh", "recovery"}:
+        raise ValueError("Неизвестный режим")
+    if mode == "recovery" and (release["sequence"] < 5 or not confirmed_identity(conn, row)):
+        raise ValueError("Восстановление требует Belt 5 и исторически подтверждённого индивидуального токена")
     prior = conn.execute("select * from belt_mobile_enroll where router=?", (row["id"],)).fetchone()
     if prior:
-        if prior["session"] and prior["phase"] != "complete":
+        if prior["session"] and prior["phase"] not in {"complete", "failed", "cancelled"}:
             raise ValueError("Сначала завершите или отзовите действующее приглашение")
         retire(conn, prior)
     code = secrets.token_hex(32)
@@ -164,18 +202,17 @@ def process(handler, hub, action, payload, conn):
     if invite:
         if payload.get("mode") != mode or record["phase"] != "issued":
             raise ValueError("Режим устройства отличается от приглашения")
-        if mode == "migration":
-            found, _ = authorize(conn, row["id"], "Bearer " + str(payload.get("token", "")),
+        if mode in {"migration", "recovery"}:
+            found, individual = authorize(conn, row["id"], "Bearer " + str(payload.get("token", "")),
                                  handler.app.belt_legacy_token, handler.app.agent_token, True)
-            if (not found or payload.get("id") != row["id"] or payload.get("luci") != row["vless_uuid"]
+            if (not found or (mode == "recovery" and not (individual and confirmed_identity(conn, row)))
+                    or payload.get("id") != row["id"] or payload.get("luci") != row["vless_uuid"]
                     or payload.get("ssh") != row["ssh_vless_uuid"]):
                 raise ValueError("Историческая идентичность не подтверждена")
         elif row["id"] not in hub.belt_pending_ids(conn):
             raise ValueError("Новая карточка уже использована")
         session = secret_hash(payload.get("session"))
-        if conn.execute("select 1 from belt_agent_trials where router_id=?", (row["id"],)).fetchone() or conn.execute(
-                "select 1 from router_xray_commands where router_id=? and status in ('queued','delivered','running')",
-                (row["id"],)).fetchone():
+        if busy(conn, row["id"]):
             raise ValueError("Устройство занято другой операцией")
         conn.execute("insert into belt_agent_trials values(?,?)", (row["id"], "mobile-" + session))
         conn.execute("update belt_mobile_enroll set invite=null, session=?, phase='claimed', started=? where router=?",
@@ -191,17 +228,17 @@ def process(handler, hub, action, payload, conn):
         # Deliver an individual credential only, even before the first heartbeat.
         config["hub_token"] = hub.router_agent_token(row, handler.app.agent_token)
         return {"config": config, "mode": mode}
-    confirmed = conn.execute(f"select 1 from {ROSTER} where id=? and vless_uuid=? and confirmed_at>0 and legacy_allowed=0",
-                             (row["id"], row["vless_uuid"])).fetchone()
+    confirmed = confirmed_identity(conn, row)
     new_heartbeat = confirmed and (row["last_seen"] or 0) > record["started"]
     if action == "finish" and record["phase"] == "complete":
         return {"phase": "complete"}
     if action == "begin":
         if record["phase"] == "trial" and payload.get("profile") == record["profile"]:
             return {"phase": "trial"}
-        if (record["phase"] != "claimed" or (mode == "migration" and not (new_heartbeat and reverse_ready(row)))
+        if (record["phase"] != "claimed" or (mode == "migration" and not new_heartbeat)
+                or (mode == "recovery" and not confirmed)
                 or not re.fullmatch(r"[a-f0-9]{64}", str(payload.get("profile", "")))):
-            raise ValueError("Ожидается индивидуальный heartbeat и доступность обоих каналов")
+            raise ValueError("Не подтверждены исходный профиль и индивидуальная авторизация")
         conn.execute("update belt_mobile_enroll set phase='trial',profile=?,started=?,expires=? where router=?",
                      (payload["profile"], int(time.time()), int(time.time()) + TTL, row["id"]))
         return {"phase": "trial"}
@@ -225,6 +262,61 @@ def process(handler, hub, action, payload, conn):
             return {"phase": "approved"}
         return {"phase": record["phase"]}
     if action == "abort":
-        retire(conn, record)
+        if record["phase"] == "complete":
+            return {"phase": "complete"}
+        conn.execute("delete from belt_agent_trials where router_id=? and task=?",
+                     (row["id"], "mobile-" + record["session"]))
+        conn.execute("update belt_mobile_enroll set phase='failed',session=null where router=?", (row["id"],))
         return {"phase": "cancelled"}
     raise ValueError("Неизвестное действие")
+
+
+def allocate_card(hub, conn, name, url):
+    """Allocate within the same SQLite write transaction as upstream upsert."""
+    import socket
+    name = str(name or "").strip()
+    if not name or len(name) > 80 or any(ord(char) < 32 for char in name):
+        raise ValueError("Введите имя роутера длиной до 80 символов")
+    parsed = urlsplit(origin(url))
+    config = adapter("xray.current")["config"]
+    used = {port for row in conn.execute("select entry_port,ssh_entry_port from routers") for port in row}
+    for item in config["inbounds"]:
+        port = str(item.get("port", ""))
+        if not port.isdecimal():
+            raise ValueError("Для диапазона портов Xray требуется проверка оператора")
+        used.add(int(port))
+    for port in range(18080, 19000, 10):
+        if port in used or port + 1000 in used:
+            continue
+        try:
+            with socket.socket() as luci, socket.socket() as ssh:
+                luci.bind(("127.0.0.1", port))
+                ssh.bind(("127.0.0.1", port + 1000))
+        except OSError:
+            continue
+        router_id = "node-" + secrets.token_hex(6)
+        if hub.get_router(conn, router_id) is not None:
+            continue
+        hub.upsert_router(conn, dict(id=router_id, name=name, entry_port=port, ssh_entry_port=port + 1000,
+                                    vps_host=parsed.hostname, vless_port=parsed.port or 443), commit=False)
+        conn.execute("update routers set vps_transport='ws',transport_security='tls' where id=?", (router_id,))
+        return router_id
+    raise ValueError("Нет свободной пары reverse-портов")
+
+
+def admission(hub, conn, row, mode, state, url):
+    if mode not in {"fresh", "migration", "recovery"}:
+        raise ValueError("Выберите режим установки")
+    if (row["id"] in hub.belt_pending_ids(conn)) != (mode == "fresh"):
+        raise ValueError("Состояние карточки не подходит для выбранного режима")
+    if busy(conn, row["id"]):
+        raise ValueError("Для роутера уже выполняется операция")
+    release = offer(state)
+    if release["sequence"] < 5:
+        raise ValueError("Мастеру требуется подписанный каталог Belt 5 или новее")
+    if mode == "recovery" and not confirmed_identity(conn, row):
+        raise ValueError("Устройство ещё не подтвердило индивидуальный токен")
+    profile = export_profile(adapter("xray.current")["config"], row, url)
+    if mode == "fresh" and (not profile or profile.get("vps_transport") != "ws"):
+        raise ValueError("Требуется применённый профиль WSS/TLS")
+    return release

@@ -18,7 +18,7 @@ import belt_token_bridge as bridge
 
 class Enrollment(unittest.TestCase):
     def setUp(self):
-        self.release = {"sequence": 4, "revision": "a" * 40}
+        self.release = {"sequence": 5, "revision": "a" * 40}
         self.db = sqlite3.connect(":memory:")
         self.addCleanup(self.db.close)
         self.db.row_factory = sqlite3.Row
@@ -37,7 +37,7 @@ class Enrollment(unittest.TestCase):
         self.online = True
         self.reverse = True
         self.profile_sha = "b" * 64
-        self.status = {"belt_agent_build": "4 " + self.release["revision"],
+        self.status = {"belt_agent_build": "5 " + self.release["revision"],
                        "belt_applied_profile": {"sha256": self.profile_sha}}
         self.api = types.SimpleNamespace(STATE_DIR=None, get_active_router=lambda conn, id: self.row(),
             belt_pending_ids=lambda conn: {"test"} if self.row()["last_seen"] is None else set(),
@@ -61,7 +61,7 @@ class Enrollment(unittest.TestCase):
             return mobile.issue(self.db, self.row(), mode, self.release)
 
     def post(self, action, **args):
-        payload = {"session": self.session, "build": "4 " + self.release["revision"], **args}
+        payload = {"session": self.session, "build": "5 " + self.release["revision"], **args}
         with self.db:
             return mobile.process(self.handler, self.api, action, payload, self.db)
 
@@ -132,7 +132,33 @@ class Enrollment(unittest.TestCase):
         with self.db:
             bridge.confirm(self.db, self.row())
             self.db.execute("update routers set last_seen=?", (self.clock,))
+        self.reverse = False
         self.assertEqual(self.post("begin", profile=self.profile_sha)["phase"], "trial")
+
+    def test_explicit_recovery_requires_confirmed_individual_and_both_historical_uuids(self):
+        with self.db:
+            self.db.execute("update routers set last_seen=70,heartbeat_requires_identity=0")
+            self.db.execute("insert into belt_agent_token_migration values('test','a',1,0)")
+        with self.assertRaises(ValueError):
+            self.issue("recovery")
+        with self.db:
+            bridge.confirm(self.db, self.row())
+        code = self.issue("recovery")
+        args = dict(mode="recovery", code=code, id="test", luci="a", ssh="b",
+                    token=bridge.scoped(self.row(), self.handler.app.agent_token))
+        for bad in ({"mode": "migration"}, {"token": self.handler.app.belt_legacy_token}, {"ssh": "wrong"}):
+            with self.assertRaises(ValueError):
+                self.post("claim", **{**args, **bad})
+        self.reverse = False
+        self.post("claim", **args)
+        self.assertEqual(self.post("begin", profile=self.profile_sha)["phase"], "trial")
+        self.assertEqual(self.post("probe")["phase"], "trial")
+        self.clock += 2
+        with self.db:
+            self.db.execute("update routers set last_seen=?", (self.clock,))
+        self.assertEqual(self.post("probe")["phase"], "trial")
+        self.reverse = True
+        self.assertEqual(self.post("probe")["phase"], "approved")
 
     @unittest.skipUnless(os.environ.get("BELT_TEST_USIGN"), "needs the OpenWrt usign binary")
     def test_owner_command_checks_real_usign_before_execution(self):
@@ -154,13 +180,14 @@ class Enrollment(unittest.TestCase):
             with patch.object(mobile, "KEY_FINGERPRINT", hashlib.sha256(der).hexdigest()), patch.object(
                     mobile, "bundle", return_value=(self.release, raw.getvalue())):
                 command = mobile.command(root, self.handler.app.public_url)
+                (root / "bootstrap").write_bytes(mobile.bootstrap(root))
                 for name in ("m", "sig"):
                     handler = types.SimpleNamespace(send_bytes=lambda status, body, *a: (root / name).write_bytes(body))
                     mobile.asset(handler, self.release["revision"], name, root)
             (root / "usign").symlink_to(os.environ["BELT_TEST_USIGN"])
             # Substitute only the network transport. usign, hash verification,
             # the generated command and its working directory are real.
-            (root / "wget").write_text('#!/bin/sh\ncp "$FIXTURE/${3##*/}" "$2"\n')
+            (root / "wget").write_text('#!/bin/sh\ncat "$FIXTURE/${2##*/}"\n')
             (root / "wget").chmod(0o755)
             env = dict(os.environ, PATH=str(root) + ":" + os.environ["PATH"], FIXTURE=str(root))
             def execute():
@@ -168,5 +195,5 @@ class Enrollment(unittest.TestCase):
             result = execute()
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("VERIFIED", result.stdout)
-            (root / "m").write_text("echo FORGED")
+            (root / "bootstrap").write_bytes(b"forged bootstrap")
             self.assertNotEqual(execute().returncode, 0)

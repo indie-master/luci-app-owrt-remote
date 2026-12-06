@@ -46,11 +46,13 @@ previous="$scratch/baseline"
 git -C "$root" worktree add --detach "$previous" e2efaf4a615efd52bb788a7c5ef3d9b97ef21deb
 deployed="$scratch/deployed"
 git -C "$root" worktree add --detach "$deployed" 990ed6897bdaf0c3208c37b746b048e16ff39f87
-python3 - "$previous" "$deployed" "$root" "$fixture" "$scratch/test-key" <<'PYTHON'
+installed="$scratch/installed"
+git -C "$root" worktree add --detach "$installed" 5b3aff578c83d4965a26f05da8dde3ab766f0fca
+python3 - "$previous" "$deployed" "$installed" "$root" "$fixture" "$scratch/test-key" <<'PYTHON'
 import runpy, subprocess, sys
 from pathlib import Path
-previous, deployed, current, fixture, key = map(Path, sys.argv[1:])
-for tree, number in ((previous, 2), (deployed, 3), (current, 4)):
+previous, deployed, installed, current, fixture, key = map(Path, sys.argv[1:])
+for tree, number in ((previous, 2), (deployed, 3), (installed, 4), (current, 5)):
     builder = runpy.run_path(str(tree / "scripts/prepare-belt-v126-agent.py"))
     stage = fixture / f"seq{number}"
     revision = subprocess.check_output(["git", "-C", tree, "rev-parse", "HEAD"], text=True).strip()
@@ -62,6 +64,7 @@ for tree, number in ((previous, 2), (deployed, 3), (current, 4)):
 PYTHON
 git -C "$root" worktree remove "$previous"
 git -C "$root" worktree remove "$deployed"
+git -C "$root" worktree remove "$installed"
 ln -s busybox "$fixture/bin/ash"
 install -m 755 "$uci" "$fixture/bin/uci"
 install -m 755 "$busybox" "$fixture/bin/busybox"

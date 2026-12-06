@@ -200,3 +200,38 @@ belt_boot_profile() (
     fi
     validate_xray_config "$config" && printf '%s' "$config"
 )
+
+# Local Owner-authorized repair. Authentication and the historical profile
+# are checked by the mobile handshake before entering this path. Never start
+# a core solely on the strength of the digest in its own cache filename.
+belt_recovery_core() (
+    [ ! -e /etc/owrt-remote/control/stopped ] || return 1
+    if [ -e "$belt_pin" ] || [ -L "$belt_pin" ]; then
+        belt_boot_ready restore || return 1
+        belt_boot_identity || return 1
+    else
+        case "$(xray_openwrt_info arch)" in
+            aarch64_cortex-a53) sha=2cf594abb603c59a4bcf664bdf87b9638bf50a966578eba1e8143a547b8da179 ;;
+            mipsel_24kc) sha=75baf0b1eedb3262d68783dbd75e6bcb468fdf13ec63f4ca72f95f52fc95da34 ;;
+            *) belt_boot_error 'no reviewed historical Xray digest for this ABI'; return 1 ;;
+        esac
+        path="$(xray_bin_path)"
+        if [ ! -e "$path" ]; then
+            case "$path" in /tmp/owrt-xray/xray|/usr/bin/xray) path=/tmp/owrt-xray/xray ;; *) return 1 ;; esac
+            store="$(belt_cache_store)" || return 1
+            set -- "$store"/*.gz
+            [ "$#" = 1 ] && [ -f "$1" ] && belt_boot_owned "$1" || { belt_boot_error 'ambiguous historical cache'; return 1; }
+            case "$1" in *."$sha".gz) ;; *) return 1 ;; esac
+            [ "$(wc -c <"$1")" -le 16777216 ] || return 1
+            size="$(gzip -dc "$1" | head -c 67108865 | wc -c)"
+            [ "$size" -gt 0 ] && [ "$size" -le 67108864 ] && belt_boot_capacity "$size" &&
+                belt_runtime_safe && belt_boot_cache_valid "$1" "$sha" "$size" && xray_bootstrap_lock || return 1
+            trap 'xray_bootstrap_unlock' EXIT
+            [ ! -e "$path" ] && [ ! -L "$path" ] && xray_cache_restore "$sha" "$path" "$size" || return 1
+            xray_bootstrap_unlock
+            trap - EXIT
+        fi
+        [ "$(xray_digest "$path")" = "$sha" ] || { belt_boot_error 'historical executable identity is unknown'; return 1; }
+    fi
+    [ "$(xray_bin_path)" = "$path" ] && belt_boot_prepare fresh "$sha"
+)

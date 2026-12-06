@@ -2962,7 +2962,7 @@ def web_manifest_json():
 
 def ios_hub_document_path(path):
     return path in {"/", "/login", "/logout", "/donate", "/donate/", "/vps-terminal", "/vps-terminal/",
-                    "/router-updates", "/router-updates/", "/ssh-key-manual/"} or path.startswith("/ssh/") or (
+                    "/router-updates", "/router-updates/", "/router-install", "/router-install/", "/ssh-key-manual/"} or path.startswith("/ssh/") or (
         path.startswith("/router/") and path.endswith(("/notes", "/config", "/xray-control")))
 
 
@@ -8558,6 +8558,7 @@ def hub_sidebar_html(username, is_owner):
       <div class="hubNavSectionItems">
         <button class="hubNavItem" id="hubAddRouter" data-hub-action="add" type="button" data-hub-add hidden>{icon('plus')}<span>Добавить роутер</span></button>
         <a class="hubNavItem" href="/vps-terminal/" target="_blank" rel="noopener noreferrer" data-hub-owner{owner_hidden}>{icon('terminal')}<span>Терминал VPS</span></a>
+        {('<a class="hubNavItem" href="/router-install/" data-hub-owner' + owner_hidden + '>' + icon('plus') + '<span>Установка роутера</span></a>') if DOCKER_RUNTIME else ''}
         <a class="hubNavItem" href="/router-updates/" target="_blank" rel="noopener noreferrer" data-hub-owner{owner_hidden}>{icon('refresh')}<span>Обновить роутеры</span></a>
         <button class="hubNavItem" data-hub-action="vps-xray" data-hub-owner type="button"{owner_hidden}>{icon('shield')}<span>Xray на VPS</span></button>
       </div>
@@ -16389,12 +16390,7 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
 <section class="router-picker" aria-labelledby="pickerTitle"><div class="head"><h2 id="pickerTitle">Выбор роутеров</h2><span id="selectionCount" role="status">Загрузка списка…</span></div>
 <div class="picker-tools"><button type="button" id="selectAll" disabled>Выбрать все</button><button type="button" id="selectOnline" disabled>Только в сети</button><button type="button" id="selectNone" disabled>Снять выбор</button><select id="selectGroup" aria-label="Выбрать группу" disabled><option value="">Выбрать группу</option></select></div>
 <p id="fleetRelease" role="status" hidden></p>
-<details id="mobileEnrollment" hidden><summary>Установить из локального SSH</summary>
-<label for="mobileRouter">ID карточки</label><input id="mobileRouter" autocapitalize="off" autocomplete="off">
-<button type="button" id="mobileInvite">Выдать на 15 минут</button> <button type="button" id="mobileRevoke">Отозвать</button>
-<textarea id="mobileCommand" aria-label="Команда установки" readonly hidden></textarea>
-<button type="button" id="mobileCopy" hidden>Скопировать команду</button>
-<pre id="mobileResult" aria-live="polite"></pre></details>
+<a class="btn" id="mobileEnrollment" href="/router-install/" hidden>Установка роутера</a>
 <p class="hint">Пустой общий пароль означает вход по SSH-ключу. Режим «Свой пароль» требует пароль именно этого роутера. Режим «SSH-ключ» не использует общий пароль.</p><div id="routerSelection"></div></section>
 <div class="actions"><button id="audit" type="button" disabled hidden>Проверить готовность</button><button class="primary" id="start" type="submit" disabled>Обновить выбранные</button><button class="reboot" id="rebootAll" type="button" disabled>Перезапустить выбранные</button><button id="cancel" type="button" disabled>Остановить всё</button></div></form>
 <div class="hint form-hint action-hint">«Остановить всё» сразу прекращает очередь и отправляет остановку текущей задачи. Уже внесённые установщиком изменения не откатываются. Если SSH недоступен, панель покажет, что остановка на роутере не подтверждена. При перезапуске очередь останавливается сразу, но уже отправленный reboot отменить нельзя.</div><div class="hint form-hint">Перезапуск идёт по очереди. «Успешно» означает, что роутер загрузился заново и SSH восстановился. Ожидание — до 3 минут на роутер; при ошибке или отсутствии подтверждения очередь продолжится.</div>
@@ -16409,7 +16405,7 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
   const csrf=__CSRF__, endpoint='/api/router-updates', form=document.getElementById('updateForm'), command=document.getElementById('command'), password=document.getElementById('sshPassword'), start=document.getElementById('start'), rebootAll=document.getElementById('rebootAll'), cancel=document.getElementById('cancel'), status=document.getElementById('status'), results=document.getElementById('results');
   const refreshRouters=document.getElementById('refreshRouters'),outcomePanel=document.getElementById('queueOutcomePanel'),outcomeList=document.getElementById('outcomeList'),showAllOutcomes=document.getElementById('showAllOutcomes');
   const selection=document.getElementById('routerSelection'),selectionCount=document.getElementById('selectionCount'),selectionState=new Map();
-  let selectionReady=false;
+
   const outcomeLabels={error:'Ошибка',unknown:'Не подтверждено',cancelled:'Остановлено',skipped:'Пропущено'},outcomeTitles={error:'Ошибки',unknown:'Не подтверждено',cancelled:'Остановлено',skipped:'Пропущено'};
   let timer=null, pending=false, refreshing=false, job=null, routers=[], lastRender='', stopped=false, generation=0,outcomeFilter='all',lastOutcomeRender='',outcomeJobId=null;
   let requestId='',requestAction='update';
@@ -16435,7 +16431,7 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
     existing.forEach((row,id)=>{if(!ids.has(id))row.remove();});
     selection.querySelectorAll(':scope > p').forEach(node=>node.remove());
     routers.forEach((router,index)=>{
-      if(!selectionState.has(router.id))selectionState.set(router.id,{selected:!selectionReady,mode:'common',password:''});
+      if(!selectionState.has(router.id))selectionState.set(router.id,{selected:false,mode:'common',password:''});
       const state=selectionState.get(router.id);let row=existing.get(router.id);
       if(!row){
         row=document.createElement('div');row.className='picker-row';row.dataset.router=router.id;
@@ -16452,7 +16448,7 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
       row.querySelector('.router-check').checked=state.selected;row.querySelector('.router-auth').value=state.mode;row.querySelector('.router-secret-label').hidden=state.mode!=='individual';
       // Keep existing fields in place so heartbeat polling preserves focus and typed passwords.
       if(selection.children[index]!==row)selection.insertBefore(row,selection.children[index]||null);
-    });selectionReady=true;
+    });
   }
   function clearPasswords(){password.value='';selectionState.forEach(state=>state.password='');selection.querySelectorAll('.router-password').forEach(node=>node.value='');}
   [['selectAll',()=>true],['selectOnline',router=>router.online===true],['selectNone',()=>false]].forEach(([id,test])=>document.getElementById(id).addEventListener('click',()=>{routers.forEach(router=>selectionState.get(router.id).selected=test(router));renderSelection();controls();}));
@@ -16509,23 +16505,6 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
     });results.replaceChildren(fragment);results.querySelectorAll('article').forEach(row=>{const output=row.querySelector('pre');if(output)output.scrollTop=open.get(row.dataset.router)?.top||0;});
   }
   function summary(){return !job?'Список роутеров обновлён':job.state==='running'?(job.cancel_requested?'Останавливаю очередь':rebooting()?'Перезапуск выполняется':'Обновление выполняется'):rebooting()?'Очередь перезапуска завершена':'Очередь завершена';}
-  async function mobileInvite(revoke){
-    const out=document.getElementById('mobileResult'),command=document.getElementById('mobileCommand'),copy=document.getElementById('mobileCopy');
-    out.textContent='';command.value='';command.hidden=copy.hidden=true;
-    try{
-      const data=await api(revoke?'/revoke':'/invite',{router_id:document.getElementById('mobileRouter').value.trim()});
-      if(revoke){out.textContent='Приглашение отозвано.';return;}
-      command.value=data.command;command.hidden=copy.hidden=false;
-      out.textContent='Код для скрытого ввода на устройстве\n'+data.code;
-    } catch(error){out.textContent=error.message;}
-  }
-  document.getElementById('mobileCopy').onclick=async()=>{
-    const command=document.getElementById('mobileCommand');
-    try{await navigator.clipboard.writeText(command.value);}
-    catch{command.focus();command.select();document.execCommand('copy');}
-  };
-  document.getElementById('mobileInvite').onclick=()=>mobileInvite(false);
-  document.getElementById('mobileRevoke').onclick=()=>mobileInvite(true);
   async function api(path,body){const controller=new AbortController(), timeout=setTimeout(()=>controller.abort(),15000);try{const response=await fetch(endpoint+path,{method:body?'POST':'GET',cache:'no-store',headers:body?{'Content-Type':'application/json','X-Router-Update-CSRF':csrf}:{},body:body?JSON.stringify(body):undefined,signal:controller.signal});if(response.status===401){window.location.replace('/login');throw new Error('Нужен вход в Hub');}const data=await response.json();if(!response.ok)throw new Error(data.error||'HTTP '+response.status);return data;}finally{clearTimeout(timeout);}}
   async function refresh(){if(stopped||pending)return;const current=++generation;if(timer!==null)clearTimeout(timer);timer=null;try{const data=await api('');if(current!==generation||pending)return;render(data);status.className='';status.textContent=summary();if(job&&job.state!=='running'&&job.request_id===requestId)forgetRequest();}catch(error){if(current===generation){status.className='error';status.textContent='Не удалось получить состояние: '+error.message;}}finally{if(!stopped&&!pending&&current===generation)timer=setTimeout(refresh,3000);}}
   async function startQueue(action){
@@ -22766,15 +22745,28 @@ byId('refresh').addEventListener('click',refresh);render();refresh();setInterval
                         raise ValueError('Ожидается список выбранных роутеров.')
                     if 'ssh_passwords' in payload and not isinstance(payload['ssh_passwords'], dict):
                         raise ValueError('Ожидается объект индивидуальных SSH-паролей.')
-                if DOCKER_RUNTIME and action in {"invite", "revoke"}:
+                if DOCKER_RUNTIME and action in {"invite", "revoke", "install-card", "install-check", "install-state", "install-diagnostics"}:
                     import belt_mobile
                     secure = isinstance(self.request, ssl.SSLSocket) or (
                         self.client_address[0] in {"127.0.0.1", "::1"} and self.request_scheme() == "https")
                     if not secure:
                         raise ValueError("Требуется HTTPS")
+                    if action == "install-diagnostics":
+                        from belt_fleet_update import channel_diagnostics
+                        with self.app.conn() as conn:
+                            row = get_active_router(conn, str(payload.get("router_id", "")))
+                        if not row:
+                            raise ValueError("Карточка не найдена")
+                        self.send_json(200, {"ok": True, "checks": channel_diagnostics(row, STATE_DIR)}, belt_mobile.NOSTORE)
+                        return
                     with self.app.router_admin_lock, self.app.conn() as conn:
                         conn.execute("begin immediate")
                         belt_mobile.expire(conn)
+                        if action == "install-card":
+                            rid = belt_mobile.allocate_card(sys.modules[__name__], conn, payload.get("name"), self.app.public_url)
+                            conn.commit()
+                            self.send_json(201, {"ok": True, "id": rid}, belt_mobile.NOSTORE)
+                            return
                         row = get_active_router(conn, str(payload.get("router_id", "")))
                         if not row:
                             raise ValueError("Карточка не найдена")
@@ -22783,16 +22775,24 @@ byId('refresh').addEventListener('click',refresh);render();refresh();setInterval
                             if record:
                                 belt_mobile.revoke(conn, record)
                             result = {"ok": True}
+                        elif action == "install-state":
+                            record = conn.execute("select phase,expires,mode from belt_mobile_enroll where router=?", (row["id"],)).fetchone()
+                            result = {"ok": True, "enrollment": dict(record) if record else None}
                         else:
-                            from belt_fleet_update import offer
-                            from belt_runtime import adapter, export_profile
-                            mode = "fresh" if row["id"] in belt_pending_ids(conn) else "migration"
-                            profile = export_profile(adapter("xray.current")["config"], row, self.app.public_url)
-                            if mode == "fresh" and (not profile or profile.get("vps_transport") != "ws"):
-                                raise ValueError("Сначала подтвердите WSS через профиль Xray. Применение зависит от HOLD.")
-                            result = {"ok": True, "mode": mode,
-                                      "command": belt_mobile.command(STATE_DIR, self.app.public_url),
-                                      "code": belt_mobile.issue(conn, row, mode, offer(STATE_DIR))}
+                            mode = payload.get("mode") or ("fresh" if row["id"] in belt_pending_ids(conn) else "migration")
+                            hold = os.path.lexists(STATE_DIR / ".xray-maintenance-hold")
+                            try:
+                                release = belt_mobile.admission(sys.modules[__name__], conn, row, mode, STATE_DIR, self.app.public_url)
+                            except (OSError, ValueError, RuntimeError) as error:
+                                if action != "install-check":
+                                    raise
+                                result = {"ok": True, "ready": False, "reason": str(error), "hold": hold}
+                            else:
+                                result = {"ok": True, "ready": True, "hold": hold, "mode": mode, "sequence": release["sequence"]}
+                                if action == "invite":
+                                    result.update(command=belt_mobile.command(STATE_DIR, self.app.public_url, mode),
+                                                  code=belt_mobile.issue(conn, row, mode, release),
+                                                  expires=int(time.time()) + belt_mobile.TTL)
                     self.send_json(200, result, belt_mobile.NOSTORE)
                     return
                 if action == 'start':
@@ -24256,6 +24256,13 @@ exit 127
     def do_GET(self):
         path = self.parsed().path
         if DOCKER_RUNTIME:
+            if path == "/api/belt-mobile/bootstrap":
+                import belt_mobile
+                try:
+                    self.send_bytes(200, belt_mobile.bootstrap(STATE_DIR), "application/octet-stream", belt_mobile.NOSTORE)
+                except (ValueError, KeyError, RuntimeError, OSError):
+                    self.send_json(404, {"ok": False}, belt_mobile.NOSTORE)
+                return
             mobile = re.fullmatch(r"/api/belt-mobile/([0-9a-f]{40})/(m|sig|key|bundle)", path)
             if mobile:
                 import belt_mobile
@@ -24393,6 +24400,14 @@ exit 127
             return
         if path == "/vps-terminal/":
             self.vps_terminal_page()
+            return
+        if DOCKER_RUNTIME and path.rstrip("/") == "/router-install":
+            if self.require_owner():
+                from belt_mobile import NOSTORE
+                page = (Path(__file__).parent / "static" / "belt-install.html").read_text()
+                page = page.replace("__STYLE__", BELT_PANEL_STYLE).replace("__CSRF__", html.escape(self.app.router_updates.csrf, quote=True))
+                page = page.replace("__XRAY_CSRF__", html.escape(self.app.xray_control_csrf, quote=True))
+                self.send_bytes(200, page.encode(), "text/html; charset=utf-8", NOSTORE)
             return
         if path in {'/router-updates', '/router-updates/'}:
             self.router_updates_page()
@@ -24628,7 +24643,9 @@ exit 127
             self.hub_update_api(path.rsplit('/', 1)[-1])
             return
         if path in {'/api/router-updates/start', '/api/router-updates/reboot', '/api/router-updates/cancel', '/api/router-updates/refresh',
-                    '/api/router-updates/audit', '/api/router-updates/prepare', '/api/router-updates/invite', '/api/router-updates/revoke'}:
+                    '/api/router-updates/audit', '/api/router-updates/prepare', '/api/router-updates/invite', '/api/router-updates/revoke',
+                    '/api/router-updates/install-card', '/api/router-updates/install-check',
+                    '/api/router-updates/install-state', '/api/router-updates/install-diagnostics'}:
             self.router_updates_api(path.rsplit('/', 1)[-1])
             return
         if path == "/login":

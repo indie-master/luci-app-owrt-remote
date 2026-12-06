@@ -75,6 +75,7 @@ case "$cmd" in
     belt-boot-check) belt_boot_prepare verify ;;
     belt-boot-seal) belt_boot_prepare seal ;;
     belt-boot-restore) belt_boot_ready restore ;;
+    belt-recovery-core) belt_recovery_core ;;
 """)
     source = replace(source, '\tensure_xray_available >&2 || return 1',
                      '\tbelt_boot_ready trial >&2 || return 1')
@@ -444,6 +445,8 @@ fi""")
         : >"$backup/complete";""")
     if sequence is not None and sequence >= 4:
         source = mobile_install_source(source)
+    if sequence is not None and sequence >= 5:
+        source = recovery_install_source(source)
     if version != 126:
         source = replace(source, "'version 126'", f"'version {version}'")
         source = replace(source, "'expected version 126'", f"'expected version {version}'")
@@ -497,6 +500,40 @@ safe "$key"
             sh /usr/lib/owrt-remote/logs.sh event 'Belt: подтверждены сборка агента, загрузочная копия Xray и оба канала' ok </dev/null ||
                 die 'could not journal the verified trial'
         fi""")
+    return source
+
+
+def recovery_install_source(source):
+    source = replace(source, 'safe "$backup"\n', """repair=0
+if [ -z "$ROOT" ] && [ "$stage" = /root/.belt-mobile/bundle ] &&
+    [ "$(cat /root/.belt-mobile/mode)" = recovery ]; then
+    repair=1
+    # Keep the original Fleet / mobile rollback snapshot on a same-build repair.
+    read -r proof </root/.belt-mobile/recovery-id || exit 1
+    case "$proof" in ''|*[!0-9a-f]*) exit 1 ;; esac
+    [ "${#proof}" = 64 ] || exit 1
+    backup="$backup-repair-$proof"
+fi
+safe "$backup"
+""")
+    source = replace(source, '[ "$action" = recover ] || { "$service" running',
+                     '[ "$action" = recover ] || [ "$repair" = 1 ] || { "$service" running')
+    source = replace(source, 'if matches; then', 'if [ "$repair" = 0 ] && matches; then')
+    # Stop only the newly installed procd service before restoring damaged/missing
+    # files. Never execute the damaged old init or agent for discovery or rollback.
+    source = replace(source, '    if [ "$fresh" = 1 ]; then fresh_restore', """    if [ "$repair" = 1 ] || { [ -z "$ROOT" ] && [ "$was_running" = 0 ] && [ "$fresh" = 0 ] && [ "$stage" = /root/.belt-mobile/bundle ]; }; then
+        ubus call service list '{"name":"owrt-remote"}' >"$lock/service-state" || return 1
+        if jsonfilter -i "$lock/service-state" -e '@["owrt-remote"]' >/dev/null; then
+            ubus call service delete '{"name":"owrt-remote"}' >/dev/null || return 1
+        fi
+        rm -f "$lock/service-state"
+    fi
+    if [ "$fresh" = 1 ]; then fresh_restore""")
+    source = replace(source, 'if [ -L /etc/rc.d/.belt-S99owrt-remote ] && ! "$service" running',
+                     'if [ "$repair" = 0 ] && [ -L /etc/rc.d/.belt-S99owrt-remote ] && ! "$service" running')
+    source = replace(source, 'else [ "$was_running" = 0 ] || OWRT_BELT_TRANSACTION_START=1 "$service" restart; fi',
+                     'elif [ "$repair" = 1 ] || { [ "${offline_core:-0}" = 1 ] && [ "$was_running" = 0 ]; }; then OWRT_BELT_TRANSACTION_START=1 "$service" start\n'
+                     '        else [ "$was_running" = 0 ] || OWRT_BELT_TRANSACTION_START=1 "$service" restart; fi')
     return source
 
 
