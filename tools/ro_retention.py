@@ -22,9 +22,20 @@ def docker(*args):
     return subprocess.check_output(["docker", *args], text=True)
 
 
-def referenced():
+def container_references():
     ids = docker("container", "ls", "-aq", "--no-trunc").split()
-    return {i["Image"] for i in json.loads(docker("container", "inspect", *ids))} if ids else set()
+    containers = json.loads(docker("container", "inspect", *ids)) if ids else []
+    mounts = {
+        Path(m["Source"]).resolve()
+        for container in containers
+        for m in container["Mounts"]
+        if m["Type"] == "bind"
+    }
+    return {container["Image"] for container in containers}, mounts
+
+
+def mounted(path, mounts):
+    return any(path == m or path in m.parents or m in path.parents for m in mounts)
 
 
 def managed(path, *, directory=False):
@@ -45,11 +56,51 @@ def checksum(path):
     return h.hexdigest()
 
 
+def expired_stages(root, cutoff):
+    """Only marked, private image staging directories from the HUB upgrader are eligible."""
+    directories = []
+    files = []
+    for directory in root.glob("ro-verify-*"):
+        if (
+            not re.fullmatch(r"ro-verify-[a-zA-Z0-9_-]+", directory.name)
+            or not managed(directory, directory=True)
+            or directory.stat().st_mode & 0o077
+        ):
+            continue
+        marker = directory / ".ro-stage.json"
+        if not marker.is_file() or not managed(marker) or marker.stat().st_size > 1024:
+            continue
+        entries = list(directory.iterdir())
+        if any(f.name not in {marker.name, "belt-hub.tar.gz"} or not managed(f) for f in entries):
+            continue
+        if max(f.stat().st_mtime for f in (directory, *entries)) >= cutoff:
+            continue
+        record = json.loads(marker.read_bytes())
+        asset = record.get("asset", {})
+        if (
+            record.get("directory") != directory.name
+            or record.get("purpose") != "verify-hub-image"
+            or type(asset.get("size")) is not int
+            or not 1 <= asset["size"] <= 512 * 1024**2
+            or not DIGEST.fullmatch(asset.get("sha256", ""))
+        ):
+            continue
+        archive = directory / "belt-hub.tar.gz"
+        if archive.exists():
+            size = archive.stat().st_size
+            digest = checksum(archive)
+            if size > asset["size"] or (size == asset["size"] and digest != asset["sha256"]):
+                continue
+            files.append((str(archive.relative_to(root)), size, digest))
+        directories.append((directory.name, checksum(marker)))
+    return files, sorted(directories)
+
+
 def plan(root, keep, days):
     if keep < 1 or days < 1 or root != root.resolve() or not managed(root, directory=True):
         raise ValueError("Invalid installation root or retention limits")
     cutoff = time.time() - days * 86400
-    active = referenced()
+    active, mounts = container_references()
     saved = []
     for p in root.iterdir():
         if not CHECKPOINT.fullmatch(p.name):
@@ -64,7 +115,8 @@ def plan(root, keep, days):
         if phase not in {"committed", "rolled-back", "rolled-back-previous"}:
             raise ValueError("Unfinished operation protects all rollback resources")
         saved.append(((p / "upgrade.json").stat().st_mtime, p, images))
-    files = []
+    files, directories = expired_stages(root, cutoff)
+    directories = [entry for entry in directories if not mounted(root / entry[0], mounts)]
     protected = set(active)
     saved.sort(reverse=True)
     for i, (mtime, p, images) in enumerate(saved):
@@ -117,8 +169,10 @@ def plan(root, keep, days):
     for image_id in sorted((eligible & known) - protected):
         (item,) = json.loads(docker("image", "inspect", image_id))
         images.append((image_id, item["Size"]))
+    files = [entry for entry in files if not mounted((root / entry[0]).parent, mounts)]
     return {
         "files": sorted(files),
+        "staging_directories": directories,
         "images": images,
         "file_bytes": sum(f[1] for f in files),
         "image_bytes_before_shared_layers": sum(i[1] for i in images),
@@ -197,11 +251,24 @@ def apply_policy(args, root):
         raise ValueError("Plan changed; review a new dry run")
     for name, size, expected in report["files"]:
         p = root / name
-        if not managed(p) or checksum(p) != expected:
+        if mounted(p, container_references()[1]) or not managed(p) or checksum(p) != expected:
             raise ValueError("File changed after planning")
         p.unlink()
+    for name, marker_hash in report["staging_directories"]:
+        directory = root / name
+        marker = directory / ".ro-stage.json"
+        if (
+            mounted(directory, container_references()[1])
+            or not managed(directory, directory=True)
+            or set(directory.iterdir()) != {marker}
+            or not managed(marker)
+            or checksum(marker) != marker_hash
+        ):
+            raise ValueError("Staging directory changed after planning")
+        marker.unlink()
+        directory.rmdir()
     for image_id, _ in report["images"]:
-        if image_id in referenced():
+        if image_id in container_references()[0]:
             raise ValueError("Image acquired a container reference")
         docker("image", "rm", image_id)
 

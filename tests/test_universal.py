@@ -73,7 +73,7 @@ class UniversalTests(unittest.TestCase):
         with patch.dict(os.environ, RO_TRUST_DIR=str(stores[0])):
             self.assertEqual(belt_release.trust_pin(6), a[2].read_text())
             self.assertEqual(belt_release.trust_pin(7), b[2].read_text())
-            row = {"id":"fixture","vless_uuid":"first","ssh_vless_uuid":"second"}
+            row = {"id": "fixture", "vless_uuid": "first", "ssh_vless_uuid": "second"}
             self.assertIn(a[2].read_text(), belt_fleet_update.audit_script(row, sequence=6))
             self.assertIn(b[2].read_text(), belt_fleet_update.audit_script(row, sequence=7))
             self.assertNotIn(b[2].read_text(), belt_fleet_update.audit_script(row, sequence=6))
@@ -171,6 +171,36 @@ class UniversalTests(unittest.TestCase):
             conn.execute("update belt_agent_trials set task='mobile-fixture'")
             self.assertEqual(belt_mobile.install_options(conn, row, set())[0], ["migration"])
 
+    def test_only_owned_expired_image_stages_are_removed(self):
+        old = self.root / "ro-verify-interrupted"
+        old.mkdir(mode=0o700)
+        content = b"complete reviewed archive"
+        marker = {
+            "purpose": "verify-hub-image",
+            "directory": old.name,
+            "asset": {"size": len(content), "sha256": hashlib.sha256(content).hexdigest()},
+        }
+        (old / ".ro-stage.json").write_text(json.dumps(marker))
+        (old / "belt-hub.tar.gz").write_bytes(content[:5])
+        foreign = self.root / "ro-verify-unmanaged"
+        foreign.mkdir(mode=0o700)
+        (foreign / "hub.db").touch()
+        for path in [*old.iterdir(), old]:
+            os.utime(path, (1, 1))
+        with patch.object(ro_retention, "container_references", return_value=(set(), set())), patch.object(
+            ro_retention, "docker", return_value=""
+        ):
+            with patch.object(ro_retention, "container_references", return_value=(set(), {old})):
+                mounted_plan = ro_retention.plan(self.root, 1, 1)
+                self.assertFalse(mounted_plan["staging_directories"])
+                self.assertFalse(mounted_plan["files"])
+            review = ro_retention.plan(self.root, 1, 1)
+            self.assertEqual([x[0] for x in review["staging_directories"]], [old.name])
+            digest = hashlib.sha256(json.dumps(review, sort_keys=True).encode()).hexdigest()
+            ro_retention.apply_policy(argparse.Namespace(keep=1, days=1, confirm_plan=digest), self.root)
+            self.assertFalse(old.exists())
+            self.assertTrue((foreign / "hub.db").is_file())
+
     def test_retention_protects_active_and_stopped_references(self):
         known = ["sha256:" + str(i) * 64 for i in range(1, 5)]
         for i, image in enumerate(known):
@@ -191,9 +221,9 @@ class UniversalTests(unittest.TestCase):
                 return "\n".join(known)
             return json.dumps([{"Size": 17}])
 
-        with patch.object(ro_retention, "referenced", return_value=set(known[1:3])), patch.object(
-            ro_retention, "docker", side_effect=docker
-        ):
+        with patch.object(
+            ro_retention, "container_references", return_value=(set(known[1:3]), set())
+        ), patch.object(ro_retention, "docker", side_effect=docker):
             plan = ro_retention.plan(self.root, 1, 1)
             self.assertEqual([x[0] for x in plan["files"]], ["v126-checkpoint.test0/state.tar"])
             self.assertEqual(plan["images"], [(known[0], 17)])

@@ -474,7 +474,11 @@ def signed_image(path, state, revision, source_hash):
     require(policy.read_bytes() == (SOURCE / "deploy/belt/host-requirements.json").read_bytes(),
             "Signed host requirements differ from the checkout")
     archive = path / "belt-hub.tar.gz"
-    with tempfile.TemporaryDirectory(prefix="belt-verify-", dir=ROOT) as folder:
+    with tempfile.TemporaryDirectory(prefix="ro-verify-", dir=ROOT) as folder:
+        save_json(Path(folder) / ".ro-stage.json", {
+            "purpose": "verify-hub-image", "directory": Path(folder).name,
+            "asset": data["assets"][archive.name],
+        })
         private = Path(folder) / archive.name
         shutil.copyfile(archive, private)
         verify_asset(data, private)
