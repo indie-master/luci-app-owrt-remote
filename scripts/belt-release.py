@@ -194,25 +194,38 @@ def extract_candidate(zipped, artifact, allowed):
             raise ValueError("GitHub Actions artifact inventory is incomplete")
 
 
-def security_gate(artifact):
-    candidate = json.loads((artifact / "candidate.json").read_text())
+def security_gate(artifact, architecture="amd64"):
+    if architecture == "amd64":
+        candidate = json.loads((artifact / "candidate.json").read_text())
+        image_id = candidate["docker_image_id"]
+        revision = candidate["revision"]
+    elif architecture == "arm64":
+        archived, = json.loads((artifact / "docker-inspect.json").read_text())
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        image_id = archived["Id"]
+        if (archived["Architecture"] != architecture or archived["Os"] != "linux"
+                or archived["Config"]["Labels"].get("org.opencontainers.image.revision") != revision
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id)):
+            raise ValueError("Invalid native Docker image identity")
+    else:
+        raise ValueError("Unknown release architecture")
     report = json.loads((artifact / "trivy.json").read_text())
     metadata = report["Metadata"]
     image = metadata["ImageConfig"]
     os_targets = [item for item in report["Results"] if item.get("Class") == "os-pkgs"]
-    if (metadata.get("ImageID") != candidate["docker_image_id"]
-            or image.get("architecture") != "amd64"
-            or image["config"]["Labels"]["org.opencontainers.image.revision"] != candidate["revision"]
+    if (metadata.get("ImageID") != image_id
+            or image.get("architecture") != architecture
+            or image["config"]["Labels"]["org.opencontainers.image.revision"] != revision
             or metadata["OS"]["Family"] != "ubuntu" or not metadata["OS"]["Name"].startswith("24.04")
             or len(os_targets) != 1 or os_targets[0].get("Type") != "ubuntu"
             or not any(item.get("Class") == "lang-pkgs" and item.get("Type") == "python-pkg"
                        and item.get("Packages") for item in report["Results"])):
-        raise ValueError("Incomplete Trivy scan or scan identity differs from the amd64 candidate")
+        raise ValueError("Incomplete Trivy scan or scan identity differs from the reviewed candidate")
     if not any(pkg["Name"] == "openssh-client" for pkg in os_targets[0]["Packages"]):
         raise ValueError("Trivy did not inventory openssh-client")
     runtime = (artifact / "runtime.txt").read_text()
-    if re.findall(r"(?m)^image-id (sha256:[a-f0-9]{64})$", runtime) != [candidate["docker_image_id"]]:
-        raise ValueError("Runtime inventory differs from the amd64 candidate")
+    if re.findall(r"(?m)^image-id (sha256:[a-f0-9]{64})$", runtime) != [image_id]:
+        raise ValueError("Runtime inventory differs from the reviewed candidate")
     version, = re.findall(r"(?m)^openssh-client[ \t]+([0-9][0-9A-Za-z.+:~\-]*)$", runtime)
     subprocess.run(["dpkg", "--compare-versions", version, "ge", "1:9.6p1-3ubuntu13.18"], check=True)
     findings = [(item["VulnerabilityID"], item["PkgName"]) for result in report["Results"]
@@ -333,6 +346,7 @@ if __name__ == "__main__":
     pack.add_argument("--image", required=True)
     gate = commands.add_parser("security-gate")
     gate.add_argument("candidate", type=Path)
+    gate.add_argument("--architecture", choices=("amd64","arm64"), default="amd64")
     sign = commands.add_parser("sign")
     sign.add_argument("--key", type=Path, required=True)
     check = commands.add_parser("verify-candidate")
@@ -348,7 +362,7 @@ if __name__ == "__main__":
     if args.action == "stage":
         stage(args.output.absolute(), args.image)
     elif args.action == "security-gate":
-        security_gate(args.candidate)
+        security_gate(args.candidate, args.architecture)
     elif args.action == "sign":
         sign_candidate(args.run, args.revision, args.key.absolute(), args.output.absolute(), args.ci_zip, args.artifact_id)
     else:

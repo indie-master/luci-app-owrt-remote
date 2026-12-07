@@ -369,6 +369,16 @@ jobs:
         run: bash scripts/belt-scan-image.sh "$RUNNER_TEMP/belt-candidate-arm64" belt-hub-arm64.tar.gz belt-arm64-ci
       - name: Inspect native release files before upload
         run: python3 scripts/privacy_gate.py "$RUNNER_TEMP/belt-candidate-arm64"
+      - name: Enforce security policy on the native arm64 image
+        run: python3 scripts/belt-release.py security-gate --architecture arm64 "$RUNNER_TEMP/belt-candidate-arm64"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: router-orchestrator-security-scan-arm64-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/belt-candidate-arm64/trivy.json
+            ${{ runner.temp }}/belt-candidate-arm64/sbom.cdx.json
+            ${{ runner.temp }}/belt-candidate-arm64/runtime.txt
+          if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: router-orchestrator-candidate-arm64-${{ github.sha }}

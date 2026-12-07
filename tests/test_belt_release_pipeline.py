@@ -451,6 +451,21 @@ class SecurityGateTests(unittest.TestCase):
                 path.write_text(json.dumps(report))
                 with self.assertRaisesRegex(ValueError, "Release blocked"):
                     pipeline.security_gate(root)
+            native_revision = subprocess.check_output(["git","rev-parse","HEAD"], cwd=ROOT, text=True).strip()
+            labels = {"org.opencontainers.image.revision": native_revision}
+            (root/"docker-inspect.json").write_text(json.dumps([{"Id": image_id, "Architecture": "arm64",
+                "Os": "linux", "Config": {"Labels": labels}}]))
+            with self.assertRaisesRegex(ValueError, "Incomplete Trivy"):
+                pipeline.security_gate(root, "arm64")
+            config = report["Metadata"]["ImageConfig"]
+            config["architecture"] = "arm64"
+            config["config"]["Labels"] = labels
+            path.write_text(json.dumps(report))
+            with self.assertRaisesRegex(ValueError, "Release blocked"):
+                pipeline.security_gate(root, "arm64")
+            del os_target["Vulnerabilities"]
+            path.write_text(json.dumps(report))
+            pipeline.security_gate(root, "arm64")
             report["Results"].pop()
             path.write_text(json.dumps(report))
             with self.assertRaisesRegex(ValueError, "Incomplete Trivy"):
