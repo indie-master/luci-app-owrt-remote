@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -138,10 +139,22 @@ def download_candidate(run, revision, root, allowed, local_zip=None, artifact_id
     zipped = root / "candidate.zip"
     with zipped.open("xb") as target:
         if local_zip is None:
-            result = subprocess.run(["gh", "api", f"repos/{FORK}/actions/artifacts/{entry['id']}/zip"],
-                                    stdout=target, stderr=subprocess.PIPE, timeout=300)
-            if result.returncode:
-                raise ValueError("GitHub Actions artifact storage did not return the archive")
+            route = f"repos/{FORK}/actions/artifacts/{entry['id']}/zip"
+            for attempt in range(5):
+                if attempt:
+                    time.sleep(2**attempt)
+                    target.seek(0)
+                    target.truncate()
+                # A cached redirect can expire before the Actions blob becomes available.
+                resource = route if not attempt else f"{route}?attempt={time.time_ns()}"
+                result = subprocess.run(["gh", "api", resource], stdout=target, stderr=subprocess.PIPE,
+                                        timeout=300)
+                if result.returncode == 0:
+                    break
+            else:
+                status = re.search(rb"HTTP ([1-5][0-9]{2})", result.stderr)
+                reason = "HTTP " + status[1].decode() if status else "download failed"
+                raise ValueError(f"GitHub Actions artifact storage did not return the archive ({reason})")
         else:
             if artifact_id is None or not local_zip.is_file() or local_zip.is_symlink():
                 raise ValueError("Provide the original CI ZIP as a regular file and its artifact ID")
@@ -269,6 +282,11 @@ def bind_signing_key(agent, pin):
 
 
 def sign_candidate(run, revision, key, destination, local_zip=None, artifact_id=None):
+    if destination.resolve() != destination or ROOT in destination.parents:
+        raise ValueError("Select an offline output directory outside the checkout")
+    sys.path.insert(0, str(ROOT / "tools"))
+    from ro_trust import key as read_offline_key
+    read_offline_key(key, private=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
         root = Path(temp)
         artifact, data = verify_candidate(run, revision, root, local_zip, artifact_id)

@@ -22839,15 +22839,10 @@ byId('refresh').addEventListener('click',refresh);render();refresh();setInterval
             groups = [{"id": group["id"], "name": group["name"]} for group in list_router_groups(conn)]
             routers = [router_update_status(row) for row in rows]
             if DOCKER_RUNTIME:
-                from belt_mobile import confirmed_identity
+                from belt_mobile import install_options
                 pending = belt_pending_ids(conn)
                 for item, row in zip(routers, rows):
-                    if row["id"] in pending:
-                        item["install_modes"] = ["fresh"]
-                    else:
-                        item["install_modes"] = ["migration"]
-                        if confirmed_identity(conn, row):
-                            item["install_modes"].append("recovery")
+                    item["install_modes"], item["install_reasons"] = install_options(conn, row, pending)
         extra = {}
         if DOCKER_RUNTIME:
             from belt_fleet_update import offer

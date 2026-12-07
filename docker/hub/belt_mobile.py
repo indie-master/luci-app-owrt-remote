@@ -182,6 +182,34 @@ def busy(conn, router_id):
                             (router_id,)).fetchone())
 
 
+def install_options(conn, row, pending):
+    modes = ["fresh"] if row["id"] in pending else ["migration"]
+    reasons = {}
+    if "migration" in modes:
+        if confirmed_identity(conn, row):
+            modes.append("recovery")
+        else:
+            reasons["recovery"] = "индивидуальный токен ещё не подтверждён"
+    if busy(conn, row["id"]):
+        # Keep the active installation visible for progress and revocation.
+        active_mode = None
+        if conn.execute("select 1 from sqlite_master where name='belt_mobile_enroll'").fetchone():
+            active = conn.execute(
+                """select e.mode from belt_mobile_enroll e join belt_agent_trials t
+                   on t.router_id=e.router and t.task='mobile-' || e.session where e.router=?""",
+                (row["id"],),
+            ).fetchone()
+            if active:
+                active_mode = active[0]
+        for mode in list(modes):
+            if mode != active_mode:
+                modes.remove(mode)
+                reasons[mode] = "уже выполняется другая операция"
+        if active_mode and active_mode not in modes:
+            modes.append(active_mode)
+    return modes, reasons
+
+
 def issue(conn, row, mode, release):
     expire(conn)
     if mode not in {"migration", "fresh", "recovery"}:

@@ -49,7 +49,24 @@ function suggestID(name){
   });
   return words.join('').replace(/-+/g,'-').slice(0,64).replace(/^-|-$/g,'');
 }
-function options(id){const query=el('filter').value.toLocaleLowerCase();el('card').replaceChildren(new Option('Выберите карточку',''));const mode=el('mode').value;const eligible=rows.filter(r=>r.install_modes.includes(mode));el('choices').textContent=eligible.length?'':({fresh:'Нет карточек, ожидающих первого подключения.',migration:'Нет зарегистрированных устройств для миграции.',recovery:'Нет устройств с подтверждённым индивидуальным токеном.'})[mode];for(const r of eligible){if((r.name+' '+r.id).toLocaleLowerCase().includes(query))el('card').add(new Option(r.name+' · '+r.id,r.id));}el('card').value=id||'';buttons();}
+function options(id){
+  const mode=el('mode').value, query=el('filter').value.toLocaleLowerCase();
+  const select=el('card'), messages=[];
+  select.replaceChildren(new Option('Выберите карточку',''));
+  for(const row of rows){
+    if(!(row.name+' '+row.id).toLocaleLowerCase().includes(query)) continue;
+    if(row.install_modes.includes(mode)) select.add(new Option(row.name+' · '+row.id,row.id));
+    else if(row.install_reasons?.[mode]) messages.push(row.name+' · '+row.install_reasons[mode]);
+  }
+  if(select.options.length===1) messages.unshift(query?'По запросу нет доступных карточек.':{
+    fresh:'Нет карточек, ожидающих первого подключения.',
+    migration:'Нет доступных устройств для миграции.',
+    recovery:'Нет доступных устройств для восстановления.'
+  }[mode]);
+  el('choices').textContent=messages.join(' · ');
+  select.value=id||'';
+  buttons();
+}
 async function state(){const stamp=generation;if(!el('card').value)return;const data=await post('install-state');if(stamp!==generation)return;const entry=data.enrollment;currentPhase=entry?.phase||'';expires=entry?.expires||0;el('phase').textContent=(phases[currentPhase]||'Действующего приглашения нет')+((steps[entry?.step]&&currentPhase!=='complete')?' · '+steps[entry.step]:'');if(currentPhase!=='issued')clearCode();buttons();tick();}
 function tick(){const secs=Math.max(0,expires-Math.floor(Date.now()/1000));el('timer').textContent=currentPhase==='issued'&&secs?'Осталось '+Math.floor(secs/60)+' мин '+secs%60+' с':'';if(!secs&&currentPhase==='issued')clearCode();}
 async function check(){const data=await post('install-check');ready=data.ready;preview=null;el('apply').hidden=true;el('check').textContent=(data.ready?'Серверный профиль и каталог проверены · Каталог '+data.sequence:data.reason)+(data.hold?' · Production HOLD':'');el('preview').hidden=data.ready||el('mode').value!=='fresh';await state();}

@@ -13,7 +13,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "docker/hub"))
-from belt_release import ASSETS, FORK, release_url, verify, verify_asset
+from belt_release import ASSETS, FORK, release_tag, release_url, verify, verify_asset
 
 
 def fetch(sequence, key, output, previous=None):
@@ -26,7 +26,7 @@ def fetch(sequence, key, output, previous=None):
         stage.mkdir(mode=0o700)
         def download(names):
             patterns = [value for name in names for value in ("--pattern", name)]
-            subprocess.run(["gh", "release", "download", f"belt-{sequence}", "--repo", FORK,
+            subprocess.run(["gh", "release", "download", release_tag(sequence), "--repo", FORK,
                             "--dir", stage, *patterns], check=True, timeout=300)
         minimum, old_digest = 0, None
         if previous:
@@ -55,17 +55,23 @@ def discover(state, key, local=None):
     with (cache / ".refresh.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if local:
-            source = verify((local/"belt-release.json").read_bytes(),
+            source_raw = (local/"belt-release.json").read_bytes()
+            source = verify(source_raw,
                             (local/"belt-release.json.sig").read_bytes(),key)
             sequence = source["sequence"]
         else:
             releases = json.loads(subprocess.check_output(
                 ["gh", "release", "list", "--repo", FORK, "--limit", "100", "--json", "tagName,isDraft,isPrerelease"], timeout=45))
-            sequences = [int(item["tagName"][5:]) for item in releases
-                         if not item["isDraft"] and not item["isPrerelease"]
-                         and re.fullmatch(r"belt-[1-9][0-9]{0,8}", item["tagName"])]
+            sequences = []
+            for item in releases:
+                tag = item["tagName"]
+                match = re.fullmatch(r"(?:belt|router-orchestrator)-([1-9][0-9]{0,8})", tag)
+                if match and not (item["isDraft"] or item["isPrerelease"]):
+                    number = int(match[1])
+                    if tag == release_tag(number):
+                        sequences.append(number)
             if not sequences:
-                print("No published stable Belt catalogue")
+                print("No published stable Router Orchestrator catalogue")
                 return
             sequence = max(sequences)
         previous = state / "belt-release"
@@ -74,20 +80,25 @@ def discover(state, key, local=None):
             if not re.fullmatch(r"[1-9][0-9]{0,8}", active):
                 raise ValueError("Invalid active catalogue pointer")
             previous = cache / f"belt-{active}"
+            if not (previous / "belt-release.json").is_file():
+                raise ValueError("Active catalogue is missing; restore verified state first")
         old_raw = previous / "belt-release.json"
         minimum, old_digest = 0, None
         if old_raw.is_file():
             raw = old_raw.read_bytes()
             minimum = verify(raw, (previous / "belt-release.json.sig").read_bytes(), key)["sequence"]
             old_digest = hashlib.sha256(raw).hexdigest()
+            if pointer.exists() and minimum != int(active):
+                raise ValueError("Active catalogue sequence differs from pointer")
         if sequence < minimum:
             raise ValueError("GitHub catalogue predates the current verified release")
         target = cache / f"belt-{sequence}"
         marker = state / "belt-hub-release.json"
+        record = None
         if marker.exists():
             record = json.loads(marker.read_text())
             if (sequence < record["sequence"] or (local and sequence == record["sequence"]
-                    and hashlib.sha256((local/"belt-release.json").read_bytes()).hexdigest() != record["sha256"])):
+                    and hashlib.sha256(source_raw).hexdigest() != record["sha256"])):
                 raise ValueError("Catalogue conflicts with installed high-water mark")
         if local and target.exists() and (local/"belt-release.json").read_bytes() != (target/"belt-release.json").read_bytes():
             raise ValueError("Sequence already used for a different catalogue")
@@ -102,14 +113,17 @@ def discover(state, key, local=None):
                         shutil.copyfile(local/name,staged/name)
                     scoped=verify((staged/"belt-release.json").read_bytes(),(staged/"belt-release.json.sig").read_bytes(),
                                   key,minimum=minimum,previous_digest=old_digest)
-                    if scoped != source:
+                    if (staged/"belt-release.json").read_bytes() != source_raw:
                         raise ValueError("Local catalogue changed during staging")
                     for name in ASSETS:
                         verify_asset(scoped,staged/name)
                     staged.rename(target)
             else:
                 fetch(sequence, key, target, previous if minimum else None)
-        data = verify((target / "belt-release.json").read_bytes(), (target / "belt-release.json.sig").read_bytes(),
+        target_raw = (target / "belt-release.json").read_bytes()
+        if record and sequence == record["sequence"] and hashlib.sha256(target_raw).hexdigest() != record["sha256"]:
+            raise ValueError("Cached catalogue differs from installed high-water mark")
+        data = verify(target_raw, (target / "belt-release.json.sig").read_bytes(),
                       key, minimum=minimum, previous_digest=old_digest)
         if data["sequence"] != sequence:
             raise ValueError("GitHub tag and cached catalogue differ")
@@ -121,6 +135,11 @@ def discover(state, key, local=None):
                 staged.flush()
                 os.fsync(staged.fileno())
             os.replace(staged.name, pointer)
+            fd = os.open(state, os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
 
 
 if __name__ == "__main__":

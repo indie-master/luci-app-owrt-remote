@@ -144,8 +144,16 @@ def verify_asset(data, path):
         raise ValueError(f"Belt asset differs from the signed catalogue: {path.name}")
 
 
+def release_tag(sequence):
+    if type(sequence) is not int or not 1 <= sequence <= 999999999:
+        raise ValueError("Invalid catalogue sequence")
+    prefix = "belt" if sequence < 6 else "router-orchestrator"
+    return f"{prefix}-{sequence}"
+
+
 def release_url(sequence, filename):
-    if type(sequence) is not int or not 1 <= sequence <= 999999999 or filename not in (
+    tag = release_tag(sequence)
+    if filename not in (
             *ASSETS, "belt-release.json", "belt-release.json.sig"):
         raise ValueError("Invalid Belt release asset")
-    return f"https://github.com/{FORK}/releases/download/belt-{sequence}/{filename}"
+    return f"https://github.com/{FORK}/releases/download/{tag}/{filename}"

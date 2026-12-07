@@ -27,13 +27,17 @@ PUBLIC_SELF_TESTS = {
     "ef237ea8db4f2ae9ee100e8ced96d29b5dceb0e6a948443e6b8a00b1791f9ec9",
     "fa0b06a72461ec0a963dcfccb8d5b61bd88a6074fc7271573bff68ab86b8c1af",
 }
-PEM = re.compile(b'-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----\\s+[A-Za-z0-9+/=\\r\\n]+-----END \\1-----')
+PEM = re.compile(b"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----\\s+[A-Za-z0-9+/=\\r\\n]+-----END \\1-----")
 SECRET_PATTERNS = {
     "private-key-material": rb"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----\s+[A-Za-z0-9+/=\r\n]{48,}",
     "provider-credential": rb"\b(?:gh[pousr]_[A-Za-z0-9]{28,}|github_pat_[A-Za-z0-9_]{55,}|AKIA[A-Z0-9]{16}|xox[baprs]-[A-Za-z0-9-]{18,})\b",
+    "literal-credential": rb"""(?im)^\s*["']?(?:hub_token|api_token|access_token|client_secret|ssh_password|password)["']?\s*[:=]\s*["']([a-z0-9._+/=-]{24,})["'](?:\s*[,#}]|\s*$)""",
+    "ssh-key-material": rb"""(?m)^\s*(?:[a-z0-9._-]+\s+)?(?:ssh-(?:ed25519|rsa)|ecdsa-sha2-nistp(?:256|384|521))\s+AAAA[A-Za-z0-9+/]{58,}={0,3}(?:\s|$)""",
     "credential-in-endpoint": rb"https?://[^\s/@:<>$\"']{1,80}:[A-Za-z0-9_+/-]{12,}@[A-Za-z0-9.-]+",
 }
-ADDRESS = re.compile(rb"""(?im)\b(?:vps_host|public_url|hub_url|vpsHost)\b["']?\s*[:=]\s*["'](?:https?://)?([a-z0-9][a-z0-9.-]*\.[a-z0-9.-]+)(?=[:/"'])""")
+ADDRESS = re.compile(
+    rb"""(?im)\b(?:vps_host|public_url|hub_url|vpsHost)\b["']?\s*[:=]\s*["'](?:https?://)?([a-z0-9][a-z0-9.-]*\.[a-z0-9.-]+)(?=[:/"'])"""
+)
 DOC_SUFFIX = (".example", ".example.net", ".example.com", ".example.org", ".test", ".invalid", ".localhost")
 LIM = 320 * 1024**2
 TOTAL = 3 * 1024**3
@@ -51,7 +55,9 @@ class Gate:
         for kind, pattern in self.rules.items():
             body = raw
             if kind == "private-key-material" and b"PRIVATE KEY-----" in raw:
-                body = PEM.sub(lambda m: b"" if hashlib.sha256(m[0]).hexdigest() in PUBLIC_SELF_TESTS else m[0],raw)
+                body = PEM.sub(
+                    lambda m: b"" if hashlib.sha256(m[0]).hexdigest() in PUBLIC_SELF_TESTS else m[0], raw
+                )
             if pattern.search(body):
                 found.add(kind)
         if self.deny:
@@ -60,7 +66,9 @@ class Gate:
                 found.add("operator-inventory")
         for host in ADDRESS.findall(raw):
             host = host.decode("ascii").lower().rstrip(".")
-            if host in {"example.com", "example.net", "example.org", "localhost"} or host.endswith(DOC_SUFFIX):
+            if host in {"example.com", "example.net", "example.org", "localhost"} or host.endswith(
+                DOC_SUFFIX
+            ):
                 continue
             try:
                 addr = ipaddress.ip_address(host)
@@ -85,46 +93,51 @@ class Gate:
                     if item.file_size > LIM or item.flag_bits & 1:
                         raise ValueError("oversized or encrypted ZIP entry")
                     if not item.is_dir():
-                        self.scan(display + "!" + item.filename, archive.read(item), depth+1)
+                        self.scan(display + "!" + item.filename, archive.read(item), depth + 1)
         elif data.startswith(b"\x1f\x8b"):
             with gzip.GzipFile(fileobj=io.BytesIO(data)) as zipped:
-                body = zipped.read(LIM+1)
-            self.scan(display + "!gzip", body, depth+1)
+                body = zipped.read(LIM + 1)
+            self.scan(display + "!gzip", body, depth + 1)
         elif data[257:262] == b"ustar":
             with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
                 for item in archive:
                     if item.size > LIM:
                         raise ValueError("oversized TAR entry")
                     body = archive.extractfile(item).read() if item.isfile() else os.fsencode(item.linkname)
-                    self.scan(display + "!" + item.name, body, depth+1)
+                    self.scan(display + "!" + item.name, body, depth + 1)
         elif data.startswith((b"\xfd7zXZ\x00", b"BZh")):
             opener = lzma.LZMAFile if data.startswith(b"\xfd") else bz2.BZ2File
             with opener(io.BytesIO(data)) as stream:
-                self.scan(display + "!compressed", stream.read(LIM+1), depth+1)
+                self.scan(display + "!compressed", stream.read(LIM + 1), depth + 1)
         elif data.startswith(b"!<arch>\n"):
             offset = 8
             while offset < len(data):
-                header = data[offset:offset+60]
+                header = data[offset : offset + 60]
                 if header[58:60] != b"`\n":
                     raise ValueError("invalid ar package")
                 size = int(header[48:58].strip())
                 offset += 60
                 if size < 0 or offset + size > len(data):
                     raise ValueError("invalid ar entry")
-                self.scan(display + "!" + os.fsdecode(header[:16].strip()), data[offset:offset+size], depth+1)
+                self.scan(
+                    display + "!" + os.fsdecode(header[:16].strip()),
+                    data[offset : offset + size],
+                    depth + 1,
+                )
                 offset += size + size % 2
         elif data.startswith(b"\x28\xb5\x2f\xfd"):
             with tempfile.TemporaryFile() as packed:
                 packed.write(data)
                 packed.seek(0)
-                with subprocess.Popen(["zstd", "-qdc"], stdin=packed, stdout=subprocess.PIPE,
-                                      stderr=subprocess.DEVNULL) as proc:
-                    body = proc.stdout.read(LIM+1)
-                    if len(body)>LIM:
+                with subprocess.Popen(
+                    ["zstd", "-qdc"], stdin=packed, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+                ) as proc:
+                    body = proc.stdout.read(LIM + 1)
+                    if len(body) > LIM:
                         proc.kill()
-                    if proc.wait() or len(body)>LIM:
+                    if proc.wait() or len(body) > LIM:
                         raise ValueError("invalid or oversized zstd stream")
-                self.scan(display + "!zstd", body, depth+1)
+                self.scan(display + "!zstd", body, depth + 1)
 
     def file(self, path, label):
         if path.is_symlink():
@@ -137,7 +150,9 @@ class Gate:
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--deny-file", type=Path, help="Local JSON mapping of categories to installation strings")
+    cli.add_argument(
+        "--deny-file", type=Path, help="Local JSON mapping of categories to installation strings"
+    )
     cli.add_argument("--source", action="store_true", help="Tracked source tree")
     cli.add_argument("paths", type=Path, nargs="*")
     args = cli.parse_args()

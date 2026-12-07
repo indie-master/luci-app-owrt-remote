@@ -28,17 +28,28 @@ def run(*args, **kw):
     return subprocess.check_output(args, **kw).decode().strip()
 
 
-def prep(root):
+def prep(root, private_dir):
     release = runpy.run_path(str(ROOT / "scripts/belt-release.py"))
     b = release["builder"]
     run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", root / "client")
-    key = root / "lab.key"
+    key = private_dir / "lab.key"
     run("openssl", "genpkey", "-algorithm", "Ed25519", "-out", key)
     state = root / "state"
     state.mkdir()
     public = state / "belt-agent-public-key.pem"
     run("openssl", "pkey", "-in", key, "-pubout", "-out", public)
     pin = release["fingerprint"](public)
+    pin_file=root/"offline-pin"
+    pin_file.write_text(pin)
+    trust=root/"trust"
+    run(sys.executable, ROOT/"tools/ro_trust.py", "--store", trust, "init", "--public", public, "--pin-file", pin_file)
+    new_key=private_dir/"next.key"
+    next_public=root/"next.pem"
+    run("openssl","genpkey","-algorithm","Ed25519","-out",new_key)
+    run("openssl","pkey","-in",new_key,"-pubout","-out",next_public)
+    run(sys.executable, ROOT/"tools/ro_trust.py", "--store", trust,"authorize","--public",next_public,
+        "--since",str(SEQ+1),"--old-key",key,"--new-key",new_key,"--proof",root/"transition.json")
+    (root/"installation-id").write_text(json.loads((trust/"epochs.json").read_text())["installation"])
     stage = root / "agent"
     b.prepare_bundle(stage, SEQ, REV, signing_pin=pin)
     # The disposable native lab uses its own key and x86_64 OpenWrt image.
@@ -96,7 +107,8 @@ def lab(image, interrupted=False, migration=False, recovery=False):
     migration = migration or recovery
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="belt-mobile-lab.")))
-        prep(root)
+        private_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ro-offline-signer.")))
+        prep(root, private_dir)
         if migration:
             old = "8975bf62f7dde46980c5bfea1642e6238d916ded"
             for name in ("usr/sbin/owrt-remote", "etc/init.d/owrt-remote"):
@@ -111,7 +123,7 @@ def lab(image, interrupted=False, migration=False, recovery=False):
                     payload = payload.replace(marker, br'\"certificates\":[{\"certificateFile\":\"/lab/cert.pem\",\"usage\":\"verify\"}], ' + marker)
                 path.write_bytes(payload)
                 path.chmod(0o755)
-        mounts = ["--env", "RO_LAB_HOST=" + LAB_HOST, "--env", "https_proxy=", "--env", "http_proxy=", "--env", "HTTP_PROXY=", "--env", "HTTPS_PROXY=", "-v", f"{root}:/lab:ro", "-v", f"{ROOT}:/src:ro"]
+        mounts = ["--env", "RO_TRUST_DIR=/lab/trust", "--env", "RO_LAB_HOST=" + LAB_HOST, "--env", "https_proxy=", "--env", "http_proxy=", "--env", "HTTP_PROXY=", "--env", "HTTPS_PROXY=", "-v", f"{root}:/lab:ro", "-v", f"{ROOT}:/src:ro"]
         helper = run("docker", "run", "-d", "--network", "none", "--user", "0:0", *mounts,
                      "--env", "BELT_LAB_MIGRATION=" + str(int(migration)),
                      "--env", "BELT_LAB_RECOVERY=" + str(int(recovery)),
@@ -301,6 +313,20 @@ def lab(image, interrupted=False, migration=False, recovery=False):
                 router_cmd("test ! -e /tmp/cold-marker")
                 assert raw == router_cmd("sha256sum /tmp/owrt-xray/xray /etc/config/owrtremote /etc/xray/owrt-remote-client.json")
                 assert original == router_cmd(protected)
+            if not migration:
+                router_cmd("""set -eu
+                    proof=/lab/transition.json
+                    public=/lab/next.pem
+                    id=$(cat /lab/installation-id)
+                    key=/etc/owrt-remote/belt-agent-public-key.pem
+                    old=$(sha256sum "$key")
+                    for action in check apply apply undo; do
+                        sh /src/tools/ro_rotate_agent_key.sh "$action" "$proof" "$public" "$id" >/dev/null
+                        if [ "$action" = apply ]; then cmp "$key" "$public"; fi
+                    done
+                    test "$old" = "$(sha256sum "$key")"
+                """)
+                print("PASS two-signature key rotation, retry and undo at unchanged sequence", flush=True)
             print("PASS mobile", "historical migration" if migration and not recovery else "offline recovery" if recovery else "fresh", "detached install, signed confirmation, logs and two cold boots", flush=True)
         except Exception:
             subprocess.run(["docker", "exec", router, "ash", "-c",

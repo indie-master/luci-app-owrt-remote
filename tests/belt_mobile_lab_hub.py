@@ -60,13 +60,12 @@ def main():
             channels.set()
     if not migration:
         start_channels()
-    test_pin = belt_release.fingerprint(STATE / "belt-agent-public-key.pem")
-    os.environ["RO_TRUST_SHA256"] = test_pin
-    app = hub.App(STATE / "hub.db", "isolated-session", "", URL)
-    app.belt_legacy_token = secrets.token_hex(32)
+    app = hub.App(STATE / "hub.db", "isolated-session", hub.agent_token() if not migration else "", URL)
+    app.belt_legacy_token = secrets.token_hex(32) if migration else ""
     with app.conn() as db:
         if not migration:
-            app.agent_token = bridge.initialize(db, STATE, app.belt_legacy_token)
+            bridge.native_epoch(db, app.agent_token)
+            bridge.ensure_roster(db)
         db.commit()
         hub.upsert_router(db, dict(id="lab", name="lab", entry_port=18080, ssh_entry_port=19080,
                                    vps_host=HOST, admin_host="127.0.0.1", admin_port=18081,

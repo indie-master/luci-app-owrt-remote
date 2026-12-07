@@ -1,4 +1,4 @@
-name: v126-r10 Belt Docker HUB
+name: Router Orchestrator Docker HUB
 on:
   push:
     branches: [feature/upstream-v126-r10-docker]
@@ -157,6 +157,8 @@ jobs:
             --tmpfs /var/lib/owrt-remote:rw,nosuid,nodev,uid=23088,gid=23088,mode=0700 \
             --mount "type=bind,source=$fixture,target=/fixture,readonly" \
             owrt-v126-ci:"$(git rev-parse HEAD)" python /fixture/rehearsal.py
+      - name: Start two independent fresh installations
+        run: python3 tests/check_installation_isolation.py "owrt-v126-ci:${{ github.sha }}"
       - name: Test real agents, password SSH, offline return and the exact rollback image
         run: |
           set -euo pipefail
@@ -244,7 +246,7 @@ jobs:
           trap 'git worktree remove --force "$tree"' EXIT
           python3 tests/prepare_belt_synthetic_release.py "$tree"
           git -C "$tree" add deploy/belt files/usr/share/owrt-remote/panel-version
-          git -C "$tree" -c user.name='Belt test' -c user.email='actions@users.noreply.github.com' commit -qm 'Synthetic next release fixture'
+          git -C "$tree" -c user.name='Router Orchestrator CI' -c user.email='actions@users.noreply.github.com' commit -qm 'Synthetic next release fixture'
           sha=$(git -C "$tree" rev-parse HEAD)
           source=$(sha256sum "$tree/vps/owrt-remote-hub.py" | cut -d' ' -f1)
           docker build -f "$tree/docker/hub/Dockerfile" --build-arg HUB_SOURCE_SHA256="$source" \
@@ -258,6 +260,12 @@ jobs:
           path: ${{ runner.temp }}/belt-candidate
           if-no-files-found: error
 
+      - name: Fetch the original ZIP from the Actions artifact service
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ steps.candidate.outputs.artifact-id }}
+          path: ${{ runner.temp }}/original-ci-zip
+          skip-decompress: true
       - name: Download original candidate ZIP and independently verify its digest and contents
         env:
           GH_TOKEN: ${{ github.token }}
@@ -267,9 +275,10 @@ jobs:
           import os, runpy, tempfile
           from pathlib import Path
           release = runpy.run_path("scripts/belt-release.py")
+          archive, = [p for p in (Path(os.environ["RUNNER_TEMP"])/"original-ci-zip").rglob("*") if p.is_file()]
           with tempfile.TemporaryDirectory() as root:
               _, data = release["verify_archive_contents"](os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"],
-                      Path(root), artifact_id=int(os.environ["ARTIFACT_ID"]))
+                      Path(root), local_zip=archive, artifact_id=int(os.environ["ARTIFACT_ID"]))
               print("Verified original CI archive", os.environ["ARTIFACT_ID"], data["revision"], data["docker_image_id"])
           PYTHON
 
@@ -341,7 +350,7 @@ jobs:
           docker build --platform linux/arm64 -f docker/hub/Dockerfile --build-arg HUB_SOURCE_SHA256="$source"             --build-arg HUB_GIT_SHA="$sha" --tag belt-arm64-ci .
           test "$(docker image inspect -f '{{.Architecture}}' belt-arm64-ci)" = arm64
           cid=$(docker run -d --network none --read-only --cap-drop=ALL --security-opt=no-new-privileges             --tmpfs /tmp:rw,size=32m --tmpfs /var/lib/owrt-remote:rw,size=64m,uid=23088,gid=23088,mode=0700 belt-arm64-ci)
-          trap 'docker logs "$cid"; docker rm -f "$cid" >/dev/null' EXIT
+          trap 'docker rm -f "$cid" >/dev/null' EXIT
           for i in $(seq 1 25); do
             if docker exec "$cid" python3 -c 'from urllib.request import urlopen; import os,json; assert json.load(urlopen("http://127.0.0.1:8088/health?panel-update=1",timeout=1))["ok"]; assert os.getuid()==23088' 2>/dev/null; then exit 0; fi
             sleep 1
