@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage one existing Belt router credential at a time over pinned reverse SSH."""
+"""Stage one existing Router Orchestrator router credential at a time over pinned reverse SSH."""
 import argparse
 import fcntl
 import json
@@ -39,7 +39,7 @@ def bridge(*args):
     if result.returncode:
         # The private CLI never writes a credential to stderr, but consume
         # only its success response so transient Docker output isn't exposed.
-        raise Blocked("Active HUB or its Belt credential epoch could not be verified")
+        raise Blocked("Active HUB or its Router Orchestrator credential epoch could not be verified")
     return json.loads(result.stdout)
 
 
@@ -71,7 +71,7 @@ def wire(record, router_id):
         raise Blocked("Router identity mismatch")
     for field in ("vless_uuid", "ssh_vless_uuid"):
         if str(uuid.UUID(record[field])) != record[field]:
-            raise Blocked("Noncanonical Belt identity")
+            raise Blocked("Noncanonical Router Orchestrator identity")
     url = record["public_url"]
     parsed = urlsplit(url)
     if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password

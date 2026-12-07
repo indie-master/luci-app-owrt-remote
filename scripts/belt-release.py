@@ -295,7 +295,7 @@ def sign_candidate(run, revision, key, destination, local_zip=None, artifact_id=
         subprocess.run(["openssl", "pkey", "-in", str(key), "-pubout", "-out", str(public)], check=True)
         pin = trust_pin(data["sequence"])
         if fingerprint(public) != pin:
-            raise ValueError("Signing key differs from the enrolled Belt key")
+            raise ValueError("Signing key differs from the enrolled Router Orchestrator key")
         output = root / "release"
         output.mkdir()
         # Only the reviewed templates are specialised on the offline signer.

@@ -139,6 +139,18 @@ class BeltUpgradeTests(unittest.TestCase):
         result, = self.root.glob("v126-checkpoint.*")
         return result
 
+    def test_configured_state_mount_is_checked_independently_of_default_dir(self):
+        state = self.root / "private-state"
+        self.state.rename(state)
+        item = {"Mounts": [{"Source": str(state), "Destination": "/var/lib/owrt-remote",
+                            "Type":"bind","RW":True}],
+                "Config": {"Env":["OWRT_REMOTE_PUBLIC_URL=https://hub.example.net","OWRT_REMOTE_BIND=127.0.0.1"]}}
+        with patch.object(belt, "STATE_DIRECTORY", state):
+            self.assertEqual(belt.port_and_mount(item)[1], state)
+            item["Mounts"][0]["Source"] = str(self.root / "data")
+            with self.assertRaises(belt.Stop):
+                belt.port_and_mount(item)
+
     def test_direct_upgrade_and_later_rollback_with_offline_router(self):
         belt.upgrade(self.args)
         self.assertEqual(self.actions, [("stop", "hub"), ("up", CANDIDATE)])
@@ -211,7 +223,7 @@ class BeltUpgradeTests(unittest.TestCase):
         self.use_v126_with_pending_router()
         with sqlite3.connect(self.state / "hub.db") as db:
             db.execute("update belt_agent_token_migration set confirmed_at=7 where id='old-1'")
-        with self.assertRaisesRegex(belt.Stop, "Invalid Belt credential state"):
+        with self.assertRaisesRegex(belt.Stop, "Invalid Router Orchestrator credential state"):
             belt.upgrade(self.args)
         self.assertEqual(self.actions, [])
 

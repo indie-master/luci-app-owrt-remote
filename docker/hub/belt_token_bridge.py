@@ -1,4 +1,4 @@
-"""One-way Belt credential rollover. Scoped tokens match upstream v126."""
+"""One-way Router Orchestrator credential rollover. Scoped tokens match upstream v126."""
 from contextlib import closing
 import hashlib
 import hmac
@@ -140,7 +140,7 @@ def verified_master(conn, state, legacy):
     master = master_for(state)
     row = conn.execute(f"select master_hash, legacy_hash from {META} where singleton=1").fetchone()
     if row is None or tuple(row) != (digest(master), digest(legacy)):
-        raise ValueError("Belt credential epoch differs from the original bridge")
+        raise ValueError("Router Orchestrator credential epoch differs from the original bridge")
     return master
 
 
@@ -204,7 +204,7 @@ def main():
         elif len(query) == 2 and query[0] == "credentials":
             row = active(conn, query[1])
             if row is None or not row["vless_uuid"] or not row["ssh_vless_uuid"]:
-                raise ValueError("Missing or incomplete Belt router identity")
+                raise ValueError("Missing or incomplete Router Orchestrator router identity")
             result = dict(row, token=scoped(row, master), legacy_hash=digest(legacy),
                           public_url=os.environ.get("OWRT_REMOTE_PUBLIC_URL", ""))
         else:
@@ -216,4 +216,4 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, sqlite3.Error, ValueError):
-        sys.exit("Belt credential bridge unavailable or state identity differs")
+        sys.exit("Router Orchestrator credential bridge unavailable or state identity differs")

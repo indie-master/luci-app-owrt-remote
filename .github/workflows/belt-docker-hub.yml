@@ -320,7 +320,7 @@ jobs:
             '.os == $version and .architecture == $arch and .actions_applied == [] and (.dependencies.python.observed | length > 0)' \
             "$RUNNER_TEMP/host.json"
 
-      - name: Exercise the Belt upgrade runtime with Focal system Python and OpenSSL
+      - name: Exercise the Router Orchestrator upgrade runtime with Focal system Python and OpenSSL
         if: matrix.os.version == '20.04' && matrix.arch.name == 'amd64'
         env:
           IMAGE: ${{ matrix.os.image }}

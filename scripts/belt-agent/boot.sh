@@ -1,8 +1,8 @@
-# Included in the signed Belt agent. Store the identity separately from the
+# Included in the signed Router Orchestrator agent. Store the identity separately from the
 # compressed payload so a different, internally consistent cache cannot win.
 belt_pin=/etc/owrt-remote/belt-xray-boot.identity
 
-belt_boot_error() { log "Belt Xray boot: $*"; return 1; }
+belt_boot_error() { log "Router Orchestrator Xray boot: $*"; return 1; }
 
 # BusyBox/OpenWrt need not ship stat. Reject a pre-created writable tmp
 # directory or executable before any hash/check/exec sequence.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replace only the Belt HUB from a pinned, clean v126 checkout."""
+"""Replace only the Router Orchestrator HUB from a pinned, clean v126 checkout."""
 import argparse
 from contextlib import closing
 import fcntl
@@ -40,11 +40,12 @@ NO_PROXY = build_opener(ProxyHandler({}))
 
 
 COMPOSE_TARGET = None
+STATE_DIRECTORY = None
 
 
 def load_installation(path):
     """Privileged settings are accepted only from an explicitly selected root-owned file."""
-    global ROOT, HUB, PEERS, XCONFIG, ADAPTER, ADAPTER_UNIT, COMPOSE_TARGET
+    global ROOT, HUB, PEERS, XCONFIG, ADAPTER, ADAPTER_UNIT, COMPOSE_TARGET, STATE_DIRECTORY
     if not path.is_absolute() or path!=path.resolve():
         raise Stop("Use an absolute installation configuration without symlinks")
     for parent in path.parents:
@@ -57,7 +58,7 @@ def load_installation(path):
             raise Stop("Untrusted installation configuration file")
         cfg=json.load(stream)
     keys={"root","hub","xray","nginx","xray_config","adapter_socket","adapter_unit"}
-    if cfg.keys()-{"compose_target"}!=keys:
+    if cfg.keys()-{"compose_target", "state"}!=keys:
         raise Stop("Unexpected installation settings")
     for key in ("hub","xray","nginx","adapter_unit"):
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}",cfg[key]):
@@ -69,6 +70,10 @@ def load_installation(path):
     HUB,PEERS,ADAPTER_UNIT=cfg["hub"],(cfg["xray"],cfg["nginx"]),cfg["adapter_unit"]
     if len(set((HUB,*PEERS)))!=3:
         raise Stop("Service names must be distinct")
+    STATE_DIRECTORY = Path(cfg["state"]) if "state" in cfg else None
+    if STATE_DIRECTORY and (not STATE_DIRECTORY.is_absolute() or STATE_DIRECTORY != STATE_DIRECTORY.resolve()
+                            or STATE_DIRECTORY == ROOT or STATE_DIRECTORY in ROOT.parents):
+        raise Stop("State must be a dedicated absolute path outside any ancestor of the installation root")
     COMPOSE_TARGET=Path(cfg["compose_target"]) if cfg.get("compose_target") else None
     if COMPOSE_TARGET and (not COMPOSE_TARGET.is_absolute() or ROOT not in COMPOSE_TARGET.parents
                            or ".." in COMPOSE_TARGET.parts):
@@ -108,7 +113,7 @@ def image(reference, revision=None, source=None):
 def compose(settings, *argv, baseline, show=False):
     target, checksum, link = compose_snapshot()
     require(checksum == baseline["files"][str(ROOT / "docker-compose.yml")]
-            and link == baseline.get("compose_link"), "Belt Compose file or symlink changed")
+            and link == baseline.get("compose_link"), "Router Orchestrator Compose file or symlink changed")
     return run("docker", "compose", "--project-directory", str(ROOT), "-f",
                str(target), "--env-file", str(settings), *argv, show=show)
 
@@ -135,28 +140,28 @@ def compose_snapshot():
     link = None
     target = entry
     if stat.S_ISLNK(info.st_mode):
-        require(info.st_uid == 0, "Belt Compose symlink must be owned by root")
+        require(info.st_uid == 0, "Router Orchestrator Compose symlink must be owned by root")
         destination = os.readlink(entry)
         target = entry.parent / destination
-        # This is the live entry point installed by Belt's deploy/apply_belt.py.
+        # This is the live entry point installed by Router Orchestrator's deploy/apply_belt.py.
         require(target == (COMPOSE_TARGET or ROOT / "src/deploy/docker-compose.yml"),
-                "Belt Compose symlink must point to the installed src/deploy/docker-compose.yml")
+                "Router Orchestrator Compose symlink must point to the installed src/deploy/docker-compose.yml")
         link = {"destination": destination, "entry": file_identity(info), "target": str(target)}
     for directory in reversed(target.parents):
         parent = directory.lstat()
         protected = not parent.st_mode & 0o022 or (directory in ROOT.parents and parent.st_mode & stat.S_ISVTX)
         require(stat.S_ISDIR(parent.st_mode) and parent.st_uid == 0 and protected,
-                f"Untrusted Belt Compose directory: {directory}")
+                f"Untrusted Router Orchestrator Compose directory: {directory}")
     expected = target.lstat()
     require(stat.S_ISREG(expected.st_mode) and expected.st_uid == 0 and not expected.st_mode & 0o022,
-            f"Belt Compose target must be a root-owned regular file writable only by root: {target}")
+            f"Router Orchestrator Compose target must be a root-owned regular file writable only by root: {target}")
     with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         identity = file_identity(expected)
-        require(file_identity(os.fstat(stream.fileno())) == identity, "Belt Compose target changed before reading")
+        require(file_identity(os.fstat(stream.fileno())) == identity, "Router Orchestrator Compose target changed before reading")
         checksum = stream_hash(stream)
-        require(file_identity(os.fstat(stream.fileno())) == identity, "Belt Compose target changed while reading")
+        require(file_identity(os.fstat(stream.fileno())) == identity, "Router Orchestrator Compose target changed while reading")
     require(file_identity(target.lstat()) == identity and file_identity(entry.lstat()) == file_identity(info),
-            "Belt Compose file or symlink changed while reading")
+            "Router Orchestrator Compose file or symlink changed while reading")
     if link is not None:
         link["target_identity"] = identity
     return target, checksum, link
@@ -181,9 +186,9 @@ def check_adapter_socket():
 
 def invariants():
     check_adapter_socket()
-    files = [ROOT / "data/.xray-maintenance-hold", XCONFIG]
+    files = [(STATE_DIRECTORY or ROOT / "data") / ".xray-maintenance-hold", XCONFIG]
     for path in files:
-        require(path.is_file() and not path.is_symlink(), f"Required Belt file must be intact: {path}")
+        require(path.is_file() and not path.is_symlink(), f"Required Router Orchestrator file must be intact: {path}")
     _, checksum, link = compose_snapshot()
     peers = docker_json("inspect", *PEERS)
     require(all(item["State"]["Running"] for item in peers), "Existing Xray and nginx must be running")
@@ -197,11 +202,11 @@ def invariants():
 
 def db_snapshot(state):
     database = state / "hub.db"
-    require(database.is_file() and not database.is_symlink(), "Belt SQLite state is missing")
+    require(database.is_file() and not database.is_symlink(), "Router Orchestrator SQLite state is missing")
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
         require(db.execute("pragma integrity_check").fetchall() == [("ok",)], "SQLite integrity check failed")
         require(db.execute("select 1 from sqlite_master where type='table' and name='router_logs'").fetchone(),
-                "Belt Global Logs archive is missing")
+                "Router Orchestrator Global Logs archive is missing")
         db.execute("begin")
         columns = {row[1] for row in db.execute("pragma table_info(routers)")}
         identity_required = "heartbeat_requires_identity" if "heartbeat_requires_identity" in columns else "0"
@@ -213,12 +218,12 @@ def db_snapshot(state):
         meta, migration = "belt_agent_token_migration_meta", "belt_agent_token_migration"
         native = "ro_individual_epoch" in tables
         require(not (native and meta in tables), "Ambiguous credential epoch")
-        require((meta in tables or native) == (migration in tables), "Incomplete Belt credential epoch")
+        require((meta in tables or native) == (migration in tables), "Incomplete Router Orchestrator credential epoch")
         if meta in tables:
             epochs = db.execute(f"select singleton, master_hash, legacy_hash from {meta}").fetchall()
             require(len(epochs) == 1 and epochs[0][0] == 1
                     and all(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) for value in epochs[0][1:])
-                    and epochs[0][1] != epochs[0][2], "Invalid Belt credential epoch")
+                    and epochs[0][1] != epochs[0][2], "Invalid Router Orchestrator credential epoch")
             epoch = list(epochs[0][1:])
         if native:
             records = db.execute("select singleton,master_hash from ro_individual_epoch").fetchall()
@@ -230,20 +235,20 @@ def db_snapshot(state):
                     f"select id, vless_uuid, legacy_allowed, confirmed_at from {migration}"):
                 require((not native or legacy==0) and type(legacy) is int and type(confirmed) is int
                         and ((legacy == 1 and confirmed == 0) or (legacy == 0 and confirmed > 0)),
-                        f"Invalid Belt credential state for {name}")
-                require((name, identity) not in grants, "Duplicate Belt credential grant")
+                        f"Invalid Router Orchestrator credential state for {name}")
+                require((name, identity) not in grants, "Duplicate Router Orchestrator credential grant")
                 grants[name, identity] = [legacy, confirmed]
         roster = {}
         for name, identity, ssh_identity, ssh_port, last_seen, requires_identity in rows:
             require(isinstance(name, str) and bool(name) and name not in roster
                     and all(isinstance(value, str) and str(uuid.UUID(value)) == value
                             for value in (identity, ssh_identity))
-                    and type(ssh_port) is int and 0 <= ssh_port <= 65535, "Invalid Belt router identity")
+                    and type(ssh_port) is int and 0 <= ssh_port <= 65535, "Invalid Router Orchestrator router identity")
             auth = grants.get((name, identity), [0, 0])
             if epoch is not None:
                 compatible = (requires_identity == 0 if auth[0] else
                               bool(auth[1]) == bool(last_seen) and (auth[1] or requires_identity == 1))
-                require(compatible, f"Belt credential state disagrees with registration for {name}")
+                require(compatible, f"Router Orchestrator credential state disagrees with registration for {name}")
             roster[name] = {"uuid": identity, "ssh_uuid": ssh_identity, "ssh_entry_port": ssh_port,
                             "legacy_allowed": auth[0], "confirmed_at": auth[1]}
         return {"epoch": epoch, "routers": roster}
@@ -309,20 +314,20 @@ def recreate(settings, baseline):
 
 
 def compare_rosters(before, after, *, allow_confirmation=False):
-    require(before["routers"].keys() == after["routers"].keys(), "Belt router roster changed")
+    require(before["routers"].keys() == after["routers"].keys(), "Router Orchestrator router roster changed")
     if before["epoch"] is not None:
-        require(before["epoch"] == after["epoch"], "Belt credential epoch changed")
+        require(before["epoch"] == after["epoch"], "Router Orchestrator credential epoch changed")
     for name, previous in before["routers"].items():
         current = after["routers"][name]
         require(all(previous[key] == current[key] for key in ("uuid", "ssh_uuid", "ssh_entry_port")),
-                f"Belt router identity changed for {name}")
+                f"Router Orchestrator router identity changed for {name}")
         # v119 has no epoch. Its initial frozen roster is created by v126.
         if before["epoch"] is None:
             continue
         old_auth = previous["legacy_allowed"], previous["confirmed_at"]
         new_auth = current["legacy_allowed"], current["confirmed_at"]
         confirmed_now = allow_confirmation and old_auth[1] == 0 and new_auth[0] == 0 and new_auth[1] > 0
-        require(old_auth == new_auth or confirmed_now, f"Belt credential state changed for {name}")
+        require(old_auth == new_auth or confirmed_now, f"Router Orchestrator credential state changed for {name}")
 
 
 def check_status(status, snapshot):
@@ -346,7 +351,7 @@ def verify_roster(state, expected):
         if before == after:
             check_status(status, after)
             return
-    raise Stop("Belt credential roster changed repeatedly during verification")
+    raise Stop("Router Orchestrator credential roster changed repeatedly during verification")
 
 
 def rehearse_images(state, versions, roster):
@@ -411,10 +416,10 @@ def verified_backup(checkpoint, state, images, versions=()):
 def port_and_mount(item):
     variables = dict(entry.split("=", 1) for entry in item["Config"]["Env"])
     matches = [mount for mount in item["Mounts"] if mount["Destination"] == "/var/lib/owrt-remote"]
-    state = ROOT / "data"
+    state = STATE_DIRECTORY or ROOT / "data"
     require(len(matches) == 1 and matches[0]["Type"] == "bind" and matches[0]["RW"]
             and matches[0]["Source"] == str(state) and state.is_dir() and not state.is_symlink(),
-            "Belt state mount differs from the reviewed layout")
+            "Router Orchestrator state mount differs from the reviewed layout")
     url = urlsplit(variables.get("OWRT_REMOTE_PUBLIC_URL", ""))
     require(url.scheme == "https" and url.hostname and not url.username and not url.password
             and url.path in ("", "/") and not url.query and not url.fragment,
@@ -437,7 +442,7 @@ def rollback(checkpoint, record, *, previous=False, expected=None):
     name = "previous" if previous else "rollback"
     target = record[name]
     require(invariants() == record["invariants"], "HOLD, Xray, nginx or Compose changed during the operation")
-    state = ROOT / "data"
+    state = STATE_DIRECTORY or ROOT / "data"
     before = db_snapshot(state)
     if expected is not None:
         compare_rosters(expected, before, allow_confirmation=True)
@@ -485,7 +490,7 @@ def upgrade(args):
             and not run("git", "-C", str(SOURCE), "status", "--porcelain").strip(),
             "Use a clean checkout at the exact reviewed revision")
     current, = docker_json("inspect", HUB)
-    require(current["State"]["Running"], "Expected a running Belt HUB")
+    require(current["State"]["Running"], "Expected a running Router Orchestrator HUB")
     port, state, variables = port_and_mount(current)
     baseline = invariants()
 
@@ -496,7 +501,7 @@ def upgrade(args):
     previous_source = OLD_SOURCE if legacy else labels.get(IMAGE_LABEL, "")
     require(re.fullmatch(r"[a-f0-9]{64}", previous_source) and
             (legacy or re.fullmatch(r"[a-f0-9]{40}", labels.get(REV_LABEL, ""))),
-            "Running Belt HUB does not identify a reviewed Docker build")
+            "Running Router Orchestrator HUB does not identify a reviewed Docker build")
     wait_health(port, current["Image"], previous_source, origin)
     roster = db_snapshot(state)
     native = bool(roster["epoch"] and roster["epoch"][1] == "individual")
@@ -504,12 +509,12 @@ def upgrade(args):
             "Original credential is unavailable")
     if not legacy:
         require((roster["epoch"] and roster["epoch"][1] == "individual" or (state / "agent.token").is_file()) and not variables.get("OWRT_REMOTE_AGENT_TOKEN"),
-                "The isolated upgrade rehearsal requires the original Belt agent.token file")
+                "The isolated upgrade rehearsal requires the original Router Orchestrator agent.token file")
         verify_roster(state, roster)
     recovery = image(args.bridge_image, BRIDGE_REV, BRIDGE_SOURCE) if legacy else previous
     recovery_source = BRIDGE_SOURCE if legacy else previous_source
     settings = ROOT / ".env"
-    require(settings.is_file() and not settings.is_symlink(), "Expected the original Belt .env")
+    require(settings.is_file() and not settings.is_symlink(), "Expected the original Router Orchestrator .env")
     old = settings.read_bytes()
     model = json.loads(compose(settings, "config", "--format", "json", baseline=baseline))
     require(image(model["services"]["hub"]["image"])["Id"] == current["Image"],
@@ -543,7 +548,7 @@ def upgrade(args):
     settings_for(checkpoint, "rollback", old, recovery["Id"], model, baseline)
     save_json(checkpoint / "upgrade.json", record)
     require(settings.read_bytes() == old and invariants() == baseline
-            and docker_json("inspect", HUB)[0]["Id"] == current["Id"], "Belt changed during preflight")
+            and docker_json("inspect", HUB)[0]["Id"] == current["Id"], "Router Orchestrator changed during preflight")
     print(f"Preflight passed: running {current['Image']}; candidate {candidate}; rollback {recovery['Id']}. "
           "HOLD, Compose, Host Adapter, Xray and nginx checked.", flush=True)
 
@@ -601,7 +606,7 @@ def interrupt(*_):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--revision")
-    parser.add_argument("--release", type=Path, help="Local verified Belt release directory")
+    parser.add_argument("--release", type=Path, help="Local verified Router Orchestrator release directory")
     parser.add_argument("--bridge-image", default=BRIDGE_TAG)
     parser.add_argument("--accept-read-only-logs", action="store_true")
     parser.add_argument("--rollback", type=Path, metavar="CHECKPOINT")
@@ -609,7 +614,7 @@ def main():
     args = parser.parse_args()
     if args.installation:
         load_installation(args.installation)
-    require(os.geteuid() == 0, "Run this command as root on the approved Belt host")
+    require(os.geteuid() == 0, "Run this command as root on the approved Router Orchestrator host")
     os.umask(0o077)
     for key in ("RO_HUB_IMAGE", "COMPOSE_FILE", "COMPOSE_PROJECT_NAME", "COMPOSE_ENV_FILES", "COMPOSE_PROFILES"):
         os.environ.pop(key, None)

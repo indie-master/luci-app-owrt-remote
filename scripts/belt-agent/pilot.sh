@@ -46,7 +46,7 @@ pilot_profile() {
     case "$(pilot_uci vps_transport || true)" in
         ''|tcp) trial_network=tcp ;;
         ws) trial_network=ws ;;
-        *) die 'the current transport is outside the Belt TCP/WSS profiles' ;;
+        *) die 'the current transport is outside the Router Orchestrator TCP/WSS profiles' ;;
     esac
     trial_security="$(pilot_xray_value "$xray_config" vps-interconn streamSettings.security || true)"
     trial_sni=''; trial_path=''
@@ -146,7 +146,7 @@ pilot_preflight() {
         sh "$stage/files/usr/sbin/owrt-remote" belt-recovery-core || die 'cannot verify previous core or cache'
     fi
     [ -s /etc/config/owrtremote ] || die 'current UCI missing'
-    [ ! -e /etc/owrt-remote/belt-pending-stage ] || die 'recover the earlier Belt transaction first'
+    [ ! -e /etc/owrt-remote/belt-pending-stage ] || die 'recover the earlier Router Orchestrator transaction first'
     [ ! -d /tmp/owrt-remote-control/worker-lock ] &&
         [ ! -d /tmp/owrt-remote-control/dispatch-lock ] || die 'Xray or VPS host command is active'
     [ -z "$(uci -q changes owrtremote)" ] || die 'unsaved router settings'
@@ -449,15 +449,15 @@ pilot_arm_recovery() {
     case "$stage" in /root/*) ;; *) die 'power-safe staging requires a persistent directory under /root' ;; esac
     [ "$(readlink -f "$stage")" = "$stage" ] || die 'staging directory is not canonical'
     safe "$helper"; safe "$marker"
-    [ ! -e "$marker" ] || die 'recover the earlier Belt transaction first'
+    [ ! -e "$marker" ] || die 'recover the earlier Router Orchestrator transaction first'
     # Replace the previously installed helper only while no transaction is armed.
     cp "$stage/recovery.sh" "$helper.belt-new"
     chmod 755 "$helper.belt-new"
     mv -f "$helper.belt-new" "$helper"
     if [ -L "$link" ]; then
-        [ "$(readlink "$link")" = ../init.d/owrt-remote-belt-recover ] || die 'conflicting Belt recovery boot link'
+        [ "$(readlink "$link")" = ../init.d/owrt-remote-belt-recover ] || die 'conflicting Router Orchestrator recovery boot link'
     elif [ -e "$link" ]; then
-        die 'conflicting Belt recovery boot entry'
+        die 'conflicting Router Orchestrator recovery boot entry'
     else
         ln -s ../init.d/owrt-remote-belt-recover "$link"
     fi

@@ -1,4 +1,4 @@
-"""Belt release catalogue verification for the Docker and agent update paths."""
+"""Router Orchestrator release catalogue verification for the Docker and agent update paths."""
 import hashlib
 import json
 import os
@@ -55,11 +55,11 @@ def parse(raw):
         raise ValueError("Release catalogue exceeds size limit")
     data = json.loads(raw)
     if not isinstance(data, dict):
-        raise ValueError("Invalid Belt catalogue")
+        raise ValueError("Invalid Router Orchestrator catalogue")
     required = {"schema", "sequence", "upstream_version", "upstream_release", "upstream_tag",
                 "upstream_commit", "channel", "revision", "docker_image_id", "compatibility", "assets"}
     if data.keys() != required or type(data["schema"]) is not int or data["schema"] != 1:
-        raise ValueError("Unsupported Belt catalogue schema")
+        raise ValueError("Unsupported Router Orchestrator catalogue schema")
     for field in ("sequence", "upstream_version", "upstream_release"):
         if type(data[field]) is not int or not 1 <= data[field] <= 999999999:
             raise ValueError(f"Invalid {field}")
@@ -71,9 +71,9 @@ def parse(raw):
     if not isinstance(data["docker_image_id"], str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", data["docker_image_id"]):
         raise ValueError("Invalid Docker image identity")
     if data["channel"] != "stable" or data["compatibility"] != COMPATIBILITY:
-        raise ValueError("Incompatible Belt release")
+        raise ValueError("Incompatible Router Orchestrator release")
     if not isinstance(data["assets"], dict) or data["assets"].keys() != ASSETS.keys():
-        raise ValueError("Unexpected Belt asset inventory")
+        raise ValueError("Unexpected Router Orchestrator asset inventory")
     for name, item in data["assets"].items():
         if (not isinstance(item, dict) or item.keys() != {"size", "sha256"}
                 or type(item["size"]) is not int or not 1 <= item["size"] <= ASSETS[name]
@@ -95,7 +95,7 @@ def verify(raw, signature, key, *, minimum=0, previous_digest=None, expected_key
             key = release_key(key.parent, data["sequence"])
     key_bytes = key.read_bytes()
     if len(signature) != 64:
-        raise ValueError("Unexpected Belt signing key or signature")
+        raise ValueError("Unexpected Router Orchestrator signing key or signature")
     try:
         from cryptography.exceptions import InvalidSignature
         from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_public_key
@@ -105,26 +105,26 @@ def verify(raw, signature, key, *, minimum=0, previous_digest=None, expected_key
             message, signed, public_file = (Path(temp) / name for name in ("message", "signature", "public.pem"))
             public_file.write_bytes(key_bytes)
             if fingerprint(public_file) != expected_key:
-                raise ValueError("Unexpected Belt signing key or signature")
+                raise ValueError("Unexpected Router Orchestrator signing key or signature")
             message.write_bytes(raw)
             signed.write_bytes(signature)
             args = ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", str(public_file),
                     "-rawin", "-in", str(message), "-sigfile", str(signed)]
             if subprocess.run(args, capture_output=True, timeout=10).returncode:
-                raise ValueError("Invalid Belt catalogue signature")
+                raise ValueError("Invalid Router Orchestrator catalogue signature")
     else:
         public = load_pem_public_key(key_bytes)
         if not isinstance(public, Ed25519PublicKey):
-            raise ValueError("Unexpected Belt public key type")
+            raise ValueError("Unexpected Router Orchestrator public key type")
         if hashlib.sha256(public.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)).hexdigest() != expected_key:
-            raise ValueError("Unexpected Belt signing key or signature")
+            raise ValueError("Unexpected Router Orchestrator signing key or signature")
         try:
             public.verify(signature, raw)
         except InvalidSignature:
-            raise ValueError("Invalid Belt catalogue signature") from None
+            raise ValueError("Invalid Router Orchestrator catalogue signature") from None
     digest = hashlib.sha256(raw).hexdigest()
     if data["sequence"] < minimum or (data["sequence"] == minimum and previous_digest not in (None, digest)):
-        raise ValueError("Belt release sequence was rolled back or reused")
+        raise ValueError("Router Orchestrator release sequence was rolled back or reused")
     return data
 
 
@@ -141,7 +141,7 @@ def file_info(path):
 
 def verify_asset(data, path):
     if data["assets"].get(path.name) != file_info(path):
-        raise ValueError(f"Belt asset differs from the signed catalogue: {path.name}")
+        raise ValueError(f"Router Orchestrator asset differs from the signed catalogue: {path.name}")
 
 
 def release_tag(sequence):
@@ -155,5 +155,5 @@ def release_url(sequence, filename):
     tag = release_tag(sequence)
     if filename not in (
             *ASSETS, "belt-release.json", "belt-release.json.sig"):
-        raise ValueError("Invalid Belt release asset")
+        raise ValueError("Invalid Router Orchestrator release asset")
     return f"https://github.com/{FORK}/releases/download/{tag}/{filename}"

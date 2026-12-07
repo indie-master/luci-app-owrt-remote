@@ -1,5 +1,5 @@
 #!/bin/sh
-# One-time, local rescue for the physically identified Belt-3 ARM64 executable.
+# One-time, local rescue for the physically identified Router Orchestrator-3 ARM64 executable.
 # --check validates in temporary files. --fetch explicitly requests the pinned IPK.
 set -eu
 umask 077
@@ -13,7 +13,7 @@ dst=$dir/xray
 backup=/etc/owrt-remote/belt-fork-3-backup
 [ "$(id -u)" = 0 ] && [ "$(uname -m)" = aarch64 ] || fail 'Требуется root на ARM64'
 read -r seq rev < /usr/share/owrt-remote/belt-agent-build
-[ "$seq" = 3 ] && [ "$rev" = 990ed6897bdaf0c3208c37b746b048e16ff39f87 ] || fail 'Требуется принятая сборка Belt 3'
+[ "$seq" = 3 ] && [ "$rev" = 990ed6897bdaf0c3208c37b746b048e16ff39f87 ] || fail 'Требуется принятая сборка Router Orchestrator 3'
 (cd "$backup" && sha256sum -c runtime.sha256 >/dev/null) || fail 'Ошибка проверки локальной резервной копии'
 [ "$(cat "$backup/xray-binary.sha256")" = "$expected" ] || fail 'SHA256 Xray устройства отличается'
 configured="$(uci -q get owrtremote.main.xray_bin || printf /usr/bin/xray)"
@@ -117,7 +117,7 @@ esac
 # The old agent renders JSON during service startup. Refuse to start it if
 # that operation would change the working profile saved on this router.
 preview="$(/usr/sbin/owrt-remote render-client --preview | sha256sum | cut -d' ' -f1)"
-[ "$preview" = "$(digest "$config")" ] || fail 'Генератор Belt 3 изменил бы действующий JSON; нужна проверка оператора'
+[ "$preview" = "$(digest "$config")" ] || fail 'Генератор Router Orchestrator 3 изменил бы действующий JSON; нужна проверка оператора'
 if [ -n "$scratch" ]; then
     # Never overwrite a file created concurrently, including a symlink.
     ln "$scratch" "$dst" || fail 'Путь Xray уже занят'

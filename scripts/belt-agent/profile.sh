@@ -1,4 +1,4 @@
-# Used by the signed Belt variant of the v126 agent.
+# Used by the signed Router Orchestrator variant of the v126 agent.
 belt_stream_settings() {
     belt_network=tcp
     transport_security="$(uci_get transport_security tls)"

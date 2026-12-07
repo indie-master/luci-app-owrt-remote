@@ -68,7 +68,7 @@ install_trial() {
         while [ "$i" -lt 30 ]; do
             /usr/sbin/owrt-remote heartbeat >/dev/null 2>&1 || true
             if post probe "$root/request" && [ "$(jsonfilter -i "$root/reply" -e '@.phase')" = approved ]; then
-                sh /usr/lib/owrt-remote/logs.sh event 'Belt: повторная проверка установленной сборки' ok </dev/null
+                sh /usr/lib/owrt-remote/logs.sh event 'Router Orchestrator: повторная проверка установленной сборки' ok </dev/null
                 return
             fi
             sleep 3; i=$((i + 1))

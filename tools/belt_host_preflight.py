@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only Belt host dependency report. Runs with the Ubuntu 20.04 system Python."""
+"""Read-only Router Orchestrator host dependency report. Runs with the Ubuntu 20.04 system Python."""
 import argparse
 import json
 from pathlib import Path

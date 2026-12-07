@@ -1,5 +1,5 @@
 #!/bin/sh /etc/rc.common
-# Early recovery entry for the signed Belt installer. OpenWrt has mounted its
+# Early recovery entry for the signed Router Orchestrator installer. OpenWrt has mounted its
 # persistent overlay before starting rc.d services. No network is needed here.
 START=96
 
@@ -32,9 +32,9 @@ start() {
     state=/etc/owrt-remote/belt-pending-stage
     [ -e "$state" ] || [ -L "$state" ] || return 0
     if restore_pending "$state"; then
-        logger -t owrt-remote 'Belt: проверка незавершённого обновления при загрузке завершена'
+        logger -t owrt-remote 'Router Orchestrator: проверка незавершённого обновления при загрузке завершена'
     else
-        logger -t owrt-remote 'Belt: требуется локальное восстановление из резервной копии'
+        logger -t owrt-remote 'Router Orchestrator: требуется локальное восстановление из резервной копии'
         return 1
     fi
 }

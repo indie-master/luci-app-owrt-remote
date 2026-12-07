@@ -79,7 +79,7 @@ exec 8</root
 flock -xn 8 || die 'Установка уже выполняется. Статус: cat /root/.belt-mobile/result'
 old_lock=0
 if [ -e "$root/prepare.lock" ] || [ -L "$root/prepare.lock" ]; then
-    [ -f "$root/prepare.lock" ] && [ ! -L "$root/prepare.lock" ] || die 'Неверный тип блокировки Belt'
+    [ -f "$root/prepare.lock" ] && [ ! -L "$root/prepare.lock" ] || die 'Неверный тип блокировки Router Orchestrator'
     exec 9<"$root/prepare.lock"
     flock -xn 9 || die 'Предыдущий мобильный установщик ещё работает'
     old_lock=1
@@ -96,7 +96,7 @@ get() {
 }
 get key "$tmp/key" 256
 openssl pkey -pubin -in "$tmp/key" -outform DER -out "$tmp/der"
-echo '@RO_TRUST_SHA256@  der' | (cd "$tmp" && sha256sum -c -) || die 'Недоверенный ключ Belt'
+echo '@RO_TRUST_SHA256@  der' | (cd "$tmp" && sha256sum -c -) || die 'Недоверенный ключ Router Orchestrator'
 curl -q --proto '=https' --silent --fail --connect-timeout 5 --max-time 12 --max-filesize 24576 \
     -o "$tmp/proof" "$hub/api/belt-release/catalog"
 jsonfilter -i "$tmp/proof" -e '@.catalog' | openssl base64 -d -A >"$tmp/catalog"

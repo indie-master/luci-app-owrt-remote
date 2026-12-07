@@ -44,7 +44,7 @@ sudo env RO_TRUST_DIR="$TRUST" python3 tools/ro-upgrade-hub.py \
   --installation "$INSTANCE_JSON" --revision "$REV" --release "$SIGNED"
 ```
 
-JSON установки хранится в каталоге, принадлежащем root. В нём задаются root, hub, xray, nginx, xray_config, adapter_socket, adapter_unit и при необходимости compose_target. Используются фактические имена контейнеров, путь к действующему JSON и сокету. Утилита проверяет владельца, HOLD, соответствие Compose, backup, репетицию, обе служебные зависимости и реестр устройств. Сохраните напечатанный путь checkpoint. На существующей установке оставьте прежние имена в state и ссылки Compose. Для отката используйте ту же конфигурацию:
+JSON установки хранится в каталоге, принадлежащем root. В нём задаются root, hub, xray, nginx, xray_config, adapter_socket, adapter_unit и при необходимости compose_target и state. Параметр state задаёт тот же абсолютный каталог, что RO_STATE_DIR в Compose. По умолчанию используется data внутри корня инсталляции. Используются фактические имена контейнеров, путь к действующему JSON и сокету. Утилита проверяет владельца, HOLD, соответствие Compose, backup, репетицию, обе служебные зависимости и реестр устройств. Сохраните напечатанный путь checkpoint. На существующей установке оставьте прежние имена в state и ссылки Compose. Для отката используйте ту же конфигурацию:
 
 ```sh
 sudo python3 tools/ro-upgrade-hub.py --installation "$INSTANCE_JSON" --rollback "$CHECKPOINT"

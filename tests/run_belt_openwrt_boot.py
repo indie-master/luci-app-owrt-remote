@@ -121,7 +121,7 @@ def device(tmp, version, arch, target):
         run("/bin/ash", "/belt", "restore")
         assert hashlib.sha256(binary.read_bytes()).hexdigest() == digest
         run("/tmp/owrt-xray/xray", "version")
-    # Historical offline recovery has no Belt identity record, no old agent,
+    # Historical offline recovery has no Router Orchestrator identity record, no old agent,
     # no live procd process. Use only its one independently reviewed cache.
     (root / "etc/owrt-remote/belt-xray-boot.identity").unlink()
     binary.unlink()

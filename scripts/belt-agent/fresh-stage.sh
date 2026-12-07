@@ -27,7 +27,7 @@ belt_fresh_stage() (
     uci -q -c "$dir" -t "$dir/delta" batch <"$dir/batch" || die 'Fresh: isolated UCI batch failed'
     OWRT_REMOTE_CONFIG_DIR="$dir" render_client_config --preview >"$stage/fresh-client.json" || die 'Fresh: profile generation failed'
     cp "$dir/owrtremote" "$stage/fresh-uci" || return 1
-    # The catalog and its upstream public key are themselves in the verified Belt inventory.
+    # The catalog and its upstream public key are themselves in the verified Router Orchestrator inventory.
     catalog="$stage/files/etc/owrt-remote/xray-trusted-catalog"
     openssl pkeyutl -verify -pubin -inkey "$stage/files/etc/owrt-remote/xray-update-public-key.pem" -rawin \
         -in "$catalog" -sigfile "$catalog.sig" >/dev/null || return 1

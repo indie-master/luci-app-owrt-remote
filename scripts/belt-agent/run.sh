@@ -22,7 +22,7 @@ case "$action" in
     approve)
         lock=/tmp/owrt-remote-panel-update/lock
         [ -f "$lock/belt-awaiting" ] && [ "$(cat "$lock/belt-trial")" = "$stage" ] ||
-            { echo 'This Belt pilot is not awaiting acceptance'; exit 1; }
+            { echo 'This Router Orchestrator pilot is not awaiting acceptance'; exit 1; }
         touch "$lock/approve" ;;
     status|rollback) exec sh ./install.sh "$action" "$stage" ;;
     *) exit 2 ;;

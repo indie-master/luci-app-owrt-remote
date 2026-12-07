@@ -151,7 +151,7 @@ def run(output):
             git("add", "deploy/belt/upstream-lock.json", "deploy/belt/release-input.json", cwd=worktree)
             tree = git("write-tree", cwd=worktree).decode().strip()
             parent = git("rev-parse", "HEAD").decode().strip()
-            commit = git("-c", "user.name=Belt upstream sync", "-c", "user.email=actions@users.noreply.github.com",
+            commit = git("-c", "user.name=Router Orchestrator upstream sync", "-c", "user.email=actions@users.noreply.github.com",
                          "commit-tree", tree, "-p", parent, "-p", current["commit"],
                          "-m", f"Import verified upstream {current['tag']} {current['commit']}", cwd=worktree).decode().strip()
             output.write_text(json.dumps({"tag": current["tag"], "upstream_sha": current["commit"],

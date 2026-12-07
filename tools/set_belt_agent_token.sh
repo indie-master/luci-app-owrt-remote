@@ -43,7 +43,7 @@ mkdir "$stage/delta"
 cp -p "$config" "$stage/original"
 cp -p "$stage/original" "$stage/owrtremote"
 # UCI changes are private until the final atomic rename. No restart, reload,
-# or forced heartbeat is needed: the running Belt agent rereads UCI per send.
+# or forced heartbeat is needed: the running Router Orchestrator agent rereads UCI per send.
 {
     printf "set owrtremote.main.hub_token='%s'\n" "$target"
     printf 'commit owrtremote\n'

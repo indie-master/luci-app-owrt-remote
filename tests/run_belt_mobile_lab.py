@@ -292,7 +292,7 @@ def lab(image, interrupted=False, migration=False, recovery=False):
                 router_cmd("touch /tmp/cold-marker")
                 before = int(time.time())
                 run("docker", "restart", router)
-                event = f"Belt lab verified cold boot {cycle}"
+                event = f"Router Orchestrator lab verified cold boot {cycle}"
                 recorded = False
                 for _ in range(90):
                     runtime = subprocess.run(["docker", "exec", router, "owrt-remote", "belt-boot-check"], capture_output=True)

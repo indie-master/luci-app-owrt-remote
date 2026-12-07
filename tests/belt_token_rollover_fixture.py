@@ -1,4 +1,4 @@
-"""Loopback-only checks using the original Belt agent and OpenWrt UCI CLI."""
+"""Loopback-only checks using the original Router Orchestrator agent and OpenWrt UCI CLI."""
 from base64 import b64encode
 import hashlib
 import importlib.util
@@ -529,4 +529,4 @@ if __name__ == "__main__":
         assert identity_snapshot() == json.loads(Path("/tmp/belt-identity.json").read_text())
         assert (STATE / ".xray-maintenance-hold").read_bytes() == HOLD
         assert lookup("pragma integrity_check")[0][0] == "ok"
-        print(f"Belt token migration / {phase}: PASS")
+        print(f"Router Orchestrator token migration / {phase}: PASS")

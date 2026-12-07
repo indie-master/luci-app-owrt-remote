@@ -1,4 +1,4 @@
-"""Belt catalog, upstream intake, package identity and host inspection."""
+"""Router Orchestrator catalog, upstream intake, package identity and host inspection."""
 import importlib.util
 import json
 import hashlib

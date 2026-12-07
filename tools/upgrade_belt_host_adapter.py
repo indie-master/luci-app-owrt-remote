@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in Belt host-adapter update. Restarts only the adapter service."""
+"""Opt-in Router Orchestrator host-adapter update. Restarts only the adapter service."""
 import argparse
 import fcntl
 import hashlib
@@ -32,7 +32,7 @@ VERSION_STATUS = '''        if op == "xray.status":
 
 def prepare(source):
     belt.require(hashlib.sha256(source).hexdigest() == BASE_SHA,
-                 "Host Adapter source is outside the reviewed Belt baseline")
+                 "Host Adapter source is outside the reviewed Router Orchestrator baseline")
     belt.require(source.count(VERSION_ANCHOR.encode()) == 1, "Host Adapter status anchor differs")
     revised = source.replace(VERSION_ANCHOR.encode(), VERSION_STATUS.encode())
     compile(revised, "host_adapter.py", "exec")
@@ -82,7 +82,7 @@ def main():
     operation.add_argument("--enable-autostart", action="store_true",
                            help="After a verified update, enable the adapter for the next boot")
     args = parser.parse_args()
-    belt.require(os.geteuid() == 0, "Run from an approved Belt root session")
+    belt.require(os.geteuid() == 0, "Run from an approved Router Orchestrator root session")
     os.umask(0o077)
     signal.signal(signal.SIGTERM, belt.interrupt)
     signal.signal(signal.SIGHUP, belt.interrupt)

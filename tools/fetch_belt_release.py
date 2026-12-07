@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download and verify one exact published Belt release from the fork."""
+"""Download and verify one exact published Router Orchestrator release from the fork."""
 import argparse
 import fcntl
 import hashlib

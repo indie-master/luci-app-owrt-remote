@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a separate Belt v126-r10 package without replacing upstream trust."""
+"""Build a separate Router Orchestrator v126-r10 package without replacing upstream trust."""
 import argparse
 import hashlib
 import importlib.util
@@ -23,7 +23,7 @@ def replace(source, old, new, count=1):
 
 def agent_source(source):
     # Keep upstream signed files byte-identical. Apply the reviewed optional
-    # exact-cache parameters only when building the Belt agent.
+    # exact-cache parameters only when building the Router Orchestrator agent.
     with tempfile.TemporaryDirectory() as work:
         agent = Path(work) / "files/usr/sbin/owrt-remote"
         agent.parent.mkdir(parents=True)
@@ -42,7 +42,7 @@ def agent_source(source):
     start = source.index("\tlocal transport_security transport_tls\n", source.index("render_client_config() ("))
     end = source.index("\tlocal wan_sockopt", start)
     source = source[:start] + ('\tlocal transport_security transport_tls belt_network\n'
-                              '\tbelt_stream_settings || die "unsupported or unverified Belt transport"\n') + source[end:]
+                              '\tbelt_stream_settings || die "unsupported or unverified Router Orchestrator transport"\n') + source[end:]
     source = replace(source, '"network": "tcp",\n        "security": "$transport_security"',
                      '"network": "$belt_network",\n        "security": "$transport_security"', 2)
     for service in ("admin", "ssh"):
@@ -91,7 +91,7 @@ case "$cmd" in
             if belt_boot_ready restore && wait_for_selected_wan &&
                 xray_config="$(belt_boot_profile current || render_client_config)"; then break; fi
             [ "${OWRT_REMOTE_SERVICE_LOG:-0}" = 1 ] || return 1
-            log "Belt Xray: повтор загрузки через ${delay}s"
+            log "Router Orchestrator Xray: повтор загрузки через ${delay}s"
             sleep "$delay"
             delay=60
         done
@@ -158,9 +158,9 @@ def build(output, key):
     public = subprocess.check_output(["openssl", "pkey", "-in", str(key), "-pubout"])
     kind = subprocess.check_output(["openssl", "pkey", "-pubin", "-noout", "-text_pub"], input=public)
     if not kind.startswith(b"ED25519 Public-Key:"):
-        raise ValueError("Belt agent requires a separate Ed25519 key")
+        raise ValueError("Router Orchestrator agent requires a separate Ed25519 key")
     if public == (ROOT / "files/etc/owrt-remote/panel-update-public-key.pem").read_bytes().replace(b"\r\n", b"\n"):
-        raise ValueError("Upstream agent signing key is not valid for Belt")
+        raise ValueError("Upstream agent signing key is not valid for Router Orchestrator")
     with tempfile.TemporaryDirectory(prefix=".belt-agent-", dir=output.parent) as temp:
         stage = Path(temp) / "bundle"
         from hashlib import sha256
@@ -225,7 +225,7 @@ def prepare_bundle(stage, sequence=None, revision=None, signing_pin=None):
         if name == "etc/init.d/owrt-remote":
             data = replace(data.decode(), "start_service() {\n", """start_service() {
     if [ -e /etc/owrt-remote/belt-pending-stage ] && [ "${OWRT_BELT_TRANSACTION_START:-0}" != 1 ]; then
-        logger -t owrt-remote 'Belt recovery must finish before starting the agent'
+        logger -t owrt-remote 'Router Orchestrator recovery must finish before starting the agent'
         return 1
     fi
 """).encode()
@@ -374,7 +374,7 @@ if [ -f "$backup/pending" ];then
         source = replace(source, 'belt-v126-r${candidate_release}-backup', f'belt-fork-{sequence}-backup')
         source = replace(source, 'if [ -f "$backup/pending" ];then', """for pending in "$ROOT"/etc/owrt-remote/belt-*/pending; do
     [ ! -f "$pending" ] || [ "$pending" = "$backup/pending" ] ||
-        die 'recover the earlier unfinished Belt installation first'
+        die 'recover the earlier unfinished Router Orchestrator installation first'
 done
 if [ -f "$backup/pending" ];then""")
         source = replace(source, 'action=$1;stage=$2', """action=$1;stage=$2
@@ -507,7 +507,7 @@ safe "$key"
                      '            [ "$fresh" = 1 ] || sh "$stage/files/usr/sbin/owrt-remote" belt-boot-restore || die')
     source = replace(source, '        matches || die \'installed files differ\'', """        matches || die 'installed files differ'
         if [ -z "$ROOT" ] && { [ "$(cat "$backup/log-new")" = 1 ] || [ "$(cat "$backup/log-running")" = 1 ]; }; then
-            sh /usr/lib/owrt-remote/logs.sh event 'Belt: подтверждены сборка агента, загрузочная копия Xray и оба канала' ok </dev/null ||
+            sh /usr/lib/owrt-remote/logs.sh event 'Router Orchestrator: подтверждены сборка агента, загрузочная копия Xray и оба канала' ok </dev/null ||
                 die 'could not journal the verified trial'
         fi""")
     return source

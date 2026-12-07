@@ -1,4 +1,4 @@
-"""Exercise a Belt-source to v126 HUB replacement on synthetic state and real Xray."""
+"""Exercise a Router Orchestrator-source to v126 HUB replacement on synthetic state and real Xray."""
 from contextlib import ExitStack, closing
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,7 +27,7 @@ BELT = Path("/fixture/belt.py")
 BRIDGE = Path("/fixture/bridge.py")
 XRAY = Path("/fixture/xray")
 LEGACY_XRAY = Path("/fixture/xray-legacy")
-ARCHIVE = b"Belonging to Belt: <archived log>\n"
+ARCHIVE = b"Belonging to Router Orchestrator: <archived log>\n"
 PASSWORD = "fixture-owner-password"
 ENV = dict(os.environ, OWRT_REMOTE_XRAY_CONTROL_BACKEND="host_adapter",
            OWRT_REMOTE_BELT_BRIDGE="1",
@@ -56,7 +56,7 @@ def request(path, payload=None, *, cookie="", bearer="", status=200, csrf=""):
         headers["Cookie"] = "owrt_remote_session=" + cookie + "; owrt_remote_ios_app=standalone"
     if bearer:
         headers["Authorization"] = "Bearer " + bearer
-        # Belt's loopback backend receives this from the TLS-terminating nginx.
+        # Router Orchestrator's loopback backend receives this from the TLS-terminating nginx.
         headers["X-Forwarded-Proto"] = "https"
     if csrf:
         headers["X-Xray-Control-CSRF"] = csrf
@@ -522,7 +522,7 @@ def main():
             finally:
                 fixture_hold.rename(adapter_source.HOLD)
         assert all(child.poll() is None for child in children)
-    print("Belt to v126: backup, auth, scoped heartbeat, WSS/TCP reverse, adapter/version, restart recovery, HOLD and rollback PASS")
+    print("Router Orchestrator to v126: backup, auth, scoped heartbeat, WSS/TCP reverse, adapter/version, restart recovery, HOLD and rollback PASS")
 
 
 if __name__ == "__main__":

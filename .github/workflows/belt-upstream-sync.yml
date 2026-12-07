@@ -1,4 +1,4 @@
-name: Belt upstream sync
+name: Router Orchestrator upstream sync
 on:
   schedule:
     - cron: '19 */6 * * *'
@@ -86,5 +86,5 @@ jobs:
           gh auth setup-git
           git -c core.hooksPath=/dev/null push origin "$EXPECTED:refs/heads/$branch"
           printf '%s\n' "Verified upstream $tag at $upstream. Candidate tests and maintainer review are required." > "$path/body.md"
-          gh pr create --draft --head "$branch" --base feature/upstream-v126-r10-docker --title "Verify upstream $tag for Belt" --body-file "$path/body.md"
+          gh pr create --draft --head "$branch" --base feature/upstream-v126-r10-docker --title "Verify upstream $tag for Router Orchestrator" --body-file "$path/body.md"
           gh workflow run belt-docker-hub.yml --ref "$branch"
