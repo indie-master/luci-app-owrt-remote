@@ -428,6 +428,12 @@ class SecurityGateTests(unittest.TestCase):
                     pipeline.download_candidate("1", revision, wrong, allowed, tampered, 42)
                 result = pipeline.download_candidate("1", revision, root, allowed, zipped, 42)
                 self.assertEqual((result / "candidate.json").read_text(), "{}")
+                delayed = root / "delayed"
+                delayed.mkdir()
+                listing = pipeline.github("ignored")
+                with patch.object(pipeline, "github", side_effect=[{"artifacts": []}, listing]), patch("time.sleep"):
+                    found = pipeline.download_candidate("1", revision, delayed, allowed, zipped, 42)
+                self.assertEqual((found / "candidate.json").read_text(), "{}")
 
     def test_security_gate_rejects_findings_and_incomplete_scan(self):
         with tempfile.TemporaryDirectory() as temp:

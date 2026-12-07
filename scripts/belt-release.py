@@ -126,8 +126,16 @@ def reviewed_run(run, revision):
 
 
 def download_candidate(run, revision, root, allowed, local_zip=None, artifact_id=None):
-    listing = github(f"runs/{run}/artifacts?per_page=100")
-    entry, = [item for item in listing["artifacts"] if item["name"] == f"router-orchestrator-candidate-{revision}"]
+    for attempt in range(5):
+        listing = github(f"runs/{run}/artifacts?per_page=100")
+        matches = [item for item in listing["artifacts"] if item["name"] == f"router-orchestrator-candidate-{revision}"]
+        if matches:
+            entry, = matches
+            break
+        if attempt < 4:
+            time.sleep(2**attempt)
+    else:
+        raise ValueError("The reviewed run did not list its exact candidate archive")
     limit = ASSETS["belt-hub.tar.gz"] + 40 * 1024**2
     expected_size = entry["size_in_bytes"]
     if (entry["expired"] or type(entry["id"]) is not int or entry["id"] < 1

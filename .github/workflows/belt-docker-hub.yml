@@ -16,7 +16,7 @@ jobs:
       - run: python3 scripts/privacy_gate.py --source
   installer-safari:
     needs: privacy
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -261,6 +261,8 @@ jobs:
           if-no-files-found: error
 
       - name: Fetch the original ZIP from the Actions artifact service
+        id: original_zip
+        continue-on-error: true
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           artifact-ids: ${{ steps.candidate.outputs.artifact-id }}
@@ -270,12 +272,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_ID: ${{ steps.candidate.outputs.artifact-id }}
+          FETCH_RESULT: ${{ steps.original_zip.outcome }}
         run: |
           python3 - <<'PYTHON'
           import os, runpy, tempfile
           from pathlib import Path
           release = runpy.run_path("scripts/belt-release.py")
-          archive, = [p for p in (Path(os.environ["RUNNER_TEMP"])/"original-ci-zip").rglob("*") if p.is_file()]
+          archive = None
+          if os.environ["FETCH_RESULT"] == "success":
+              archive, = [p for p in (Path(os.environ["RUNNER_TEMP"])/"original-ci-zip").rglob("*") if p.is_file()]
+          # If the Actions service did not yet list the upload, use the same immutable ID via REST.
+          # The following step checks the original ZIP size and SHA256 on both paths.
           with tempfile.TemporaryDirectory() as root:
               _, data = release["verify_archive_contents"](os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"],
                       Path(root), local_zip=archive, artifact_id=int(os.environ["ARTIFACT_ID"]))
