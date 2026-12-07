@@ -3,6 +3,7 @@
 import argparse
 import base64
 import fcntl
+import getpass
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import stat
 import secrets
 import sys
 import tempfile
+import warnings
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
@@ -19,24 +21,65 @@ sys.path.insert(0, str(ROOT / "docker/hub"))
 from belt_release import fingerprint
 
 
-def key(path, private=False):
+class SigningKeyError(ValueError):
+    """A local signing key could not be opened safely."""
+
+
+def protected_pem(path):
+    path = path.absolute()
+
+    def protected(st):
+        return (stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid()
+                and st.st_nlink == 1 and not st.st_mode & 0o077)
+
+    try:
+        before = path.lstat()
+        if path.resolve() != path or ROOT in path.parents or not protected(before):
+            raise SigningKeyError("Protect the offline signing key first")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            current = os.fstat(stream.fileno())
+            if not protected(current) or not os.path.samestat(before, current) or path.resolve() != path:
+                raise SigningKeyError("Offline signing key changed while opening")
+            return stream.read()
+    except OSError:
+        raise SigningKeyError("Cannot read the offline signing key") from None
+
+
+def unlock_pem(pem, prompt):
+    try:
+        return serialization.load_pem_private_key(pem, password=None)
+    except ValueError:
+        raise SigningKeyError("Unreadable signing key PEM") from None
+    except TypeError:
+        # cryptography requires a password for this PEM. Disable getpass's
+        # fallback before it can read from stdin with echo enabled.
+        pass
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            password = getpass.getpass(prompt)
+    except getpass.GetPassWarning:
+        raise SigningKeyError("Encrypted signing key requires an interactive terminal with echo disabled") from None
+    except (EOFError, KeyboardInterrupt):
+        raise SigningKeyError("Signing key unlock cancelled") from None
+    except OSError:
+        raise SigningKeyError("Cannot read the signing key passphrase from the interactive terminal") from None
+    try:
+        return serialization.load_pem_private_key(pem, password=password.encode())
+    except (ValueError, TypeError):
+        raise SigningKeyError("Wrong passphrase or unreadable encrypted signing key") from None
+
+
+def key(path, private=False, *, prompt="Signing key passphrase: "):
     if private:
-        path = path.absolute()
-        st = path.lstat()
-        if (
-            path.resolve() != path
-            or ROOT in path.parents
-            or not stat.S_ISREG(st.st_mode)
-            or st.st_uid != os.geteuid()
-            or st.st_nlink != 1
-            or st.st_mode & 0o077
-        ):
-            raise ValueError("Protect the offline signing key first")
-        obj = serialization.load_pem_private_key(path.read_bytes(), password=None)
+        obj = unlock_pem(protected_pem(path), prompt)
+        if not isinstance(obj, Ed25519PrivateKey):
+            raise SigningKeyError("Expected Ed25519")
     else:
         obj = serialization.load_pem_public_key(path.read_bytes())
-    if not isinstance(obj, Ed25519PrivateKey if private else Ed25519PublicKey):
-        raise ValueError("Expected Ed25519")
+        if not isinstance(obj, Ed25519PublicKey):
+            raise ValueError("Expected Ed25519")
     return obj
 
 
@@ -98,7 +141,10 @@ def operate(args):
         if not old["since"] < args.since <= 999999999 or new in {row["pin"] for row in policy["epochs"]}:
             raise ValueError("Rotation must advance the sequence and use a new key")
         if args.action == "authorize":
-            proofs = [key(path, True).sign(raw) for path in (args.old_key, args.new_key)]
+            proofs = [
+                key(args.old_key, True, prompt="Current signing key passphrase: ").sign(raw),
+                key(args.new_key, True, prompt="New signing key passphrase: ").sign(raw),
+            ]
         else:
             package = json.loads(args.proof.read_text())
             if package["transition"] != json.loads(raw):
@@ -141,4 +187,9 @@ if __name__ == "__main__":
         op.add_argument("--proof", type=Path, required=True)
     for op in (init, sign, activate):
         op.add_argument("--public", type=Path, required=True)
-    operate(cli.parse_args())
+    try:
+        operate(cli.parse_args())
+    except SigningKeyError as exc:
+        cli.exit(1, f"{exc}\n")
+    except KeyboardInterrupt:
+        cli.exit(130, "Trust operation cancelled\n")

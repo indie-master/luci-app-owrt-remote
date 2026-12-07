@@ -18,7 +18,8 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "docker/hub"))
-from belt_release import ASSETS, COMPATIBILITY, FORK, trust_pin, file_info, fingerprint, parse, verify
+sys.path.insert(0, str(ROOT / "tools"))
+from belt_release import ASSETS, COMPATIBILITY, FORK, trust_pin, file_info, parse, verify
 
 spec = importlib.util.spec_from_file_location("builder", ROOT / "scripts/prepare-belt-v126-agent.py")
 builder = importlib.util.module_from_spec(spec)
@@ -305,18 +306,21 @@ def bind_signing_key(agent, pin):
 def sign_candidate(run, revision, key, destination, local_zip=None, artifact_id=None):
     if destination.resolve() != destination or ROOT in destination.parents:
         raise ValueError("Select an offline output directory outside the checkout")
-    sys.path.insert(0, str(ROOT / "tools"))
+    from cryptography.hazmat.primitives import serialization
+
     from ro_trust import key as read_offline_key
-    read_offline_key(key, private=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
         root = Path(temp)
         artifact, data = verify_candidate(run, revision, root, local_zip, artifact_id)
         hub = artifact / "belt-hub.tar.gz"
-        public = root / "public.pem"
-        subprocess.run(["openssl", "pkey", "-in", str(key), "-pubout", "-out", str(public)], check=True)
         pin = trust_pin(data["sequence"])
-        if fingerprint(public) != pin:
+        signer = read_offline_key(key, private=True)
+        public_key = signer.public_key()
+        public = root / "public.pem"
+        public_der = public_key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+        if hashlib.sha256(public_der).hexdigest() != pin:
             raise ValueError("Signing key differs from the enrolled Router Orchestrator key")
+        public.write_bytes(public_key.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
         output = root / "release"
         output.mkdir()
         # Only the reviewed templates are specialised on the offline signer.
@@ -327,10 +331,10 @@ def sign_candidate(run, revision, key, destination, local_zip=None, artifact_id=
         if data["sequence"] >= 4:
             manifests.append("mobile.sh")
         for name in manifests:
-            builder.sign(key, agent / name)
-            subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", public, "-rawin",
-                            "-in", agent / name,
-                            "-sigfile", agent / (name + ".sig")], check=True)
+            raw = (agent / name).read_bytes()
+            signature = signer.sign(raw)
+            public_key.verify(signature, raw)
+            (agent / (name + ".sig")).write_bytes(signature)
         archive(agent, output / "belt-agent.tar.gz")
         hub.rename(output / hub.name)
         shutil.copyfile(ROOT / "deploy/belt/host-requirements.json", output / "host-requirements.json")
@@ -339,8 +343,9 @@ def sign_candidate(run, revision, key, destination, local_zip=None, artifact_id=
         raw = (json.dumps(data, sort_keys=True, separators=(",", ":")) + "\n").encode()
         parse(raw)
         catalog.write_bytes(raw)
-        builder.sign(key, catalog)
-        verify(raw, (output / "belt-release.json.sig").read_bytes(), public)
+        signature = signer.sign(raw)
+        verify(raw, signature, public)
+        (output / "belt-release.json.sig").write_bytes(signature)
         if destination.exists():
             raise FileExistsError(destination)
         output.rename(destination)
@@ -372,12 +377,18 @@ if __name__ == "__main__":
     elif args.action == "security-gate":
         security_gate(args.candidate, args.architecture)
     elif args.action == "sign":
-        sign_candidate(args.run, args.revision, args.key.absolute(), args.output.absolute(), args.ci_zip, args.artifact_id)
+        from ro_trust import SigningKeyError
+
+        try:
+            sign_candidate(args.run, args.revision, args.key.absolute(), args.output.absolute(), args.ci_zip, args.artifact_id)
+        except SigningKeyError as exc:
+            cli.exit(1, f"{exc}\n")
+        except KeyboardInterrupt:
+            cli.exit(130, "Release signing cancelled\n")
     else:
         with tempfile.TemporaryDirectory(dir=args.output.absolute().parent) as temp:
             artifact, _ = verify_candidate(args.run, args.revision, Path(temp), args.ci_zip, args.artifact_id)
             if args.cache_root:
-                sys.path.insert(0,str(ROOT / "tools"))
                 from ro_retention import retain_download
                 retain_download(args.cache_root.absolute(), Path(temp) / "candidate.zip")
             if args.output.exists():

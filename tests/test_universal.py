@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import secrets
 import sqlite3
 import subprocess
 import sys
@@ -27,8 +28,145 @@ import fetch_belt_release
 import ro_retention
 import ro_trust
 from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
 release = runpy.run_path(str(ROOT / "scripts/belt-release.py"))
+
+
+class EncryptedSigningTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.passphrase = secrets.token_urlsafe(24)
+        self.private, self.public = self.generate()
+
+    def generate(self, name="signer", encrypted=True, secret=None, signer=None):
+        signer = signer or Ed25519PrivateKey.generate()
+        private, public = (self.root / (name + suffix) for suffix in (".key", ".pub"))
+        protection = (serialization.BestAvailableEncryption((secret or self.passphrase).encode())
+                      if encrypted else serialization.NoEncryption())
+        with os.fdopen(os.open(private, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+            stream.write(signer.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, protection))
+        public.write_bytes(signer.public_key().public_bytes(serialization.Encoding.PEM,
+                                                           serialization.PublicFormat.SubjectPublicKeyInfo))
+        return private, public
+
+    def test_refuse_wrong_password_cancel_and_no_terminal(self):
+        for error in (EOFError, KeyboardInterrupt):
+            with self.subTest(error=error), patch.object(ro_trust.getpass, "getpass", side_effect=error):
+                with self.assertRaisesRegex(ro_trust.SigningKeyError, "unlock cancelled"):
+                    ro_trust.key(self.private, True)
+        with patch.object(ro_trust.getpass, "getpass", return_value=secrets.token_urlsafe(24)) as prompt:
+            with self.assertRaisesRegex(ro_trust.SigningKeyError, "Wrong passphrase"):
+                ro_trust.key(self.private, True)
+            prompt.assert_called_once()
+
+        # A detached process has no controlling terminal. Keep its input pipe
+        # open to check that getpass fails before ever reading from it.
+        with subprocess.Popen(
+            [sys.executable, "-c", "import ro_trust,sys; from pathlib import Path; "
+             "ro_trust.key(Path(sys.argv[1]), True)", self.private],
+            cwd=ROOT / "tools", stdin=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True,
+        ) as process:
+            try:
+                self.assertNotEqual(process.wait(timeout=10), 0)
+                self.assertIn(b"requires an interactive terminal", process.stderr.read())
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+    def test_key_protection_before_prompt_and_key_type_after_unlock(self):
+        link = self.root / "link.key"
+        link.symlink_to(self.private)
+        with patch.object(ro_trust.getpass, "getpass") as prompt:
+            with self.assertRaisesRegex(ro_trust.SigningKeyError, "Protect"):
+                ro_trust.key(link, True)
+            self.private.chmod(0o644)
+            with self.assertRaisesRegex(ro_trust.SigningKeyError, "Protect"):
+                ro_trust.key(self.private, True)
+            prompt.assert_not_called()
+        other, _ = self.generate("x25519", signer=X25519PrivateKey.generate())
+        with patch.object(ro_trust.getpass, "getpass", return_value=self.passphrase):
+            with self.assertRaisesRegex(ro_trust.SigningKeyError, "Expected Ed25519"):
+                ro_trust.key(other, True)
+
+    def test_sign_catalogue_and_agent_with_one_unlock(self):
+        sign = release["sign_candidate"]
+        private, public = self.generate("plain", encrypted=False)
+        for path, pub, prompts in ((self.private, self.public, 1), (private, public, 0)):
+            with self.subTest(encrypted=bool(prompts)):
+                data = json.loads((ROOT / "deploy/belt/release-input.json").read_text())
+                data.update(schema=1, revision="a" * 40, docker_image_id="sha256:" + "b" * 64,
+                            compatibility=belt_release.COMPATIBILITY)
+
+                def candidate(_run, revision, root, *_args):
+                    artifact = root / "candidate"
+                    artifact.mkdir()
+                    (artifact / "belt-hub.tar.gz").write_bytes(b"synthetic hub")
+                    release["builder"].prepare_bundle(artifact / "agent", data["sequence"], revision)
+                    return artifact, data.copy()
+
+                pin = belt_release.fingerprint(pub)
+                pin_file = self.root / "pin"
+                pin_file.write_text(pin)
+                store = self.root / ("trust-" + str(prompts))
+                ro_trust.operate(argparse.Namespace(store=store, action="init", public=pub, pin_file=pin_file))
+                destination = self.root / ("signed-" + str(prompts))
+                original_pem = path.read_bytes()
+                with patch.dict(sign.__globals__, verify_candidate=candidate), \
+                        patch.dict(os.environ, RO_TRUST_DIR=str(store)), \
+                        patch.object(ro_trust.getpass, "getpass", return_value=self.passphrase) as prompt:
+                    sign("1", data["revision"], path, destination)
+                    self.assertEqual(prompt.call_count, prompts)
+                    self.assertTrue(path.read_bytes() == original_pem)
+                    raw = (destination / "belt-release.json").read_bytes()
+                    sig = (destination / "belt-release.json.sig").read_bytes()
+                    self.assertEqual(belt_release.verify(raw, sig, pub)["sequence"], data["sequence"])
+                    with self.assertRaisesRegex(ValueError, "rolled back or reused"):
+                        belt_release.verify(raw, sig, pub, minimum=data["sequence"] + 1)
+                    wrong_output = self.root / "wrong-key-output"
+                    with self.assertRaisesRegex(ValueError, "differs from the enrolled"):
+                        sign("1", data["revision"], private if prompts else self.private, wrong_output)
+                    self.assertFalse(wrong_output.exists())
+
+                with tarfile.open(destination / "belt-agent.tar.gz") as bundle:
+                    for name in ("local.manifest", "router-update.manifest", "mobile.sh"):
+                        payload = self.root / name
+                        signature = self.root / (name + ".sig")
+                        payload.write_bytes(bundle.extractfile(name).read())
+                        signature.write_bytes(bundle.extractfile(name + ".sig").read())
+                        subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", pub, "-rawin",
+                                        "-in", payload, "-sigfile", signature], capture_output=True, check=True)
+
+    def test_rotation_unlocks_each_key_once_and_cancel_does_not_publish(self):
+        next_passphrase = secrets.token_urlsafe(24)
+        new_private, new_public = self.generate("next", secret=next_passphrase)
+        store = self.root / "trust"
+        pin_file = self.root / "pin"
+        pin_file.write_text(belt_release.fingerprint(self.public))
+        ro_trust.operate(argparse.Namespace(store=store, action="init", public=self.public, pin_file=pin_file))
+        args = argparse.Namespace(store=store, action="authorize", public=new_public, since=7,
+                                  proof=self.root / "proof.json", old_key=self.private, new_key=new_private)
+        original_policy = (store / "epochs.json").read_bytes()
+        with patch.object(ro_trust.getpass, "getpass", side_effect=(self.passphrase, EOFError)):
+            with self.assertRaisesRegex(ro_trust.SigningKeyError, "unlock cancelled"):
+                ro_trust.operate(args)
+        self.assertFalse(args.proof.exists())
+        self.assertEqual((store / "epochs.json").read_bytes(), original_policy)
+        with patch.object(ro_trust.getpass, "getpass", side_effect=(self.passphrase, next_passphrase)) as prompt:
+            ro_trust.operate(args)
+            self.assertEqual(prompt.call_count, 2)
+        with patch.object(ro_trust.getpass, "getpass") as prompt:
+            args.action = "activate"
+            ro_trust.operate(args)
+            prompt.assert_not_called()
+        with patch.dict(os.environ, RO_TRUST_DIR=str(store)):
+            self.assertEqual(belt_release.trust_pin(6), pin_file.read_text())
+            self.assertEqual(belt_release.trust_pin(7), belt_release.fingerprint(new_public))
 
 
 class UniversalTests(unittest.TestCase):
