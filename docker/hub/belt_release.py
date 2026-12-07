@@ -1,13 +1,50 @@
 """Belt release catalogue verification for the Docker and agent update paths."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
 
 FORK = "indie-master/luci-app-owrt-remote"
-KEY_FINGERPRINT = "07ae393c94175269659562909b80c4a942ea29e207c948f6e15eeb8458bec506"
+PIN_TEMPLATE = "@RO_TRUST_SHA256@"
+
+
+def policy_pin(sequence=None):
+    value = os.environ.get("RO_TRUST_DIR")
+    if value is None:
+        return None
+    directory = Path(value)
+    policy = json.loads((directory/"epochs.json").read_bytes())
+    epochs = policy["epochs"]
+    if (not re.fullmatch(r"[a-f0-9]{32}", policy["installation"]) or not epochs
+            or epochs[0]["since"] != 1
+            or any(type(e["since"]) is not int or not 1 <= e["since"] <= 999999999
+                   or not re.fullmatch(r"[a-f0-9]{64}", e["pin"]) for e in epochs)
+            or [e["since"] for e in epochs] != sorted({e["since"] for e in epochs})
+            or len(epochs) != len({e["pin"] for e in epochs})):
+        raise ValueError("Invalid installation trust epochs")
+    return next(e["pin"] for e in reversed(epochs) if sequence is None or sequence>=e["since"])
+
+
+def release_key(state, sequence=None):
+    pin = policy_pin(sequence)
+    return Path(os.environ["RO_TRUST_DIR"])/(pin+".pem") if pin else state/"belt-agent-public-key.pem"
+
+
+def trust_pin(sequence=None):
+    """Deployment policy, supplied independently of the downloaded release and writable HUB state."""
+    expected = policy_pin(sequence) or os.environ.get("RO_TRUST_SHA256")
+    if expected is None:
+        try:
+            expected = Path("/etc/router-orchestrator/trust.sha256").read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError) as exc:
+            raise ValueError("Missing or unreadable installation signing key pin") from exc
+    if not re.fullmatch(r"[a-f0-9]{64}", expected):
+        raise ValueError("Invalid installation signing key pin")
+    return expected
+
 ASSETS = {"belt-agent.tar.gz": 16 * 1024**2, "belt-hub.tar.gz": 512 * 1024**2, "host-requirements.json": 16384}
 COMPATIBILITY = {"package_format": 1, "hub_protocol": 1, "hub_platform": "linux/amd64",
                  "openwrt": ["23.05", "24.10"], "rollback": "local-checkpoint"}
@@ -50,8 +87,12 @@ def fingerprint(key):
     return hashlib.sha256(der).hexdigest()
 
 
-def verify(raw, signature, key, *, minimum=0, previous_digest=None, expected_key=KEY_FINGERPRINT):
+def verify(raw, signature, key, *, minimum=0, previous_digest=None, expected_key=None):
     data = parse(raw)
+    if expected_key is None:
+        expected_key = trust_pin(data["sequence"])
+        if os.environ.get("RO_TRUST_DIR"):
+            key = release_key(key.parent, data["sequence"])
     key_bytes = key.read_bytes()
     if len(signature) != 64:
         raise ValueError("Unexpected Belt signing key or signature")

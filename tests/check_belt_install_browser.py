@@ -32,7 +32,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/api/router-updates":
-            self.send({"ok": True, "routers": [{"id": "test", "name": "Домашний"}]})
+            self.send({"ok": True, "routers": [{"id": "test", "name": "Домашний", "install_modes": ["migration", "recovery"]}]})
         else:
             self.send(PAGE.replace("__STYLE__", STYLE).replace("__CSRF__", "fixture"), "text/html; charset=utf-8")
 
@@ -59,8 +59,13 @@ SCRIPT = """
 async () => {
  const by=id=>document.getElementById(id);
  async function wait(fn){for(let i=0;i<100;i++){if(fn())return;await new Promise(r=>setTimeout(r,40));}throw Error("timeout");}
- await wait(()=>by('card').options.length===2);
+ by('name').value='Étage 北';by('name').dispatchEvent(new Event('input'));
+ if(!by('new-id').value.startsWith('etage-'))throw Error('Unicode ID');
+ by('new-id').value='my-node';by('new-id').dispatchEvent(new Event('input'));
+ by('name').value='Дом';by('name').dispatchEvent(new Event('input'));
+ if(by('new-id').value!=='my-node')throw Error('edited ID');
  by('mode').value='recovery';by('mode').dispatchEvent(new Event('change'));
+ await wait(()=>by('card').options.length===2);
  by('filter').value='дом';by('filter').dispatchEvent(new Event('input'));
  by('card').value='test';by('card').dispatchEvent(new Event('change'));
  by('review').click();await wait(()=>!by('issue').disabled);

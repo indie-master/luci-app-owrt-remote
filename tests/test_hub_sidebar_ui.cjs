@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory(prefix='sidebar-ui-preview-') as state:
                  'memory':{'percent':36.8,'used_bytes':395136991,'total_bytes':1073741824},
                  'disk':{'percent':41.2,'used_bytes':8847632629,'total_bytes':21474836480}}
     routers = [{
-        'id':'node-'+str(i), 'name':('Советская 30' if i==1 else 'Router '+str(i)),
+        'id':'node-'+str(i), 'name':('Тестовый узел 2' if i==1 else 'Router '+str(i)),
         'role':'node', 'group_id':'', 'online':i not in (3,4), 'last_seen':1795320000,
         'notes_preview':'Проверить WAN <Дом> & SSH' if i == 1 else '', 'has_notes':i == 1,
         'last_seen_iso':'2026-11-22T00:00:00Z', 'ssh_entry_port':19180+i,
@@ -265,7 +265,7 @@ const settled = page => page.waitForFunction(() => cardDetailsAnimations.size ==
           if(owner){assert.equal(await link.getAttribute('target'),'_blank');assert.equal(await link.getAttribute('rel'),'noopener noreferrer');}
         }
         assert.equal(await sidebar.locator('a[href="/donate/"]').getAttribute('target'),'_blank');
-        assert.equal(await sidebar.locator('a[href="https://t.me/+LZDsQJhUfcNhYWEy"]').getAttribute('target'),'_blank');
+        assert.equal(await sidebar.locator('a[href^="https://t.me/"]').getAttribute('target'),'_blank');
         if (scenario.mobile) await page.keyboard.press('Escape');
 
         const searchInput=page.locator(scenario.mobile?'#mobileRouterSearchInput':'#routerSearchInput');

@@ -48,15 +48,22 @@ deployed="$scratch/deployed"
 git -C "$root" worktree add --detach "$deployed" 990ed6897bdaf0c3208c37b746b048e16ff39f87
 installed="$scratch/installed"
 git -C "$root" worktree add --detach "$installed" 5b3aff578c83d4965a26f05da8dde3ab766f0fca
-python3 - "$previous" "$deployed" "$installed" "$root" "$fixture" "$scratch/test-key" <<'PYTHON'
+fifth="$scratch/sequence-five"
+git -C "$root" worktree add --detach "$fifth" 87f77c1eb7c03e47ea3391cb5e358d97ab13461c
+python3 - "$previous" "$deployed" "$installed" "$fifth" "$root" "$fixture" "$scratch/test-key" <<'PYTHON'
 import runpy, subprocess, sys
 from pathlib import Path
-previous, deployed, installed, current, fixture, key = map(Path, sys.argv[1:])
-for tree, number in ((previous, 2), (deployed, 3), (installed, 4), (current, 5)):
+previous, deployed, installed, fifth, current, fixture, key = map(Path, sys.argv[1:])
+for tree, number in ((previous, 2), (deployed, 3), (installed, 4), (fifth, 5), (current, 6)):
     builder = runpy.run_path(str(tree / "scripts/prepare-belt-v126-agent.py"))
     stage = fixture / f"seq{number}"
     revision = subprocess.check_output(["git", "-C", tree, "rev-parse", "HEAD"], text=True).strip()
-    builder["prepare_bundle"](stage, number, revision)
+    options = {}
+    if number >= 6:
+        import hashlib
+        public = subprocess.check_output(["openssl","pkey","-in",key,"-pubout","-outform","DER"])
+        options["signing_pin"] = hashlib.sha256(public).hexdigest()
+    builder["prepare_bundle"](stage, number, revision, **options)
     if (stage / "mobile.sh").exists():
         builder["sign"](key, stage / "mobile.sh")
     for name in ("local.manifest", "router-update.manifest"):
@@ -65,6 +72,7 @@ PYTHON
 git -C "$root" worktree remove "$previous"
 git -C "$root" worktree remove "$deployed"
 git -C "$root" worktree remove "$installed"
+git -C "$root" worktree remove "$fifth"
 ln -s busybox "$fixture/bin/ash"
 install -m 755 "$uci" "$fixture/bin/uci"
 install -m 755 "$busybox" "$fixture/bin/busybox"

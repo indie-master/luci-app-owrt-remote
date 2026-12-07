@@ -96,7 +96,7 @@ get() {
 }
 get key "$tmp/key" 256
 openssl pkey -pubin -in "$tmp/key" -outform DER -out "$tmp/der"
-echo '07ae393c94175269659562909b80c4a942ea29e207c948f6e15eeb8458bec506  der' | (cd "$tmp" && sha256sum -c -) || die 'Недоверенный ключ Belt'
+echo '@RO_TRUST_SHA256@  der' | (cd "$tmp" && sha256sum -c -) || die 'Недоверенный ключ Belt'
 curl -q --proto '=https' --silent --fail --connect-timeout 5 --max-time 12 --max-filesize 24576 \
     -o "$tmp/proof" "$hub/api/belt-release/catalog"
 jsonfilter -i "$tmp/proof" -e '@.catalog' | openssl base64 -d -A >"$tmp/catalog"

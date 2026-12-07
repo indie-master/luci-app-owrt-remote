@@ -14,7 +14,7 @@ Hub запускает одну очередь, по одному роутеру
 отображается в уже открытой вкладке при следующем опросе, примерно через 3 секунды.
 Если имя в Hub не задано, оно берётся из Heartbeat (`owrtremote.main.router_name`)
 и уточняется чтением UCI по SSH до подготовки установки. Например,
-`router_id=node-5`, `router_name=АНТОН ВПН` показываются как «АНТОН ВПН»
+`router_id=node-5`, `router_name=Тестовый узел 1` показываются как «Тестовый узел 1»
 и отдельно «ID: node-5». Если имя нигде не получено, выводится
 «Имя роутера не получено», без подмены ID. Переименование в Hub не меняет UCI.
 Неуспешное подключение, ошибка команды и отсутствие подтверждения различаются.
@@ -26,7 +26,7 @@ SSH-ключа и сетевые ошибки отображаются отде�
 не поступило вовремя: до проверки пароля и отправки обновления дело не дошло.
 По одной этой ошибке нельзя различить отказ обратного туннеля и SSH-сервера.
 Панель показывает понятное объяснение и сохраняет технический ответ.
-Надпись «Успешно — Советская 30» появляется только при полученном `rc=0`.
+Надпись «Успешно — Тестовый узел 2» появляется только при полученном `rc=0`.
 Код 0 подтверждает выполнение команды, а не проверку всех функций роутера.
 
 Установка запускается отдельным процессом с `setsid` на роутере, не в shell VPS.
@@ -122,13 +122,13 @@ storage. Из вывода удаляются пароль и строки с и
 ## Установка локальной версии на VPS из Windows PowerShell
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Users\k.zolotarev95\Documents\openwrt overlay\vps\deploy-router-updates.ps1" -Vps "root@193.233.82.38" -Action Install
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Users\k.zolotarev95\Documents\openwrt overlay\vps\deploy-router-updates.ps1" -Vps "root@192.0.2.4" -Action Install
 ```
 
 Откат Hub (уже установленные на роутеры версии не откатываются этой командой):
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Users\k.zolotarev95\Documents\openwrt overlay\vps\deploy-router-updates.ps1" -Vps "root@193.233.82.38" -Action Rollback
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Users\k.zolotarev95\Documents\openwrt overlay\vps\deploy-router-updates.ps1" -Vps "root@192.0.2.4" -Action Rollback
 ```
 
 Резервная копия: `/opt/owrt-remote/owrt-remote-hub.py.bak-before-router-reboot-all-v121`.

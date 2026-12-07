@@ -16,19 +16,19 @@ case "${1:-}" in
     *) printf '{"ok":false,"status":"failed","error":"Для установки используйте Fleet Updater в HUB."}\n'; exit 2 ;;
 esac
 reply() {
-    printf '{"ok":true,"status":"%s","installed_version":"Belt %s","version":"%s","remote_install":true,"message":"%s"}\n' \
+    printf '{"ok":true,"status":"%s","installed_version":"Router Orchestrator %s","version":"%s","remote_install":true,"message":"%s"}\n' \
         "$1" "$installed" "$2" "$3"
 }
 
 if [ ! -f "$key" ] || [ -L "$key" ]; then
-    reply idle '' 'Не установлен доверенный ключ Belt.'
+    reply idle '' 'Не установлен доверенный ключ Router Orchestrator.'
     exit 0
 fi
 # The public key is provisioned out of band and its persistent file must not
 # come from the network. A different key cannot advertise a release.
 pin="$(openssl pkey -pubin -in "$key" -outform DER | sha256sum | awk '{print $1}')"
-if [ "$pin" != 07ae393c94175269659562909b80c4a942ea29e207c948f6e15eeb8458bec506 ]; then
-    reply failed '' 'Отпечаток ключа Belt не совпадает.'
+if [ "$pin" != @RO_TRUST_SHA256@ ]; then
+    reply failed '' 'Отпечаток ключа Router Orchestrator не совпадает.'
     exit 0
 fi
 
@@ -78,11 +78,11 @@ if [ "$1" = check ] || [ "$cached" -eq 0 ]; then
     esac
 fi
 if ! verify "$cache"; then
-    reply idle '' 'Проверенный каталог Belt пока недоступен.'
+    reply idle '' 'Проверенный каталог Router Orchestrator пока недоступен.'
 elif [ "$available" -gt "$installed" ]; then
-    reply available "Belt $available ($available_tag)" 'Доступна подписанная сборка. Для установки используйте Fleet Updater в HUB.'
+    reply available "Router Orchestrator $available ($available_tag)" 'Доступна подписанная сборка. Для установки используйте Fleet Updater в HUB.'
 elif [ "$available" -eq "$installed" ]; then
-    reply current "Belt $available ($available_tag)" 'Установлена последняя проверенная сборка Belt.'
+    reply current "Router Orchestrator $available ($available_tag)" 'Установлена последняя проверенная сборка Router Orchestrator.'
 else
-    reply local_newer '' 'Установленная сборка новее доставленного каталога Belt.'
+    reply local_newer '' 'Установленная сборка новее доставленного каталога Router Orchestrator.'
 fi

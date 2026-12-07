@@ -22,7 +22,8 @@ import belt_token_bridge as bridge
 
 FX = Path("/lab")
 STATE = Path(os.environ["OWRT_REMOTE_STATE_DIR"])
-URL = "https://127.0.0.1:18446"
+HOST = os.environ.get("RO_LAB_HOST", "127.0.0.1")
+URL = f"https://{HOST}:18446"
 
 
 def load(name, file):
@@ -60,8 +61,7 @@ def main():
     if not migration:
         start_channels()
     test_pin = belt_release.fingerprint(STATE / "belt-agent-public-key.pem")
-    belt_mobile.KEY_FINGERPRINT = test_pin
-    fleet.verify = lambda *a, **k: belt_release.verify(*a, expected_key=test_pin, **k)
+    os.environ["RO_TRUST_SHA256"] = test_pin
     app = hub.App(STATE / "hub.db", "isolated-session", "", URL)
     app.belt_legacy_token = secrets.token_hex(32)
     with app.conn() as db:
@@ -69,7 +69,7 @@ def main():
             app.agent_token = bridge.initialize(db, STATE, app.belt_legacy_token)
         db.commit()
         hub.upsert_router(db, dict(id="lab", name="lab", entry_port=18080, ssh_entry_port=19080,
-                                   vps_host="127.0.0.1", admin_host="127.0.0.1", admin_port=18081,
+                                   vps_host=HOST, admin_host="127.0.0.1", admin_port=18081,
                                    ssh_host="127.0.0.1", ssh_port=19081, vps_transport="ws", vless_port=18446,
                                    transport_security="tls"))
         db.execute("update routers set heartbeat_requires_identity=1, vps_transport='ws', transport_security='tls',vless_port=18446 where id='lab'")

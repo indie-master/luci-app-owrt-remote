@@ -4817,8 +4817,11 @@ def heartbeat(conn, payload, *, commit=True):
     changed = conn.execute(
         """
         update routers set
+            custom_name = case when last_seen is null and heartbeat_requires_identity=1
+                and custom_name='' and name<>id then name else custom_name end,
             name = case
                 when nullif(custom_name, '') is not null then custom_name
+                when last_seen is null and heartbeat_requires_identity=1 and name<>id then name
                 else coalesce(nullif(?, ''), name)
             end,
             role = coalesce(nullif(?, ''), role),
@@ -5221,7 +5224,7 @@ def make_router_xray_config(row, *, legacy_profile=None):
         "remarks": f"OpenWrt Remote client for {row['id']}",
     }
     if legacy_profile:
-        config["remarks"] += " (preserved Belt profile)"
+        config["remarks"] += " (preserved Router Orchestrator profile)"
         if legacy_profile["vps_transport"] == "tcp":
             for outbound in config["outbounds"][:2]:
                 outbound["settings"].pop("finalRules")
@@ -5538,7 +5541,7 @@ def build_openwrt_config_payload(row, hub_url, vps_host_override="", public_url_
 
 def check_docker_router_export(row):
     if row_str_value(row, "vps_transport") in {"ws", "tcp"} and row_str_value(row, "transport_security") != "tls":
-        raise ValueError("This Belt router uses a preserved reverse profile. The v126 TLS export would change it.")
+        raise ValueError("This Router Orchestrator router uses a preserved reverse profile. The v126 TLS export would change it.")
 
 
 def build_openwrt_config_lines(payload, mode="manual"):
@@ -9834,7 +9837,7 @@ input,select{{min-width:0;border:1px solid var(--line);border-radius:8px;padding
     <select name="role"><option value="node">node</option><option value="main">main</option></select>
     <select name="group_id" id="routerGroupInput"><option value="">Без группы</option></select>
     <input name="entry_port" placeholder="18080" inputmode="numeric" required>
-    {f'<p>Профиль Belt · WSS/TLS · {html.escape(belt_public_url)}/owrt-ws/ · SNI {html.escape(vps_host_name(belt_public_url))}. Отдельная регистрация в Xray после создания карточки.</p>' if belt_public_url else ''}
+    {f'<p>Профиль Router Orchestrator · WSS/TLS · {html.escape(belt_public_url)}/owrt-ws/ · SNI {html.escape(vps_host_name(belt_public_url))}. Отдельная регистрация в Xray после создания карточки.</p>' if belt_public_url else ''}
     <input name="vps_host" placeholder="VPS IP/domain" value="{html.escape(vps_host_name(belt_public_url), quote=True)}" {'readonly' if belt_public_url else ''} required>
     <button class="primary" type="submit">Добавить</button>
   </form>
@@ -16484,7 +16487,7 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
     releaseNotice.hidden=!dockerFleet;audit.hidden=!dockerFleet;
     command.parentElement.querySelector('label[for=command]').hidden=dockerFleet;
     command.hidden=dockerFleet;command.nextElementSibling.hidden=dockerFleet;
-    releaseNotice.textContent=verifiedOffer?'Проверен каталог Belt '+verifiedOffer.sequence+' · upstream '+verifiedOffer.upstream_tag:'Подписанный каталог Belt недоступен.';
+    releaseNotice.textContent=verifiedOffer?'Проверен каталог Router Orchestrator '+verifiedOffer.sequence+' · upstream '+verifiedOffer.upstream_tag:'Подписанный каталог Router Orchestrator недоступен.';
     const groups=data.groups||[], signatureGroups=JSON.stringify(groups);
     if(signatureGroups!==groupSignature){
       groupSignature=signatureGroups;groupSelect.replaceChildren(new Option('Выбрать группу',''));
@@ -18817,7 +18820,11 @@ def router_update_name(row, reported_name=''):
         cached_name = json.loads(row.get('status_json') or '{}').get('name')
     except (ValueError, AttributeError):
         cached_name = ''
-    for value in (row.get('custom_name'), reported_name, cached_name):
+    stored = row.get('name')
+    if stored in (row.get('id'), 'Роутер ' + str(row.get('id'))):
+        stored = ''
+    # Before the first heartbeat the stored name was supplied by the Owner.
+    for value in (row.get('custom_name'), reported_name, cached_name, stored):
         name = re.sub(r'[\x00-\x1f\x7f]', ' ', str(value or '')).strip()[:200]
         if name:
             return name
@@ -19213,7 +19220,7 @@ class RouterUpdateManager:
         if DOCKER_RUNTIME and operation == 'update':
             from belt_fleet_update import COMMAND, offer
             if command != COMMAND:
-                raise RuntimeError("Разрешён только проверенный подписанный комплект Belt")
+                raise RuntimeError("Разрешён только проверенный подписанный комплект Router Orchestrator")
             command = offer(STATE_DIR, with_agent=True)
             if release_revision != command[0]["revision"]:
                 raise RuntimeError("Каталог изменился. Обновите список перед запуском.")
@@ -19375,7 +19382,7 @@ class RouterUpdateManager:
                     cancelled = self.cancel_event.is_set()
                     if operation == 'belt-update':
                         self.cancel_event.set()
-                        add_notification("belt-agent-update", "Очередь обновления Belt остановлена",
+                        add_notification("belt-agent-update", "Очередь обновления Router Orchestrator остановлена",
                                          self._safe(exc, password), "warning", data={"router_id": row["id"]})
                     self._set(index, state='cancelled' if cancelled else 'error',
                               message=('Остановлено до отправки команды ' + ('reboot' if operation == 'reboot' else 'установки'))
@@ -19397,7 +19404,7 @@ class RouterUpdateManager:
         if packages:
             idle = ('[ ! -e /etc/owrt-remote/belt-pending-stage ] && '
                     '[ ! -d /tmp/owrt-remote-panel-update/lock ] || '
-                    "{ echo 'Belt update or recovery is active'; exit 1; }\n")
+                    "{ echo 'Router Orchestrator update or recovery is active'; exit 1; }\n")
             output = self._ssh(row, identity_guard(row) + idle + script, password, belt=True, timeout=125)
         else:
             output = self._ssh(row, identity_guard(row) + script, password, belt=True)
@@ -19418,7 +19425,7 @@ class RouterUpdateManager:
             return
         values = dict(re.findall(r"(?m)^(\w+)=([ A-Za-z0-9._()/+-]{0,160})$", output))
         with self.app.conn() as conn:
-            token = self.app.belt_legacy_token and conn.execute(f"""
+            token = conn.execute(f"""
                 select 1 from {ROSTER}
                 where id=? and vless_uuid=? and legacy_allowed=0 and confirmed_at>0
                 """, (row["id"], row["vless_uuid"])).fetchone()
@@ -19437,7 +19444,7 @@ class RouterUpdateManager:
         if missing:
             blockers.append("Отсутствуют команды " + missing)
         if values.get("key") != "trusted":
-            blockers.append("Доверенный ключ Belt отсутствует или не совпадает")
+            blockers.append("Доверенный ключ Router Orchestrator отсутствует или не совпадает")
         if not token:
             blockers.append("Индивидуальный heartbeat не подтверждён")
         if flash is None:
@@ -19484,7 +19491,7 @@ class RouterUpdateManager:
         diagnostics = [f"{label} · {values.get(key) or 'нет данных'}" for label, key in fields.items()]
         if values.get("boot"):
             diagnostics.append("SHA256 Xray для загрузки · " + values["boot"])
-        diagnostics.extend(["SSH host key · проверен", "Ключ Belt · " + values.get("key", "нет данных"),
+        diagnostics.extend(["SSH host key · проверен", "Ключ Router Orchestrator · " + values.get("key", "нет данных"),
                             "Индивидуальный токен · " + ("подтверждён" if token else "не подтверждён")])
         self._set(index, state="error" if blockers else "success",
                   message=". ".join(blockers) if blockers else "Предварительная проверка пройдена",
@@ -19497,8 +19504,6 @@ class RouterUpdateManager:
         if not router_update_status(row)["online"]:
             self._set(index, state="skipped", message="Пропущен офлайн-роутер")
             return
-        if not self.app.belt_legacy_token:
-            raise RuntimeError("Требуется активная индивидуальная авторизация Belt")
         data, package = release
         expected = f"{data['sequence']} {data['revision']}"
         task = f"{job_id}-{index}"
@@ -19521,7 +19526,7 @@ class RouterUpdateManager:
                 expire(conn)
                 previous = conn.execute("select task from belt_agent_trials where router_id=?", (row["id"],)).fetchone()
                 if previous:
-                    raise RuntimeError("Выполняется локальная установка Belt")
+                    raise RuntimeError("Выполняется локальная установка Router Orchestrator")
             if not previous:
                 conn.execute("insert into belt_agent_trials values (?,?)", (row["id"], task))
 
@@ -19551,7 +19556,7 @@ class RouterUpdateManager:
                 transfer_reservation(previous["task"], task)
                 reserved = True
             if row_to_router(row)["status"].get("belt_agent_build") == expected:
-                self._set(index, state="skipped", message="Эта сборка Belt уже работает")
+                self._set(index, state="skipped", message="Эта сборка Router Orchestrator уже работает")
                 return
             if self._cancelled():
                 self._set(index, state="cancelled", message="Отменено до запуска установки")
@@ -19563,7 +19568,7 @@ class RouterUpdateManager:
                     raise RuntimeError("Устройство не подтвердило исходные контрольные суммы")
                 install = f"export BELT_EXPECTED_BASELINE={baseline[1]}; " + install
             self._set(index, state="running", output=self._safe(preflight, password),
-                      message=f"Пробный запуск сборки Belt {data['sequence']}")
+                      message=f"Пробный запуск сборки Router Orchestrator {data['sequence']}")
             started = now_ts()
             launched = True
             try:
@@ -19636,8 +19641,8 @@ class RouterUpdateManager:
                                 self.wake.clear()
                                 continue
                         launched = False
-                        self._set(index, state="success", message="Belt обновлён. После установки подтверждены heartbeat, LuCI и SSH.")
-                        add_notification("belt-agent-update", "Агент Belt обновлён",
+                        self._set(index, state="success", message="Router Orchestrator обновлён. После установки подтверждены heartbeat, LuCI и SSH.")
+                        add_notification("belt-agent-update", "Агент Router Orchestrator обновлён",
                                          data={"router_id": row["id"], "sequence": data["sequence"]})
                         return
                 self.wake.wait(self.POLL_SECONDS)
@@ -20448,7 +20453,7 @@ class HubUpdateManager:
                     candidate = {key: published[key] for key in ("sequence", "revision", "upstream_tag")}
             except (ImportError, OSError, ValueError, TypeError, subprocess.SubprocessError):
                 pass
-            notice = (f"Проверен релиз Belt {candidate['sequence']} ({candidate['upstream_tag']})."
+            notice = (f"Проверен релиз Router Orchestrator {candidate['sequence']} ({candidate['upstream_tag']})."
                       if candidate else "Совместимый Docker-кандидат не подтверждён.")
             return {"runtime": "docker", "current_version": HUB_LOADED_VERSION,
                     "current_release": HUB_LOADED_RELEASE, "current_revision": HUB_LOADED_REVISION,
@@ -20642,13 +20647,13 @@ class App:
                     row = get_active_router(conn, router_id)
                     if row is None:
                         return {"deleted": False, "warnings": []}
-                    if self.belt_legacy_token:
+                    if DOCKER_RUNTIME:
                         from belt_token_bridge import ROSTER
                         if conn.execute(f"select 1 from {ROSTER} where id=? and vless_uuid=?",
                                         (router_id, row["vless_uuid"])).fetchone():
-                            raise ValueError("У роутера уже есть запись авторизации Belt")
+                            raise ValueError("У роутера уже есть запись авторизации Router Orchestrator")
                     if row["last_seen"] or not row["heartbeat_requires_identity"]:
-                        raise ValueError("Роутер уже зарегистрирован; для удаления нужна отдельная операция Belt")
+                        raise ValueError("Роутер уже зарегистрирован; для удаления нужна отдельная операция Router Orchestrator")
                     if conn.execute("select 1 from router_logs where router_id=? and (length(content)>0 or last_sync>0)",
                                     (router_id,)).fetchone():
                         raise ValueError("Роутер уже присылал Global Logs")
@@ -22763,7 +22768,8 @@ byId('refresh').addEventListener('click',refresh);render();refresh();setInterval
                         conn.execute("begin immediate")
                         belt_mobile.expire(conn)
                         if action == "install-card":
-                            rid = belt_mobile.allocate_card(sys.modules[__name__], conn, payload.get("name"), self.app.public_url)
+                            rid = belt_mobile.allocate_card(sys.modules[__name__], conn, payload.get("name"),
+                                                           self.app.public_url, payload.get("id"), payload.get("request_id"))
                             conn.commit()
                             self.send_json(201, {"ok": True, "id": rid}, belt_mobile.NOSTORE)
                             return
@@ -22831,7 +22837,17 @@ byId('refresh').addEventListener('click',refresh);render();refresh();setInterval
         with self.app.conn() as conn:
             rows = [dict(row) for row in list_router_rows(conn)]
             groups = [{"id": group["id"], "name": group["name"]} for group in list_router_groups(conn)]
-        routers = [router_update_status(row) for row in rows]
+            routers = [router_update_status(row) for row in rows]
+            if DOCKER_RUNTIME:
+                from belt_mobile import confirmed_identity
+                pending = belt_pending_ids(conn)
+                for item, row in zip(routers, rows):
+                    if row["id"] in pending:
+                        item["install_modes"] = ["fresh"]
+                    else:
+                        item["install_modes"] = ["migration"]
+                        if confirmed_identity(conn, row):
+                            item["install_modes"].append("recovery")
         extra = {}
         if DOCKER_RUNTIME:
             from belt_fleet_update import offer
@@ -24152,7 +24168,7 @@ exit 127
 
     def router_endpoints_rewrite(self):
         if DOCKER_RUNTIME:
-            self.send_json(409, {"ok": False, "error": "Belt endpoints require the offline operator procedure"})
+            self.send_json(409, {"ok": False, "error": "Router Orchestrator endpoints require the offline operator procedure"})
             return
         try:
             payload = self.read_payload()
@@ -24713,7 +24729,7 @@ exit 127
             return
         if path == "/api/heartbeat":
             try:
-                bridge = bool(self.app.belt_legacy_token)
+                bridge = DOCKER_RUNTIME or bool(self.app.belt_legacy_token)
                 if bridge and (self.headers.get("Transfer-Encoding")
                                or not 0 < int(self.headers.get("Content-Length", "0")) <= 131072):
                     self.send_json(413, {"ok": False, "error": "invalid heartbeat length"})
@@ -25226,7 +25242,7 @@ exit 127
                     if DOCKER_RUNTIME:
                         origin = urllib.parse.urlsplit(self.app.public_url)
                         if origin.scheme != "https" or not origin.hostname:
-                            raise ValueError("Для новой карточки Belt необходим настроенный HTTPS URL")
+                            raise ValueError("Для новой карточки Router Orchestrator необходим настроенный HTTPS URL")
                         if not (1024 <= entry_port <= 65535 and 1024 <= ssh_entry_port <= 65535
                                 and entry_port != ssh_entry_port):
                             raise ValueError("Задайте два разных reverse-порта в диапазоне 1024–65535")
@@ -26146,6 +26162,12 @@ def cmd_serve(args):
         from belt_token_bridge import initialize_belt_upgrade
         with connect(args.db) as conn:
             legacy, master = initialize_belt_upgrade(conn, STATE_DIR)
+            if not legacy:
+                from belt_token_bridge import native_epoch, ensure_roster
+                master = agent_token()
+                conn.execute("begin immediate")
+                native_epoch(conn, master)
+                ensure_roster(conn)
     app = App(args.db, session_token(), master or agent_token(), args.public_url)
     app.belt_legacy_token = legacy
     health_host = args.host if args.host not in {'', '0.0.0.0', '::'} else ('::1' if args.host == '::' else '127.0.0.1')

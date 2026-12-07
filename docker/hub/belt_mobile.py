@@ -1,4 +1,4 @@
-"""One-device enrollment into the existing signed Belt installation transaction."""
+"""One-device enrollment into the existing signed Router Orchestrator installation transaction."""
 import base64
 import hashlib
 import io
@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives import serialization
 from belt_fleet_update import bundle_flash_kib, enrolled_ssh_ready, enrollment_keys, offer, reverse_ready
-from belt_release import KEY_FINGERPRINT
+from belt_release import trust_pin, release_key
 from belt_runtime import adapter, export_profile
 from belt_token_bridge import ROSTER, authorize
 
@@ -75,24 +75,25 @@ def member(raw, name):
         return archive.extractfile(item).read()
 
 
-def usign_key(state):
-    key = serialization.load_pem_public_key((state / "belt-agent-public-key.pem").read_bytes())
+def usign_key(state, sequence):
+    key = serialization.load_pem_public_key(release_key(state, sequence).read_bytes())
     der = key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
-    if sha(der) != KEY_FINGERPRINT:
+    expected = trust_pin(sequence)
+    if sha(der) != expected:
         raise ValueError("Отпечаток ключа отличается")
     raw = key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-    return b"Ed" + bytes.fromhex(KEY_FINGERPRINT[:16]), raw
+    return b"Ed" + bytes.fromhex(expected[:16]), raw
 
 
 def bootstrap(state):
-    _, raw = bundle(state)
-    prefix, key = usign_key(state)
+    data, raw = bundle(state)
+    prefix, key = usign_key(state, data["sequence"])
     signature = member(raw, "mobile.sh.sig")
     if len(signature) != 64:
         raise ValueError("Недопустимая подпись установщика")
     # Bind the reviewed key, detached signature and script to one constant-size
     # inventory. The phone pins these bytes before tar or shell sees them.
-    header = b"untrusted comment: Belt\n"
+    header = b"untrusted comment: Router Orchestrator\n"
     parts = {"k": header + base64.b64encode(prefix + key) + b"\n",
              "m": member(raw, "mobile.sh"),
              "m.sig": header + base64.b64encode(prefix + signature) + b"\n"}
@@ -124,16 +125,16 @@ def asset(handler, revision, name, state):
     if name == "bundle":
         body = raw
     elif name == "key":
-        usign_key(state)
-        body = (state / "belt-agent-public-key.pem").read_bytes()
+        usign_key(state, data["sequence"])
+        body = release_key(state, data["sequence"]).read_bytes()
     elif name == "m":
         body = member(raw, "mobile.sh")
     elif name == "sig":
-        prefix, _ = usign_key(state)
+        prefix, _ = usign_key(state, data["sequence"])
         sig = member(raw, "mobile.sh.sig")
         if len(sig) != 64:
             raise ValueError("Недопустимая подпись")
-        body = b"untrusted comment: Belt\n" + base64.b64encode(prefix + sig) + b"\n"
+        body = b"untrusted comment: Router Orchestrator\n" + base64.b64encode(prefix + sig) + b"\n"
     else:
         raise ValueError("Неизвестный компонент")
     handler.send_bytes(200, body, "application/octet-stream", NOSTORE)
@@ -169,6 +170,8 @@ def revoke(conn, record):
 
 
 def confirmed_identity(conn, row):
+    if not conn.execute("select 1 from sqlite_master where name=? and type='table'", (ROSTER,)).fetchone():
+        return False
     return conn.execute(f"select 1 from {ROSTER} where id=? and vless_uuid=? and confirmed_at>0 and legacy_allowed=0",
                         (row["id"], row["vless_uuid"])).fetchone()
 
@@ -184,7 +187,7 @@ def issue(conn, row, mode, release):
     if mode not in {"migration", "fresh", "recovery"}:
         raise ValueError("Неизвестный режим")
     if mode == "recovery" and (release["sequence"] < 5 or not confirmed_identity(conn, row)):
-        raise ValueError("Восстановление требует Belt 5 и исторически подтверждённого индивидуального токена")
+        raise ValueError("Восстановление требует Router Orchestrator 5 и исторически подтверждённого индивидуального токена")
     prior = conn.execute("select * from belt_mobile_enroll where router=?", (row["id"],)).fetchone()
     if prior:
         if prior["session"] and prior["phase"] not in {"complete", "failed", "cancelled"}:
@@ -307,12 +310,33 @@ def process(handler, hub, action, payload, conn, *, witness=None):
     raise ValueError("Неизвестное действие")
 
 
-def allocate_card(hub, conn, name, url):
+def allocate_card(hub, conn, name, url, router_id=None, request_id=None):
     """Allocate within the same SQLite write transaction as upstream upsert."""
     import socket
     name = str(name or "").strip()
     if not name or len(name) > 80 or any(ord(char) < 32 for char in name):
         raise ValueError("Введите имя роутера длиной до 80 символов")
+    if router_id is None:
+        router_id = "node-" + sha(name.encode())[:12]
+    if not isinstance(router_id, str) or not re.fullmatch(r"[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?", router_id):
+        raise ValueError("ID должен содержать 1–64 строчные латинские буквы, цифры, дефис или подчёркивание")
+    if hub.is_vps_terminal_id(router_id):
+        raise ValueError("ID зарезервирован для терминала")
+    if request_id is None:
+        request_id = sha(("legacy:" + router_id + ":" + name).encode())[:32]
+    if not isinstance(request_id, str) or not re.fullmatch(r"[a-f0-9]{32}", request_id):
+        raise ValueError("Некорректный номер запроса")
+    conn.execute("create table if not exists router_install_requests "
+                 "(request_id text primary key, router_id text not null, name text not null, instance text not null)")
+    prior = conn.execute("select router_id,name,instance from router_install_requests where request_id=?",
+                         (request_id,)).fetchone()
+    current = hub.get_active_router(conn, router_id)
+    if prior:
+        if current and tuple(prior) == (router_id, name, current["vless_uuid"]):
+            return router_id
+        raise ValueError("Этот запрос уже использован для другой или удалённой карточки")
+    if current:
+        raise ValueError("Этот ID уже занят")
     parsed = urlsplit(origin(url))
     config = adapter("xray.current")["config"]
     used = {port for row in conn.execute("select entry_port,ssh_entry_port from routers") for port in row}
@@ -330,12 +354,12 @@ def allocate_card(hub, conn, name, url):
                 ssh.bind(("127.0.0.1", port + 1000))
         except OSError:
             continue
-        router_id = "node-" + secrets.token_hex(6)
-        if hub.get_router(conn, router_id) is not None:
-            continue
         hub.upsert_router(conn, dict(id=router_id, name=name, entry_port=port, ssh_entry_port=port + 1000,
                                     vps_host=parsed.hostname, vless_port=parsed.port or 443), commit=False)
-        conn.execute("update routers set vps_transport='ws',transport_security='tls' where id=?", (router_id,))
+        conn.execute("update routers set vps_transport='ws',transport_security='tls',custom_name=? where id=?",
+                     (name, router_id))
+        conn.execute("insert into router_install_requests select ?,id,?,vless_uuid from routers where id=?",
+                     (request_id, name, router_id))
         return router_id
     raise ValueError("Нет свободной пары reverse-портов")
 
@@ -349,7 +373,7 @@ def admission(hub, conn, row, mode, state, url):
         raise ValueError("Для роутера уже выполняется операция")
     release, _ = bundle(state)
     if release["sequence"] < 5:
-        raise ValueError("Мастеру требуется подписанный каталог Belt 5 или новее")
+        raise ValueError("Мастеру требуется подписанный каталог Router Orchestrator 5 или новее")
     if mode == "recovery" and not confirmed_identity(conn, row):
         raise ValueError("Устройство ещё не подтвердило индивидуальный токен")
     profile = export_profile(adapter("xray.current")["config"], row, url)

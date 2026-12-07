@@ -1,4 +1,4 @@
-"""Compatibility with the existing Belt host adapter and reverse configuration."""
+"""Compatibility with the existing Router Orchestrator host adapter and reverse configuration."""
 import json
 import os
 from pathlib import Path
@@ -11,7 +11,7 @@ def adapter(operation, **arguments):
     if operation not in {"health", "xray.status", "xray.current", "xray.restart", "xray.preview", "xray.apply"}:
         raise ValueError("Unsupported host operation")
     if os.environ.get("OWRT_REMOTE_XRAY_CONTROL_BACKEND") != "host_adapter":
-        raise RuntimeError("The Belt Host Adapter is required for server Xray operations")
+        raise RuntimeError("The Router Orchestrator Host Adapter is required for server Xray operations")
     endpoint = os.environ.get("OWRT_REMOTE_HOST_ADAPTER_SOCKET", "/run/router-orchestrator/control.sock")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
         channel.settimeout(90)
@@ -204,7 +204,7 @@ def export_profile(config, row, public_url):
                 or (origin.port or 443) != port or status["ws_path"] != "/owrt-ws/"
                 or status["listener_security"] != "none"
                 or status["listener_host"] != "127.0.0.1" or status["listener_port"] != 18444):
-            raise ValueError("Публичный WSS не соответствует профилю Belt /owrt-ws/")
+            raise ValueError("Публичный WSS не соответствует профилю Router Orchestrator /owrt-ws/")
         sni, path = origin.hostname, status["ws_path"]
         stream = {"network": "ws", "security": "tls",
                   "tlsSettings": {"serverName": sni, "allowInsecure": False, "alpn": ["http/1.1"]},
@@ -224,7 +224,7 @@ def prepare_wss_registration(config, row, public_url):
     if (origin.scheme != "https" or not origin.hostname or origin.username or origin.password
             or row["vps_host"] != origin.hostname or row["vless_port"] != (origin.port or 443)
             or row["vps_transport"] != "ws" or row["transport_security"] != "tls"):
-        raise ValueError("Карточка не соответствует публичному WSS Belt")
+        raise ValueError("Карточка не соответствует публичному WSS Router Orchestrator")
     verify_unassigned_reverse(config, row)
     candidate = deepcopy(config)
     wss, = [item for item in candidate["inbounds"] if item.get("tag") == INGRESS_TAGS["ws"]]
@@ -232,7 +232,7 @@ def prepare_wss_registration(config, row, public_url):
     if (wss.get("protocol"), wss.get("listen"), wss.get("port"), stream.get("network"),
         stream.get("security", "none"), stream.get("wsSettings", {}).get("path")) != (
             "vless", "127.0.0.1", 18444, "ws", "none", "/owrt-ws/"):
-        raise ValueError("Xray не подтвердил действующий listener WSS Belt")
+        raise ValueError("Xray не подтвердил действующий listener WSS Router Orchestrator")
     router_id = row["id"]
     for prefix, suffix, uuid, port, host, target in (
         ("entry", "", row["vless_uuid"], row["entry_port"], row["admin_host"], row["admin_port"]),

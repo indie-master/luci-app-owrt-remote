@@ -179,7 +179,13 @@ class Enrollment(unittest.TestCase):
                 "belt_mobile.bundle", return_value=(self.release, b"verified")):
             with hub.connect(Path(work) / "wizard.db") as db, patch.object(hub, "DOCKER_RUNTIME", True):
                 hub.init_db(db)
-                first, second = [mobile.allocate_card(hub, db, "Роутер", "https://hub.invalid") for _ in range(2)]
+                url = "https://hub.example.net"
+                first, second = [mobile.allocate_card(hub, db, "Роутер", url, "node-" + n, n * 32) for n in ("1", "2")]
+                self.assertEqual(first, mobile.allocate_card(hub, db, "Роутер", url, first, "1" * 32))
+                with self.assertRaisesRegex(ValueError, "занят"):
+                    mobile.allocate_card(hub, db, "Роутер", url, first, "3" * 32)
+                with self.assertRaises(ValueError):
+                    mobile.allocate_card(hub, db, "Роутер", url, "../node", "4" * 32)
                 self.assertNotEqual(first, second)
                 cards = [hub.get_active_router(db, i) for i in (first, second)]
                 self.assertEqual(len({r[k] for r in cards for k in ("vless_uuid", "ssh_vless_uuid")}), 4)
@@ -195,6 +201,31 @@ class Enrollment(unittest.TestCase):
                 db.execute("insert into belt_agent_trials values(?,?)", (first, "fleet"))
                 with self.assertRaisesRegex(ValueError, "операция"):
                     mobile.admission(hub, db, row, "fresh", Path(work), "https://hub.invalid")
+
+    def test_owner_name_survives_heartbeat_restart_delete_and_recreate(self):
+        from tests.test_router_updates import hub
+        with tempfile.TemporaryDirectory() as work, patch("belt_mobile.adapter", return_value={"config":{"inbounds":[]}}), patch.object(hub, "DOCKER_RUNTIME", True):
+            path = Path(work) / "wizard.db"
+            with hub.connect(path) as db:
+                hub.init_db(db)
+                args = (hub, db, "Первый этаж", "https://hub.example.net", "floor-1")
+                rid = mobile.allocate_card(*args, "a"*32)
+                row = hub.get_active_router(db, rid)
+                self.assertEqual(hub.router_update_name(dict(row)), "Первый этаж")
+                hub.heartbeat(db, {"id":rid, "name":"device", "agent_identity":hub.router_agent_identity(row)})
+            with hub.connect(path) as db:
+                row = hub.get_active_router(db, rid)
+                self.assertEqual(hub.router_update_name(dict(row)), "Первый этаж")
+                pending = mobile.allocate_card(hub, db, "Запасной", "https://hub.example.net", "spare", "b"*32)
+                former = hub.get_active_router(db, pending)["vless_uuid"]
+                hub.rename_router(db, pending, "Новое имя")
+                self.assertEqual(hub.router_update_name(dict(hub.get_active_router(db, pending))), "Новое имя")
+                hub.delete_router(db, pending)
+                args = (hub, db, "Запасной", "https://hub.example.net", pending)
+                with self.assertRaises(ValueError):
+                    mobile.allocate_card(*args, "b"*32)
+                self.assertEqual(mobile.allocate_card(*args, "c"*32), pending)
+                self.assertNotEqual(former, hub.get_active_router(db, pending)["vless_uuid"])
 
     @unittest.skipUnless(os.environ.get("BELT_TEST_USIGN"), "needs the OpenWrt usign binary")
     def test_owner_command_checks_real_usign_before_execution(self):
@@ -213,7 +244,7 @@ class Enrollment(unittest.TestCase):
             with tarfile.open(fileobj=raw, mode="w:gz") as tar:
                 for file in (script, sig):
                     tar.add(file, arcname=file.name)
-            with patch.object(mobile, "KEY_FINGERPRINT", hashlib.sha256(der).hexdigest()), patch.object(
+            with patch.dict(os.environ, RO_TRUST_SHA256=hashlib.sha256(der).hexdigest()), patch.object(
                     mobile, "bundle", return_value=(self.release, raw.getvalue())):
                 command = mobile.command(root, self.handler.app.public_url)
                 (root / "bootstrap").write_bytes(mobile.bootstrap(root))

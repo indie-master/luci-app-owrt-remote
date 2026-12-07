@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -44,7 +45,7 @@ def fetch(sequence, key, output, previous=None):
         print(json.dumps({"revision": data["revision"], "sequence": sequence, "directory": str(output)}))
 
 
-def discover(state, key):
+def discover(state, key, local=None):
     """Run on the HUB host with read-only GitHub credentials and state ownership."""
     cache = state / "belt-release-cache"
     cache.mkdir(mode=0o700, exist_ok=True)
@@ -53,15 +54,20 @@ def discover(state, key):
     pointer = state / "belt-release-current"
     with (cache / ".refresh.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        releases = json.loads(subprocess.check_output(
-            ["gh", "release", "list", "--repo", FORK, "--limit", "100", "--json", "tagName,isDraft,isPrerelease"], timeout=45))
-        sequences = [int(item["tagName"][5:]) for item in releases
-                     if not item["isDraft"] and not item["isPrerelease"]
-                     and re.fullmatch(r"belt-[1-9][0-9]{0,8}", item["tagName"])]
-        if not sequences:
-            print("No published stable Belt catalogue")
-            return
-        sequence = max(sequences)
+        if local:
+            source = verify((local/"belt-release.json").read_bytes(),
+                            (local/"belt-release.json.sig").read_bytes(),key)
+            sequence = source["sequence"]
+        else:
+            releases = json.loads(subprocess.check_output(
+                ["gh", "release", "list", "--repo", FORK, "--limit", "100", "--json", "tagName,isDraft,isPrerelease"], timeout=45))
+            sequences = [int(item["tagName"][5:]) for item in releases
+                         if not item["isDraft"] and not item["isPrerelease"]
+                         and re.fullmatch(r"belt-[1-9][0-9]{0,8}", item["tagName"])]
+            if not sequences:
+                print("No published stable Belt catalogue")
+                return
+            sequence = max(sequences)
         previous = state / "belt-release"
         if pointer.exists():
             active = pointer.read_text().strip()
@@ -77,8 +83,32 @@ def discover(state, key):
         if sequence < minimum:
             raise ValueError("GitHub catalogue predates the current verified release")
         target = cache / f"belt-{sequence}"
+        marker = state / "belt-hub-release.json"
+        if marker.exists():
+            record = json.loads(marker.read_text())
+            if (sequence < record["sequence"] or (local and sequence == record["sequence"]
+                    and hashlib.sha256((local/"belt-release.json").read_bytes()).hexdigest() != record["sha256"])):
+                raise ValueError("Catalogue conflicts with installed high-water mark")
+        if local and target.exists() and (local/"belt-release.json").read_bytes() != (target/"belt-release.json").read_bytes():
+            raise ValueError("Sequence already used for a different catalogue")
         if not target.exists():
-            fetch(sequence, key, target, previous if minimum else None)
+            if local:
+                with tempfile.TemporaryDirectory(dir=cache) as temp:
+                    staged = Path(temp)/"release"
+                    staged.mkdir(mode=0o700)
+                    for name in ("belt-release.json","belt-release.json.sig",*ASSETS):
+                        if (local/name).is_symlink() or not (local/name).is_file():
+                            raise ValueError("Invalid local signed release file")
+                        shutil.copyfile(local/name,staged/name)
+                    scoped=verify((staged/"belt-release.json").read_bytes(),(staged/"belt-release.json.sig").read_bytes(),
+                                  key,minimum=minimum,previous_digest=old_digest)
+                    if scoped != source:
+                        raise ValueError("Local catalogue changed during staging")
+                    for name in ASSETS:
+                        verify_asset(scoped,staged/name)
+                    staged.rename(target)
+            else:
+                fetch(sequence, key, target, previous if minimum else None)
         data = verify((target / "belt-release.json").read_bytes(), (target / "belt-release.json.sig").read_bytes(),
                       key, minimum=minimum, previous_digest=old_digest)
         if data["sequence"] != sequence:
@@ -99,6 +129,7 @@ if __name__ == "__main__":
     mode = cli.add_mutually_exclusive_group(required=True)
     mode.add_argument("--sequence", type=int)
     mode.add_argument("--discover", type=Path, metavar="HUB_STATE")
+    cli.add_argument("--local",type=Path,help="Activate a locally delivered signed set with --discover")
     cli.add_argument("--public-key", required=True, type=Path)
     cli.add_argument("--output", type=Path)
     cli.add_argument("--previous", type=Path)
@@ -106,8 +137,8 @@ if __name__ == "__main__":
     if args.discover:
         if args.output or args.previous:
             cli.error("--discover manages its own output and previous catalogue")
-        discover(args.discover, args.public_key)
-    elif not args.output:
+        discover(args.discover, args.public_key, args.local)
+    elif args.local or not args.output:
         cli.error("--sequence requires --output")
     else:
         fetch(args.sequence, args.public_key, args.output, args.previous)

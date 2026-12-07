@@ -39,6 +39,42 @@ REV_LABEL = "org.opencontainers.image.revision"
 NO_PROXY = build_opener(ProxyHandler({}))
 
 
+COMPOSE_TARGET = None
+
+
+def load_installation(path):
+    """Privileged settings are accepted only from an explicitly selected root-owned file."""
+    global ROOT, HUB, PEERS, XCONFIG, ADAPTER, ADAPTER_UNIT, COMPOSE_TARGET
+    if not path.is_absolute() or path!=path.resolve():
+        raise Stop("Use an absolute installation configuration without symlinks")
+    for parent in path.parents:
+        info=parent.stat()
+        if info.st_uid!=0 or info.st_mode & 0o022:
+            raise Stop("Untrusted installation configuration directory")
+    with os.fdopen(os.open(path, os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)) as stream:
+        info=os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_mode & 0o022 or info.st_size>16384:
+            raise Stop("Untrusted installation configuration file")
+        cfg=json.load(stream)
+    keys={"root","hub","xray","nginx","xray_config","adapter_socket","adapter_unit"}
+    if cfg.keys()-{"compose_target"}!=keys:
+        raise Stop("Unexpected installation settings")
+    for key in ("hub","xray","nginx","adapter_unit"):
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}",cfg[key]):
+            raise Stop("Invalid service name")
+    paths=[Path(cfg[key]) for key in ("root","xray_config","adapter_socket")]
+    if not all(p.is_absolute() and ".." not in p.parts for p in paths):
+        raise Stop("Invalid installation path")
+    ROOT,XCONFIG,ADAPTER=paths
+    HUB,PEERS,ADAPTER_UNIT=cfg["hub"],(cfg["xray"],cfg["nginx"]),cfg["adapter_unit"]
+    if len(set((HUB,*PEERS)))!=3:
+        raise Stop("Service names must be distinct")
+    COMPOSE_TARGET=Path(cfg["compose_target"]) if cfg.get("compose_target") else None
+    if COMPOSE_TARGET and (not COMPOSE_TARGET.is_absolute() or ROOT not in COMPOSE_TARGET.parents
+                           or ".." in COMPOSE_TARGET.parts):
+        raise Stop("Compose target must belong to this installation")
+
+
 class Stop(RuntimeError):
     pass
 
@@ -103,7 +139,7 @@ def compose_snapshot():
         destination = os.readlink(entry)
         target = entry.parent / destination
         # This is the live entry point installed by Belt's deploy/apply_belt.py.
-        require(target == ROOT / "src/deploy/docker-compose.yml",
+        require(target == (COMPOSE_TARGET or ROOT / "src/deploy/docker-compose.yml"),
                 "Belt Compose symlink must point to the installed src/deploy/docker-compose.yml")
         link = {"destination": destination, "entry": file_identity(info), "target": str(target)}
     for directory in reversed(target.parents):
@@ -175,16 +211,24 @@ def db_snapshot(state):
         epoch = None
         grants = {}
         meta, migration = "belt_agent_token_migration_meta", "belt_agent_token_migration"
-        require((meta in tables) == (migration in tables), "Incomplete Belt credential epoch")
+        native = "ro_individual_epoch" in tables
+        require(not (native and meta in tables), "Ambiguous credential epoch")
+        require((meta in tables or native) == (migration in tables), "Incomplete Belt credential epoch")
         if meta in tables:
             epochs = db.execute(f"select singleton, master_hash, legacy_hash from {meta}").fetchall()
             require(len(epochs) == 1 and epochs[0][0] == 1
                     and all(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) for value in epochs[0][1:])
                     and epochs[0][1] != epochs[0][2], "Invalid Belt credential epoch")
             epoch = list(epochs[0][1:])
+        if native:
+            records = db.execute("select singleton,master_hash from ro_individual_epoch").fetchall()
+            require(len(records)==1 and records[0][0]==1 and re.fullmatch(r"[a-f0-9]{64}",records[0][1]),
+                    "Invalid individual credential epoch")
+            epoch = [records[0][1], "individual"]
+        if epoch is not None:
             for name, identity, legacy, confirmed in db.execute(
                     f"select id, vless_uuid, legacy_allowed, confirmed_at from {migration}"):
-                require(type(legacy) is int and type(confirmed) is int
+                require((not native or legacy==0) and type(legacy) is int and type(confirmed) is int
                         and ((legacy == 1 and confirmed == 0) or (legacy == 0 and confirmed > 0)),
                         f"Invalid Belt credential state for {name}")
                 require((name, identity) not in grants, "Duplicate Belt credential grant")
@@ -444,8 +488,7 @@ def upgrade(args):
     require(current["State"]["Running"], "Expected a running Belt HUB")
     port, state, variables = port_and_mount(current)
     baseline = invariants()
-    require(bool(variables.get("OWRT_REMOTE_AGENT_TOKEN")) or (state / "agent.token").is_file(),
-            "Original Belt credential is unavailable")
+
     origin = variables["OWRT_REMOTE_PUBLIC_URL"]
     previous = image(current["Image"])
     legacy = current["Config"]["Image"] == OLD_TAG
@@ -456,8 +499,11 @@ def upgrade(args):
             "Running Belt HUB does not identify a reviewed Docker build")
     wait_health(port, current["Image"], previous_source, origin)
     roster = db_snapshot(state)
+    native = bool(roster["epoch"] and roster["epoch"][1] == "individual")
+    require(native or bool(variables.get("OWRT_REMOTE_AGENT_TOKEN")) or (state / "agent.token").is_file(),
+            "Original credential is unavailable")
     if not legacy:
-        require((state / "agent.token").is_file() and not variables.get("OWRT_REMOTE_AGENT_TOKEN"),
+        require((roster["epoch"] and roster["epoch"][1] == "individual" or (state / "agent.token").is_file()) and not variables.get("OWRT_REMOTE_AGENT_TOKEN"),
                 "The isolated upgrade rehearsal requires the original Belt agent.token file")
         verify_roster(state, roster)
     recovery = image(args.bridge_image, BRIDGE_REV, BRIDGE_SOURCE) if legacy else previous
@@ -559,7 +605,10 @@ def main():
     parser.add_argument("--bridge-image", default=BRIDGE_TAG)
     parser.add_argument("--accept-read-only-logs", action="store_true")
     parser.add_argument("--rollback", type=Path, metavar="CHECKPOINT")
+    parser.add_argument("--installation",type=Path,help="Owner-reviewed installation JSON")
     args = parser.parse_args()
+    if args.installation:
+        load_installation(args.installation)
     require(os.geteuid() == 0, "Run this command as root on the approved Belt host")
     os.umask(0o077)
     for key in ("RO_HUB_IMAGE", "COMPOSE_FILE", "COMPOSE_PROJECT_NAME", "COMPOSE_ENV_FILES", "COMPOSE_PROFILES"):

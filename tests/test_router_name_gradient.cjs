@@ -11,7 +11,7 @@ from pathlib import Path
 with tempfile.TemporaryDirectory() as state:
  os.environ['OWRT_REMOTE_STATE_DIR']=state
  spec=importlib.util.spec_from_file_location('gradient_hub','vps/owrt-remote-hub.py');h=importlib.util.module_from_spec(spec);sys.modules[spec.name]=h;spec.loader.exec_module(h)
- routers=[{'id':id,'name':name,'online':id!='node-3','group_id':'','permissions':{'owner':True,'manage':True,'admin':True,'ssh':True},'status':{'model':'Cudy WBR3000UAX v1','xray':'running','temperature':'43.8','memory':'100 MB free / 200 MB'},'tachyon':{'installed':False}} for id,name in [('main','Основа'),('node-2','Советская 30'),('node-3','Очень длинное имя <Дом> & сеть node-3')]]
+ routers=[{'id':id,'name':name,'online':id!='node-3','group_id':'','permissions':{'owner':True,'manage':True,'admin':True,'ssh':True},'status':{'model':'Cudy WBR3000UAX v1','xray':'running','temperature':'43.8','memory':'100 MB free / 200 MB'},'tachyon':{'installed':False}} for id,name in [('main','Основа'),('node-2','Тестовый узел 2'),('node-3','Очень длинное имя <Дом> & сеть node-3')]]
  Path('.test-output/router-name-gradient/hub.html').write_text(h.dashboard_html(routers,'owner',auth_bootstrap={'username':'owner','is_owner':True}),encoding='utf-8')
 `],{cwd:root,env:{...process.env,PYTHONIOENCODING:'utf-8'}});
 const html=fs.readFileSync(path.join(out,'hub.html'),'utf8');

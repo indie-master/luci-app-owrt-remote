@@ -11,7 +11,7 @@ with tempfile.TemporaryDirectory() as state:
  spec=importlib.util.spec_from_file_location('photo_browser_hub','vps/owrt-remote-hub.py')
  hub=importlib.util.module_from_spec(spec);sys.modules[spec.name]=hub;spec.loader.exec_module(hub)
  names=['Cudy WBR3000UAX v1 (OpenWrt U-Boot layout)','Xiaomi Mi Router AX3000T (OpenWrt U-Boot layout)','Netis N6 v2','ASUS TUF-AX4200Q','Xiaomi Redmi Router AX6S','Netcore N60 Pro','Friendly NanoPi R3S','QEMU Standard PC (1440FX + PIX, 1996)','Routerich AX3000 v3.0','unsupported model','']
- routers=[dict(id='node-'+str(i+1),name='Основа' if i==0 else 'Советская 30' if i==1 else 'Роутер '+str(i+1),online=i==0,group_id='',last_seen_iso='2026-11-26T00:00:00Z',permissions={'manage':True,'admin':True,'ssh':True,'owner':True},status={'model':model,'xray':'running','memory':'24000 / 48000 kB','temperature':'43.8 C'},ssh_entry_port=19001+i) for i,model in enumerate(names)]
+ routers=[dict(id='node-'+str(i+1),name='Основа' if i==0 else 'Тестовый узел 2' if i==1 else 'Роутер '+str(i+1),online=i==0,group_id='',last_seen_iso='2026-11-26T00:00:00Z',permissions={'manage':True,'admin':True,'ssh':True,'owner':True},status={'model':model,'xray':'running','memory':'24000 / 48000 kB','temperature':'43.8 C'},ssh_entry_port=19001+i) for i,model in enumerate(names)]
  auth={'username':'owner','is_owner':True,'can_add_router':True}
  resources={'ok':True,'cpu':{'percent':1,'cores':1},'memory':{'percent':29.9},'disk':{'percent':40}}
  with mock.patch.object(hub,'web_push_backend_status',return_value={'ready':False}):page=hub.dashboard_html(routers,'owner',auth_bootstrap=auth,vps_resources=resources)
@@ -92,7 +92,7 @@ const photoChecks=JSON.parse(fs.readFileSync('vps/router-model-photos/catalog.js
    }else assert.equal(await card.locator('img.hubRouterPhotoImage').count(),0);
   }
   assert.equal(await page.locator('.card[data-router-id="node-1"] .name').textContent(),'Основа');
-  assert.equal(await page.locator('.hubNetworkBranch[data-router-id="node-2"] .hubNetworkBranchName').textContent(),'Советская 30');
+  assert.equal(await page.locator('.hubNetworkBranch[data-router-id="node-2"] .hubNetworkBranchName').textContent(),'Тестовый узел 2');
   await page.evaluate(()=>{window.photoBeforeRefresh=document.querySelector('.card[data-router-id="node-1"] .hubRouterPhotoImage');renderRouterView();});
   assert(await page.locator('.card[data-router-id="node-1"] .hubRouterPhotoImage').evaluate(el=>el===window.photoBeforeRefresh&&el.complete&&el.naturalWidth>0),'refresh retains the already decoded image element');
   for(let update=0;update<6;update++){

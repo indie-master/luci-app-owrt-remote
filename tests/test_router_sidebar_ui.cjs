@@ -13,7 +13,7 @@ const shell = process.env.OWRT_TEST_SH || (process.platform === 'win32'
 const source = fs.readFileSync(path.join(root,'files/www/cgi-bin/owrt-remote'),'utf8').split('\nread_request\n')[0];
 const runtime = fs.readFileSync(path.join(root,'files/www/luci-static/resources/owrt_remote_effects.js'),'utf8');
 assert(source.includes('render_page()') && !source.includes('\nread_request\n'));
-const routerName = 'Советская 30 <Дом> & Офис';
+const routerName = 'Тестовый узел 2 <Дом> & Офис';
 const draft = "uci set owrtremote.main.router_name='Дом & Офис'\n# <script>window.draftExecuted=true</script>\nowrt-remote heartbeat";
 
 function renderPage(showDraft) {
@@ -23,7 +23,7 @@ web_key() { printf '%s' fixture-key; }
 uci_get() {
   case "$1" in
     router_id) printf '%s' node-12 ;;
-    router_name) printf '%s' 'Советская 30 <Дом> & Офис' ;;
+    router_name) printf '%s' 'Тестовый узел 2 <Дом> & Офис' ;;
     hub_url) printf '%s' 'https://hub.example.test' ;;
     enabled|wan_direct) printf '%s' 1 ;;
     wan_interface) printf '%s' 'wan wwan' ;;

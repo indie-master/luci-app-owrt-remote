@@ -17,12 +17,12 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "docker/hub"))
-from belt_release import ASSETS, COMPATIBILITY, FORK, KEY_FINGERPRINT, file_info, fingerprint, parse, verify
+from belt_release import ASSETS, COMPATIBILITY, FORK, trust_pin, file_info, fingerprint, parse, verify
 
 spec = importlib.util.spec_from_file_location("builder", ROOT / "scripts/prepare-belt-v126-agent.py")
 builder = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(builder)
-JOBS = {"operator-python310", "rehearsal", "hub-arm64", "openwrt-cold-boot", "installer-safari"} | {
+JOBS = {"privacy-and-secret-scan", "operator-python310", "rehearsal", "hub-arm64", "openwrt-cold-boot", "installer-safari"} | {
     f"host-{version}-{arch}" for version in ("20.04", "22.04", "24.04", "26.04") for arch in ("amd64", "arm64")
 }
 
@@ -126,7 +126,7 @@ def reviewed_run(run, revision):
 
 def download_candidate(run, revision, root, allowed, local_zip=None, artifact_id=None):
     listing = github(f"runs/{run}/artifacts?per_page=100")
-    entry, = [item for item in listing["artifacts"] if item["name"] == f"belt-candidate-{revision}"]
+    entry, = [item for item in listing["artifacts"] if item["name"] == f"router-orchestrator-candidate-{revision}"]
     limit = ASSETS["belt-hub.tar.gz"] + 40 * 1024**2
     expected_size = entry["size_in_bytes"]
     if (entry["expired"] or type(entry["id"]) is not int or entry["id"] < 1
@@ -243,6 +243,31 @@ def verify_archive_contents(run, revision, root, local_zip=None, artifact_id=Non
     return artifact, data
 
 
+def bind_signing_key(agent, pin):
+    """Specialise verified CI bytes only. Each change is covered by a new manifest digest."""
+    if not re.fullmatch(r"[a-f0-9]{64}",pin):
+        raise ValueError("Invalid signing key pin")
+    marker=b"@RO_TRUST_SHA256@"
+    paths=("files/usr/lib/owrt-remote/panel-update.sh","install.sh","mobile.sh","recovery.sh")
+    for name in paths:
+        path=agent/name
+        raw=path.read_bytes()
+        if raw.count(marker)!=1:
+            raise ValueError("Unexpected installation trust template")
+        path.write_bytes(raw.replace(marker,pin.encode()))
+    for name,base in (("router-update.manifest",agent/"files"),("local.manifest",agent)):
+        manifest=agent/name
+        output=[]
+        for line in manifest.read_bytes().splitlines(keepends=True):
+            if re.match(rb"^[0-9a-f]{64} ",line):
+                relative=line.split()[-1].decode()
+                if Path(relative).is_absolute() or ".." in Path(relative).parts:
+                    raise ValueError("Invalid signed inventory path")
+                line=hashlib.sha256((base/relative).read_bytes()).hexdigest().encode()+line[64:]
+            output.append(line)
+        manifest.write_bytes(b"".join(output))
+
+
 def sign_candidate(run, revision, key, destination, local_zip=None, artifact_id=None):
     with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
         root = Path(temp)
@@ -250,19 +275,24 @@ def sign_candidate(run, revision, key, destination, local_zip=None, artifact_id=
         hub = artifact / "belt-hub.tar.gz"
         public = root / "public.pem"
         subprocess.run(["openssl", "pkey", "-in", str(key), "-pubout", "-out", str(public)], check=True)
-        if fingerprint(public) != KEY_FINGERPRINT:
+        pin = trust_pin(data["sequence"])
+        if fingerprint(public) != pin:
             raise ValueError("Signing key differs from the enrolled Belt key")
         output = root / "release"
         output.mkdir()
+        # Only the reviewed templates are specialised on the offline signer.
+        # The two manifests include digests of the specialised files.
+        agent = artifact / "agent"
+        bind_signing_key(agent,pin)
         manifests = ["local.manifest", "router-update.manifest"]
         if data["sequence"] >= 4:
             manifests.append("mobile.sh")
         for name in manifests:
-            builder.sign(key, artifact / "agent" / name)
+            builder.sign(key, agent / name)
             subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", public, "-rawin",
-                            "-in", artifact / "agent" / name,
-                            "-sigfile", artifact / "agent" / (name + ".sig")], check=True)
-        archive(artifact / "agent", output / "belt-agent.tar.gz")
+                            "-in", agent / name,
+                            "-sigfile", agent / (name + ".sig")], check=True)
+        archive(agent, output / "belt-agent.tar.gz")
         hub.rename(output / hub.name)
         shutil.copyfile(ROOT / "deploy/belt/host-requirements.json", output / "host-requirements.json")
         data["assets"] = {name: file_info(output / name) for name in ASSETS}
@@ -288,6 +318,7 @@ if __name__ == "__main__":
     sign = commands.add_parser("sign")
     sign.add_argument("--key", type=Path, required=True)
     check = commands.add_parser("verify-candidate")
+    check.add_argument("--cache-root", type=Path, help="Keep the verified original CI ZIP for retention")
     for command in (sign, check):
         command.add_argument("--ci-zip", type=Path, help="Original ZIP downloaded from GitHub Actions")
         command.add_argument("--artifact-id", type=int)
@@ -305,6 +336,10 @@ if __name__ == "__main__":
     else:
         with tempfile.TemporaryDirectory(dir=args.output.absolute().parent) as temp:
             artifact, _ = verify_candidate(args.run, args.revision, Path(temp), args.ci_zip, args.artifact_id)
+            if args.cache_root:
+                sys.path.insert(0,str(ROOT / "tools"))
+                from ro_retention import retain_download
+                retain_download(args.cache_root.absolute(), Path(temp) / "candidate.zip")
             if args.output.exists():
                 raise FileExistsError(args.output)
             artifact.rename(args.output)

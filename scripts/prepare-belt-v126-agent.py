@@ -163,7 +163,9 @@ def build(output, key):
         raise ValueError("Upstream agent signing key is not valid for Belt")
     with tempfile.TemporaryDirectory(prefix=".belt-agent-", dir=output.parent) as temp:
         stage = Path(temp) / "bundle"
-        prepare_bundle(stage)
+        from hashlib import sha256
+        der = subprocess.check_output(["openssl", "pkey", "-pubin", "-outform", "DER"], input=public)
+        prepare_bundle(stage, signing_pin=sha256(der).hexdigest())
         for name in ("router-update.manifest", "local.manifest"):
             sign(key, stage / name)
         if output.exists():
@@ -171,7 +173,10 @@ def build(output, key):
         stage.rename(output)
 
 
-def prepare_bundle(stage, sequence=None, revision=None):
+def prepare_bundle(stage, sequence=None, revision=None, signing_pin=None):
+    if signing_pin is not None and not re.fullmatch(r"[a-f0-9]{64}", signing_pin):
+        raise ValueError("Invalid installation signing key pin")
+    pin = signing_pin or "@RO_TRUST_SHA256@"
     if sequence is not None and (type(sequence) is not int or not 1 <= sequence <= 999999999
                                  or not revision or not re.fullmatch(r"[a-f0-9]{40}", revision)):
         raise ValueError("Invalid fork release identity")
@@ -187,11 +192,15 @@ def prepare_bundle(stage, sequence=None, revision=None):
     files = dict(inventory())
     if sequence is not None:
         files["usr/share/owrt-remote/belt-agent-build"] = "0644"
+    if sequence is not None and sequence >= 6:
+        files["usr/share/owrt-remote/product-versions.json"] = "0644"
     log_files = ("etc/init.d/owrt-remote-logs", "usr/lib/owrt-remote/logs.sh")
     files.update(dict.fromkeys(log_files, "0755"))
     for name, mode in files.items():
         if name == "usr/share/owrt-remote/belt-agent-build":
             data = f"{sequence} {revision}\n".encode()
+        elif name == "usr/share/owrt-remote/product-versions.json":
+            data = (ROOT / "deploy/router-orchestrator/versions.json").read_bytes()
         elif name in log_files:
             data = subprocess.check_output(["git", "show", f"{BELT_BASE}:files/{name}"], cwd=ROOT)
         elif name == "usr/lib/owrt-remote/panel-update.sh":
@@ -228,7 +237,7 @@ def prepare_bundle(stage, sequence=None, revision=None):
         if name == "www/cgi-bin/owrt-remote":
             data = b"\n".join(line for line in data.split(b"\n")
                               if b'class="routerNavItem routerDonate"' not in line
-                              and b't.me/+LZDsQJhUfcNhYWEy' not in line
+                              and b't.me/+' not in line
                               and b'<div class="routerNavCaption">' not in line
                               and b'<div class="routerNavSep">' not in line)
             asset = hashlib.sha256(update_ui((ROOT / "files/www/luci-static/resources/owrt_remote_update.js").read_text()).encode()).hexdigest()[:16]
@@ -240,25 +249,26 @@ def prepare_bundle(stage, sequence=None, revision=None):
             data = update_ui(data.decode()).encode()
         path = stage / "files" / name
         path.parent.mkdir(parents=True, exist_ok=True)
+        data = data.replace(b"@RO_TRUST_SHA256@", pin.encode())
         path.write_bytes(data)
         manifest.append(f"{hashlib.sha256(data).hexdigest()} {mode} {name}")
     inventory_file = stage / "router-update.manifest"
     inventory_file.write_text("\n".join(manifest) + "\n")
     install = stage / "install.sh"
-    install.write_text(install_source(sequence, version))
+    install.write_text(install_source(sequence, version).replace("@RO_TRUST_SHA256@", pin))
     for path in (install, stage / "files/usr/sbin/owrt-remote"):
         subprocess.run(["sh", "-n", str(path)], check=True)
     assets = [install, inventory_file]
     if sequence is not None:
         recovery = stage / "recovery.sh"
-        recovery.write_bytes((ASSETS / recovery.name).read_bytes())
+        recovery.write_bytes((ASSETS / recovery.name).read_bytes().replace(b"@RO_TRUST_SHA256@", pin.encode()))
         subprocess.run(["sh", "-n", str(recovery)], check=True)
         assets.append(recovery)
     if sequence is not None and sequence >= 4:
         for name in ("mobile.sh", "mobile-worker.sh", "token.sh"):
             src = ROOT / "tools/set_belt_agent_token.sh" if name == "token.sh" else ASSETS / name
             dest = stage / name
-            dest.write_text(src.read_text().replace("@SEQUENCE@", str(sequence)).replace("@REVISION@", revision))
+            dest.write_text(src.read_text().replace("@SEQUENCE@", str(sequence)).replace("@REVISION@", revision).replace("@RO_TRUST_SHA256@", pin))
             subprocess.run(["sh", "-n", str(dest)], check=True)
             assets.append(dest)
     outer = stage / "local.manifest"
@@ -460,7 +470,7 @@ def mobile_install_source(source):
     source = replace(source, 'safe "$key"\n', """if [ "$stage" = /root/.belt-mobile/bundle ] && [ -z "$ROOT" ] &&
         [ "$(cat /root/.belt-mobile/mode)" = fresh ]; then
     key="$stage/mobile.key"
-    [ "$(openssl pkey -pubin -in "$key" -outform DER | sha256sum | cut -d' ' -f1)" = 07ae393c94175269659562909b80c4a942ea29e207c948f6e15eeb8458bec506 ] || die 'fresh trust fingerprint mismatch'
+    [ "$(openssl pkey -pubin -in "$key" -outform DER | sha256sum | cut -d' ' -f1)" = @RO_TRUST_SHA256@ ] || die 'fresh trust fingerprint mismatch'
 fi
 safe "$key"
 """)

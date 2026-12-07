@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Установка роутера · OWRT Hub</title>__STYLE__
+<title>Установка роутера · Router Orchestrator</title>__STYLE__
 <style>
 .beltTool main{max-width:48rem}.beltTool label{display:block;margin:1rem 0 .3rem}
 .beltTool input,.beltTool select,.beltTool textarea{box-sizing:border-box;width:100%;min-height:44px;font:inherit;font-size:16px}
@@ -8,14 +8,14 @@
 .beltTool [hidden]{display:none!important}.beltTool .actions{margin-top:1rem}
 </style></head>
 <body class="beltTool" data-csrf="__CSRF__" data-xray="__XRAY_CSRF__"><main>
-<a class="btn" href="/">← OWRT Hub</a><h1>Установка роутера</h1>
+<a class="btn" href="/">← Router Orchestrator</a><h1>Установка роутера</h1>
 <section class="panel"><label for="mode">Режим</label><select id="mode">
 <option value="fresh">Новый роутер</option><option value="migration">Миграция существующего</option><option value="recovery">Восстановление существующего</option></select>
 <p id="help"></p>
-<div id="newCard"><label for="name">Имя нового роутера</label><input id="name" maxlength="80" autocomplete="off"><button type="button" id="create">Создать WSS-карточку</button></div>
+<div id="newCard"><label for="name">Имя нового роутера</label><input id="name" maxlength="80" autocomplete="off"><label for="new-id">Технический ID</label><input id="new-id" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false"><button type="button" id="create">Создать WSS-карточку</button></div>
 <label for="filter">Поиск по названию или ID</label><input type="search" id="filter" autocomplete="off" autocapitalize="off" spellcheck="false">
 <label for="card">Карточка роутера</label><select id="card"><option value="">Выберите карточку</option></select>
-<p role="status" id="check"></p><div class="actions"><button id="review">Проверить готовность</button><button id="preview" hidden>Предпросмотр WSS</button><button id="apply" hidden>Применить профиль WSS</button><button id="diagnose">Диагностика каналов</button></div>
+<p id="choices" role="status"></p><p role="status" id="check"></p><div class="actions"><button id="review">Проверить готовность</button><button id="preview" hidden>Предпросмотр WSS</button><button id="apply" hidden>Применить профиль WSS</button><button id="diagnose">Диагностика каналов</button></div>
 <ul id="checks"></ul></section>
 <section class="panel"><h2>Приглашение</h2><p id="phase" role="status"></p><div class="actions"><button id="issue" disabled>Выдать на 15 минут</button><button id="revoke" disabled>Отозвать</button></div>
 <div id="credentials" hidden><label for="command">Команда для локального SSH</label><textarea id="command" readonly></textarea><button id="copy">Скопировать команду</button>
@@ -36,15 +36,26 @@ async function api(url,data,xray=false){
 }
 const post=(action,body={})=>api('/api/router-updates/'+action,{router_id:el('card').value,mode:el('mode').value,...body});
 function clearCode(){el('code').textContent='';el('command').value='';el('credentials').hidden=true;}
-function buttons(){const id=el('card').value;el('issue').disabled=busy||!ready||!id;el('review').disabled=el('diagnose').disabled=busy||!id;el('revoke').disabled=busy||!['issued','claimed','trial','approved'].includes(currentPhase);el('create').disabled=busy||!el('name').value.trim();el('mode').disabled=el('filter').disabled=el('card').disabled=busy;}
+function buttons(){const id=el('card').value;el('issue').disabled=busy||!ready||!id;el('review').disabled=el('diagnose').disabled=busy||!id;el('revoke').disabled=busy||!['issued','claimed','trial','approved'].includes(currentPhase);el('create').disabled=busy||!el('name').value.trim()||!allowedID.test(el('new-id').value);el('mode').disabled=el('filter').disabled=el('card').disabled=busy;}
 function reset(){generation++;expires=0;ready=false;currentPhase='';preview=null;clearCode();el('phase').textContent=el('timer').textContent=el('error').textContent=el('check').textContent='';el('checks').replaceChildren();el('preview').hidden=el('apply').hidden=true;buttons();}
-function options(id){const query=el('filter').value.toLocaleLowerCase();el('card').replaceChildren(new Option('Выберите карточку',''));for(const r of rows){if((r.name+' '+r.id).toLocaleLowerCase().includes(query))el('card').add(new Option(r.name+' · '+r.id,r.id));}el('card').value=id||'';buttons();}
+const allowedID=/^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$/;
+let editedID=false, createRequest='';
+function suggestID(name){
+  const words=Array.from(name.trim().toLowerCase().normalize('NFKD'), ch=>{
+    if (/\p{Mark}/u.test(ch)) return '';
+    if (/[a-z0-9]/.test(ch)) return ch;
+    if (/[\p{Letter}\p{Number}]/u.test(ch)) return 'u'+ch.codePointAt(0).toString(16)+'-';
+    return '-';
+  });
+  return words.join('').replace(/-+/g,'-').slice(0,64).replace(/^-|-$/g,'');
+}
+function options(id){const query=el('filter').value.toLocaleLowerCase();el('card').replaceChildren(new Option('Выберите карточку',''));const mode=el('mode').value;const eligible=rows.filter(r=>r.install_modes.includes(mode));el('choices').textContent=eligible.length?'':({fresh:'Нет карточек, ожидающих первого подключения.',migration:'Нет зарегистрированных устройств для миграции.',recovery:'Нет устройств с подтверждённым индивидуальным токеном.'})[mode];for(const r of eligible){if((r.name+' '+r.id).toLocaleLowerCase().includes(query))el('card').add(new Option(r.name+' · '+r.id,r.id));}el('card').value=id||'';buttons();}
 async function state(){const stamp=generation;if(!el('card').value)return;const data=await post('install-state');if(stamp!==generation)return;const entry=data.enrollment;currentPhase=entry?.phase||'';expires=entry?.expires||0;el('phase').textContent=(phases[currentPhase]||'Действующего приглашения нет')+((steps[entry?.step]&&currentPhase!=='complete')?' · '+steps[entry.step]:'');if(currentPhase!=='issued')clearCode();buttons();tick();}
 function tick(){const secs=Math.max(0,expires-Math.floor(Date.now()/1000));el('timer').textContent=currentPhase==='issued'&&secs?'Осталось '+Math.floor(secs/60)+' мин '+secs%60+' с':'';if(!secs&&currentPhase==='issued')clearCode();}
-async function check(){const data=await post('install-check');ready=data.ready;preview=null;el('apply').hidden=true;el('check').textContent=(data.ready?'Серверный профиль и каталог проверены · Belt '+data.sequence:data.reason)+(data.hold?' · Production HOLD':'');el('preview').hidden=data.ready||el('mode').value!=='fresh';await state();}
+async function check(){const data=await post('install-check');ready=data.ready;preview=null;el('apply').hidden=true;el('check').textContent=(data.ready?'Серверный профиль и каталог проверены · Каталог '+data.sequence:data.reason)+(data.hold?' · Production HOLD':'');el('preview').hidden=data.ready||el('mode').value!=='fresh';await state();}
 function action(id,fn){el(id).onclick=async()=>{if(busy)return;generation++;busy=true;buttons();el('error').textContent='';try{await fn();}catch(e){el('error').textContent=e.message;}finally{busy=false;buttons();}};}
 action('review',check);
-action('create',async()=>{const r=await post('install-card',{name:el('name').value});rows=(await api('/api/router-updates')).routers;el('filter').value='';el('name').value='';reset();options(r.id);await check();});
+action('create',async()=>{if(!createRequest)createRequest=crypto.randomUUID().replace(/-/g,'');const r=await post('install-card',{name:el('name').value,id:el('new-id').value,request_id:createRequest});rows=(await api('/api/router-updates')).routers;el('filter').value='';el('name').value=el('new-id').value='';createRequest='';editedID=false;reset();options(r.id);await check();});
 const xray=(action,body)=>api('/api/router/'+encodeURIComponent(el('card').value)+'/belt-xray/'+action,body,true);
 action('preview',async()=>{preview=await xray('preview',{});el('check').textContent='Проверен новый WSS-профиль. Применение перезапускает серверный Xray.';const d=await post('install-check');el('apply').hidden=d.hold;if(d.hold)el('check').textContent+=' Применение заблокировано Production HOLD.';});
 action('apply',async()=>{if(preview&&confirm('Применить проверенный профиль и перезапустить серверный Xray?')){await xray('apply',{confirm:true,sha256:preview.sha256,candidate_sha256:preview.candidate_sha256});await check();}});
@@ -54,7 +65,9 @@ action('copy',async()=>{try{await navigator.clipboard.writeText(el('command').va
 action('diagnose',async()=>{const d=await post('install-diagnostics');el('checks').replaceChildren(...Object.entries(d.checks).map(([k,v])=>{const li=document.createElement('li');li.textContent=k+' · '+v;return li;}));});
 el('card').onchange=()=>{reset();state().catch(e=>el('error').textContent=e.message);};
 el('filter').oninput=()=>{const prev=el('card').value;options(prev);if(el('card').value!==prev)reset();};
-el('name').oninput=buttons;el('mode').onchange=()=>{reset();el('help').textContent=hints[el('mode').value];el('newCard').hidden=el('mode').value!=='fresh';options('');};
+el('name').oninput=()=>{createRequest='';if(!editedID)el('new-id').value=suggestID(el('name').value);buttons();};
+el('new-id').oninput=()=>{editedID=!!el('new-id').value;createRequest='';el('error').textContent=allowedID.test(el('new-id').value)?'':'ID должен начинаться и заканчиваться строчной латинской буквой или цифрой. Внутри допустимы дефис и подчёркивание.';buttons();};
+el('mode').onchange=()=>{reset();el('help').textContent=hints[el('mode').value];el('newCard').hidden=el('mode').value!=='fresh';options('');};
 el('mode').onchange();api('/api/router-updates').then(r=>{rows=r.routers;options('');}).catch(e=>el('error').textContent=e.message);
 setInterval(tick,1000);let polling=false;setInterval(async()=>{if(!busy&&!polling&&!document.hidden){polling=true;try{await state();}catch(e){el('error').textContent=e.message;}finally{polling=false;}}},5000);
 </script></body></html>

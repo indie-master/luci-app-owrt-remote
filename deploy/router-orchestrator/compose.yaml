@@ -1,0 +1,34 @@
+services:
+  hub:
+    image: ${RO_HUB_IMAGE:?use the verified signed HUB image ID}
+    container_name: ${RO_HUB_CONTAINER:-router-orchestrator-hub}
+    user: "23088:23088"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    network_mode: host
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=96m,mode=1777
+    environment:
+      RO_TRUST_DIR: /etc/router-orchestrator/trust
+      OWRT_REMOTE_RUNTIME: docker
+      OWRT_REMOTE_BIND: 127.0.0.1
+      OWRT_REMOTE_PORT: ${RO_HUB_PORT:?set an available loopback port}
+      OWRT_REMOTE_PUBLIC_URL: ${RO_PUBLIC_URL:?set your HTTPS origin}
+      OWRT_REMOTE_XRAY_CONTROL_BACKEND: host_adapter
+    volumes:
+      - type: bind
+        source: ${RO_STATE_DIR:?set the private state directory}
+        target: /var/lib/owrt-remote
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${RO_TRUST_DIR:?set the operator trust directory}
+        target: /etc/router-orchestrator/trust
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${RO_ADAPTER_DIR:?set the authorised IPC directory}
+        target: /run/router-orchestrator
+        read_only: true
+        bind: {create_host_path: false}

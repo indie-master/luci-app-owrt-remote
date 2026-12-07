@@ -86,7 +86,11 @@ class BeltReleaseTests(unittest.TestCase):
         original = self.root / "belt_one.py"
         original.write_bytes(subprocess.check_output(
             ["git", "show", f"{baseline}:docker/hub/belt_fleet_update.py"], cwd=ROOT))
-        old = module("belt_one", original)
+        old_release = self.root / "old_release.py"
+        old_release.write_bytes(subprocess.check_output(
+            ["git", "show", f"{baseline}:docker/hub/belt_release.py"], cwd=ROOT))
+        with patch.dict(sys.modules, belt_release=module("old_release", old_release)):
+            old = module("belt_one", original)
         state = self.root / "state"
         catalog = state / "belt-release"
         catalog.mkdir(parents=True)
@@ -407,7 +411,7 @@ class SecurityGateTests(unittest.TestCase):
             with zipfile.ZipFile(zipped, "w") as archive:
                 archive.writestr("candidate.json", "{}")
             revision = "a" * 40
-            entry = {"id": 42, "expired": False, "name": f"belt-candidate-{revision}",
+            entry = {"id": 42, "expired": False, "name": f"router-orchestrator-candidate-{revision}",
                      "size_in_bytes": zipped.stat().st_size, "digest": "sha256:" + file_info(zipped)["sha256"]}
             allowed = {"candidate.json": 100}
             with patch.object(pipeline, "github", return_value={"artifacts": [entry]}):

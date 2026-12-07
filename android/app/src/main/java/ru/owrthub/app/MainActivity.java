@@ -1891,22 +1891,6 @@ public final class MainActivity extends Activity {
         options.toArray(new String[0]),
         optionActions.toArray(new Runnable[0]),
         drawer);
-    TextView community = ui.label("СООБЩЕСТВО");
-    community.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-    community.setPadding(0, ui.dp(12), 0, ui.dp(12));
-    navigation.addView(menuIconRow(community, "globe", ui.MUTED));
-    navigation.addView(
-        menuButton(
-            "NetHaven · чат",
-            () ->
-                startActivity(
-                    new Intent(
-                        Intent.ACTION_VIEW,
-                        android.net.Uri.parse("https://t.me/+LZDsQJhUfcNhYWEy"))),
-            drawer,
-            false));
-    navigation.addView(
-        menuButton("Поддержать разработку", () -> settingsTool("donate"), drawer, true));
     page.addView(ui.divider());
     TextView account =
         ui.text(

@@ -73,6 +73,9 @@ def legacy_for(state):
 def initialize_belt_upgrade(conn, state):
     """Freeze the legacy roster before the first v126 schema migration."""
     meta = conn.execute("select 1 from sqlite_master where name=? and type='table'", (META,)).fetchone()
+    if not meta and conn.execute("select 1 from sqlite_master where name=?", (ROSTER,)).fetchone():
+        if not conn.execute("select 1 from sqlite_master where name='ro_individual_epoch'").fetchone():
+            raise ValueError("Missing credential epoch")
     columns = {row[1] for row in conn.execute("pragma table_info(routers)")}
     if not meta and (not {"id", "vless_uuid", "deleted_at"} <= columns
                      or "heartbeat_requires_identity" in columns):
@@ -90,6 +93,27 @@ def active(conn, router_id):
     ).fetchone()
 
 
+def native_epoch(conn, master):
+    conn.execute("create table if not exists ro_individual_epoch "
+                 "(singleton integer primary key check(singleton=1), master_hash text not null)")
+    conn.execute("insert or ignore into ro_individual_epoch values(1,?)", (digest(master),))
+    check_native_epoch(conn, master)
+
+
+def check_native_epoch(conn, master):
+    row = conn.execute("select master_hash from ro_individual_epoch where singleton=1").fetchone()
+    if not row or not secrets.compare_digest(row[0], digest(master)):
+        raise ValueError("Individual credential epoch differs from the installation")
+
+
+def ensure_roster(conn):
+    conn.execute(f"""create table if not exists {ROSTER} (
+        id text not null, vless_uuid text not null, legacy_allowed integer not null,
+        confirmed_at integer not null default 0,
+        primary key(id, vless_uuid)
+    )""")
+
+
 def initialize(conn, state, legacy):
     # The allowlist is populated only once. Restarting or rolling back from
     # v126 must never re-enable a previously retired shared credential.
@@ -97,11 +121,7 @@ def initialize(conn, state, legacy):
     conn.execute(f"""create table if not exists {META} (
         singleton integer primary key check(singleton=1), master_hash text not null, legacy_hash text not null
     )""")
-    conn.execute(f"""create table if not exists {ROSTER} (
-        id text not null, vless_uuid text not null, legacy_allowed integer not null,
-        confirmed_at integer not null default 0,
-        primary key(id, vless_uuid)
-    )""")
+    ensure_roster(conn)
     row = conn.execute(f"select master_hash, legacy_hash from {META} where singleton=1").fetchone()
     if row is None:
         if not os.path.lexists(state / MASTER):
@@ -137,7 +157,7 @@ def authorize(conn, router_id, authorization, legacy, master, https):
         return None, False
     if https and hmac.compare_digest(token, scoped(row, master)):
         return row, True
-    if not hmac.compare_digest(token.encode(), legacy.encode()):
+    if not legacy or not hmac.compare_digest(token.encode(), legacy.encode()):
         return None, False
     entry = conn.execute(
         f"select m.legacy_allowed from {ROSTER} m join routers r on r.id=m.id and r.vless_uuid=m.vless_uuid "
@@ -172,7 +192,13 @@ def main():
     query = sys.argv[1:]
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
         conn.row_factory = sqlite3.Row
-        master = verified_master(conn, state, legacy)
+        if conn.execute("select 1 from sqlite_master where name=?", (META,)).fetchone():
+            master = verified_master(conn, state, legacy)
+        else:
+            master = master_for(state)
+            check_native_epoch(conn, master)
+            if query != ["status"]:
+                raise ValueError("This installation already uses individual credentials")
         if query == ["status"]:
             result = inventory(conn)
         elif len(query) == 2 and query[0] == "credentials":

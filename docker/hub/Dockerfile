@@ -1,7 +1,8 @@
 FROM ubuntu:24.04@sha256:261d8cb462e9e7dba34577fd5e443220b1d9cc650157958bbab4523a5c5124e2
 ARG HUB_SOURCE_SHA256
 ARG HUB_GIT_SHA
-LABEL org.router-orchestrator.hub-source-sha256=$HUB_SOURCE_SHA256 \
+LABEL org.opencontainers.image.title="Router Orchestrator HUB" \
+      org.router-orchestrator.hub-source-sha256=$HUB_SOURCE_SHA256 \
       org.opencontainers.image.revision=$HUB_GIT_SHA
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
     PATH=/opt/owrt-venv/bin:$PATH \
@@ -22,6 +23,7 @@ RUN --mount=type=secret,id=pip_ca \
 COPY --chmod=644 vps/owrt-remote-hub.py vps/mobile_api.py vps/hub_release.py vps/hub_extensions.py \
      vps/hub_import.py vps/hub_fleet_migration.py vps/hub_fleet_api.py vps/hub_fleet_driver.py \
      vps/hub_fleet_bootstrap.py vps/log-maintenance.py vps/update-public-key.pem vps/router-models.json ./
+COPY deploy/router-orchestrator/versions.json ./product-versions.json
 COPY vps/static/ ./static/
 COPY --chmod=644 docker/hub/belt_runtime.py docker/hub/belt_token_bridge.py docker/hub/belt_release.py docker/hub/belt_fleet_update.py docker/hub/belt_mobile.py ./
 COPY --chmod=755 docker/hub/askpass.sh ./bin/askpass.sh

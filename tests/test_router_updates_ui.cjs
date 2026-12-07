@@ -37,7 +37,7 @@ const server = http.createServer((req,res)=>{
     assert.equal(req.headers['x-router-update-csrf'],'test-csrf');
     let body='';req.on('data',data=>body+=data);req.on('end',()=>{
       const payload=JSON.parse(body);starts.push(payload);
-      job={id:'test-task',request_id:payload.request_id,state:'running',cancel_requested:false,items:[{id:'node-5',name:'АНТОН ВПН',state:'running',message:'Установка выполняется',output:'one\ntwo'}]};
+      job={id:'test-task',request_id:payload.request_id,state:'running',cancel_requested:false,items:[{id:'node-5',name:'Тестовый узел 1',state:'running',message:'Установка выполняется',output:'one\ntwo'}]};
       send(res,data());
     });return;
   }
@@ -45,7 +45,7 @@ const server = http.createServer((req,res)=>{
     assert.equal(req.headers['x-router-update-csrf'],'test-csrf');
     let body='';req.on('data',chunk=>body+=chunk);req.on('end',()=>{
       const payload=JSON.parse(body);reboots.push(payload);
-      job={id:'test-reboot',request_id:payload.request_id,operation:'reboot',state:'running',cancel_requested:false,items:[{id:'node-5',name:'АНТОН ВПН',state:'running',message:'Ожидаю новую загрузку и SSH',output:''}]};
+      job={id:'test-reboot',request_id:payload.request_id,operation:'reboot',state:'running',cancel_requested:false,items:[{id:'node-5',name:'Тестовый узел 1',state:'running',message:'Ожидаю новую загрузку и SSH',output:''}]};
       send(res,data());
     });return;
   }
@@ -98,13 +98,13 @@ const server = http.createServer((req,res)=>{
     }
     for(const mobile of [false,true]) {
       job=null;
-      routers=[{id:'node-5',name:'АНТОН ВПН',online:true,last_seen:Math.floor(Date.now()/1000),xray:'running'}];
+      routers=[{id:'node-5',name:'Тестовый узел 1',online:true,last_seen:Math.floor(Date.now()/1000),xray:'running'}];
       const page=await browser.newPage({viewport:mobile?{width:390,height:844}:{width:1280,height:900},isMobile:mobile,hasTouch:mobile});
       const errors=[];page.on('pageerror',error=>errors.push(error.message));
       const base=`http://127.0.0.1:${server.address().port}`;
       await page.goto(base+'/router-updates/');
       await page.waitForFunction(()=>!document.getElementById('start').disabled);
-      assert.equal(await page.locator('.picker-device strong').textContent(),'АНТОН ВПН');
+      assert.equal(await page.locator('.picker-device strong').textContent(),'Тестовый узел 1');
       assert.equal(await page.locator('.picker-device small').textContent(),'node-5 · Онлайн');
       assert.equal(await page.locator('#queueResults').isVisible(),false);
       assert.equal(await page.locator('#countTotal').textContent(),'1');
@@ -140,15 +140,15 @@ const server = http.createServer((req,res)=>{
       assert.equal(await page.locator('#start').isDisabled(),true);
       if(mobile) {
         await page.locator('#cancel').click();
-        await page.waitForFunction(()=>document.querySelector('.router strong').textContent==='Остановлено — АНТОН ВПН');
+        await page.waitForFunction(()=>document.querySelector('.router strong').textContent==='Остановлено — Тестовый узел 1');
         assert.equal(job.cancel_requested,true);
         assert.equal(await page.locator('#cancel').isDisabled(),true);
         assert.equal(await page.locator('#cancel').textContent(),'Остановить всё');
       }
       job.state='finished';job.items[0].state='success';job.items[0].message='Установка успешно завершена, rc=0';
       await page.waitForFunction(()=>document.getElementById('status').textContent.includes('Очередь завершена'));
-      await page.waitForFunction(()=>document.querySelector('.router strong').textContent==='Успешно — АНТОН ВПН');
-      assert.equal(await page.locator('.router strong').textContent(),'Успешно — АНТОН ВПН');
+      await page.waitForFunction(()=>document.querySelector('.router strong').textContent==='Успешно — Тестовый узел 1');
+      assert.equal(await page.locator('.router strong').textContent(),'Успешно — Тестовый узел 1');
       assert.equal(await page.locator('#countSuccess').textContent(),'1');
       assert.equal(await page.locator('#queueProgress').getAttribute('aria-valuenow'),'100');
       await page.locator('#command').fill(command);
@@ -157,7 +157,7 @@ const server = http.createServer((req,res)=>{
       assert.equal(await page.evaluate(()=>JSON.stringify({...localStorage,...sessionStorage}).includes('test-password')),false);
       await page.screenshot({path:path.join(root,mobile?'mobile.png':'desktop.png'),fullPage:true});
       // Match the user's example exactly, including all finished outcomes.
-      job.items=Array.from({length:35},(_,i)=>({id:'node-'+(i+1),name:i===21?'АНТОН ВПН':'Роутер '+(i+1),state:i<21?'success':i<25?'error':i<26?'unknown':i<27?'cancelled':'skipped',message:i===21?'Общий SSH-пароль не принят. Команда обновления не запускалась.':i===25?'SSH недоступен: результат и остановка не подтверждены.':'Итог установки: причина '+(i+1),output:i===21?'Permission denied\n'+Array.from({length:50},(_,i)=>'Диагностика '+i).join('\n'):''}));
+      job.items=Array.from({length:35},(_,i)=>({id:'node-'+(i+1),name:i===21?'Тестовый узел 1':'Роутер '+(i+1),state:i<21?'success':i<25?'error':i<26?'unknown':i<27?'cancelled':'skipped',message:i===21?'Общий SSH-пароль не принят. Команда обновления не запускалась.':i===25?'SSH недоступен: результат и остановка не подтверждены.':'Итог установки: причина '+(i+1),output:i===21?'Permission denied\n'+Array.from({length:50},(_,i)=>'Диагностика '+i).join('\n'):''}));
       await page.waitForFunction(()=>document.getElementById('countTotal').textContent==='35');
       for(const [key,value] of Object.entries({Success:21,Error:4,Unknown:1,Cancelled:1,Skipped:8,Total:35,Active:0,Queued:0})) {
         assert.equal(await page.locator('#count'+key).textContent(),String(value));
@@ -166,7 +166,7 @@ const server = http.createServer((req,res)=>{
       assert.equal(await page.locator('#queueOutcomePanel').isVisible(),true);
       assert.equal(await page.locator('#outcomeTitle').textContent(),'Проблемы обновления · 14');
       assert.equal(await page.locator('#outcomeList article').count(),14);
-      assert.equal(await page.locator('#outcomeList strong').first().textContent(),'АНТОН ВПН');
+      assert.equal(await page.locator('#outcomeList strong').first().textContent(),'Тестовый узел 1');
       assert.equal(await page.locator('#outcomeList small').first().textContent(),'ID: node-22');
       assert.match(await page.locator('#outcomeList .outcome-reason').first().textContent(),/Общий SSH-пароль не принят/);
       assert.equal(await page.locator('#outcomeList article[data-router="node-1"]').count(),0);
@@ -216,13 +216,13 @@ const server = http.createServer((req,res)=>{
       // A different queue resets the previous category instead of hiding failures.
       job={...job,id:'next-task'};
       await page.waitForFunction(()=>document.getElementById('outcomeTitle').textContent==='Проблемы обновления · 5');
-      routers=[{id:'node-5',name:'АНТОН ВПН',online:true,last_seen:Math.floor(Date.now()/1000),xray:'running'},{id:'node-36',name:'Новый роутер',online:false,last_seen:0,xray:'unknown'}];
+      routers=[{id:'node-5',name:'Тестовый узел 1',online:true,last_seen:Math.floor(Date.now()/1000),xray:'running'},{id:'node-36',name:'Новый роутер',online:false,last_seen:0,xray:'unknown'}];
       await page.locator('#refreshRouters').click();
       await page.waitForFunction(()=>document.getElementById('status').textContent.includes('Можно запустить новую очередь'));
       assert.equal(job,null);
       assert.equal(starts.length,count,'Refresh must never execute an update');
       assert.equal(await page.locator('.picker-row').count(),2);
-      assert.equal(await page.locator('.picker-device strong').first().textContent(),'АНТОН ВПН');
+      assert.equal(await page.locator('.picker-device strong').first().textContent(),'Тестовый узел 1');
       assert.equal(await page.locator('#queueResults').isVisible(),false);
       assert.equal(await page.locator('#countTotal').textContent(),'2');
       assert.equal(await page.locator('#countSuccess').textContent(),'0');
@@ -263,7 +263,7 @@ const server = http.createServer((req,res)=>{
       assert.deepEqual(errors,[]);await page.close();
     }
     // Mobile wrapping rules must preserve the original centered desktop column.
-    job=null;routers=[{id:'node-5',name:'АНТОН ВПН',online:true,last_seen:0,xray:'running'}];
+    job=null;routers=[{id:'node-5',name:'Тестовый узел 1',online:true,last_seen:0,xray:'running'}];
     for(const width of [1280,1440,1920]) {
       const page=await browser.newPage({viewport:{width,height:900}});
       await page.goto(`http://127.0.0.1:${server.address().port}/router-updates/`);
@@ -280,7 +280,7 @@ const server = http.createServer((req,res)=>{
       await page.close();
     }
     for(const width of [320,390,1280]) {
-      job=null;routers=[{id:'node-5',name:'АНТОН ВПН',online:true,last_seen:0,xray:'running'}];
+      job=null;routers=[{id:'node-5',name:'Тестовый узел 1',online:true,last_seen:0,xray:'running'}];
       const page=await browser.newPage({viewport:{width,height:900},isMobile:width<680,hasTouch:width<680});
       await page.goto(`http://127.0.0.1:${server.address().port}/router-updates/`);
       await page.waitForFunction(()=>!document.querySelector('#rebootAll').disabled);
@@ -307,7 +307,7 @@ const server = http.createServer((req,res)=>{
       await page.waitForFunction(()=>document.getElementById('status').textContent==='Очередь перезапуска завершена');
       assert.equal(reboots.length,rebootCount);
       job.items[0].state='success';job.items[0].message='Роутер успешно перезагружен: новая загрузка и SSH подтверждены';
-      await page.waitForFunction(()=>document.querySelector('.router strong').textContent==='Успешно — АНТОН ВПН');
+      await page.waitForFunction(()=>document.querySelector('.router strong').textContent==='Успешно — Тестовый узел 1');
       assert.equal(await page.locator('#countSuccess').textContent(),'1');
       assert.equal(await page.evaluate(()=>JSON.stringify({...localStorage,...sessionStorage}).includes('reboot-secret')),false);
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);

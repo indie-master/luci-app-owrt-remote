@@ -17,6 +17,9 @@ from contextlib import ExitStack
 ROOT = Path(__file__).resolve().parents[1]
 ROUTER = "openwrt/rootfs@sha256:46c12e45e9071aa5afb23ee0a1cda75e6a34f49eb0cf4f6fd171c6be2ce0162f"
 IPK = "openwrt-xray_26.11.9-1_x86_64.ipk"
+LAB_HOST = os.environ.get("RO_LAB_HOST", "127.0.0.1")
+if LAB_HOST not in {"127.0.0.1", "lab-a.example.net", "lab-b.example.net"}:
+    raise ValueError("Expected an isolated fixture name")
 SEQ = json.loads((ROOT / "deploy/belt/release-input.json").read_text())["sequence"]
 REV = "5" * 40
 
@@ -37,13 +40,13 @@ def prep(root):
     run("openssl", "pkey", "-in", key, "-pubout", "-out", public)
     pin = release["fingerprint"](public)
     stage = root / "agent"
-    b.prepare_bundle(stage, SEQ, REV)
+    b.prepare_bundle(stage, SEQ, REV, signing_pin=pin)
     # The disposable native lab uses its own key and x86_64 OpenWrt image.
     # Docker's persistent root is overlay-on-overlay. Substitute only that
     # storage classification; the production mount and ABI gates stay intact.
     for path in stage.rglob("*"):
         if path.is_file() and not path.name.endswith(".sig"):
-            raw = path.read_bytes().replace(release["KEY_FINGERPRINT"].encode(), pin.encode())
+            raw = path.read_bytes()
             raw = raw.replace(b"aarch64_cortex-a53|mipsel_24kc)", b"aarch64_cortex-a53|mipsel_24kc|x86_64)")
             if path.name == "owrt-remote" and path.parent.name == "sbin":
                 # The custom Xray core ships its own public CA roots. Add
@@ -77,7 +80,7 @@ def prep(root):
     catalog.write_text(json.dumps(meta))
     b.sign(key, catalog)
     run("openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-keyout", root / "tls.key", "-out", root / "cert.pem",
-        "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost", "-days", "1", stderr=subprocess.DEVNULL)
+        "-subj", "/CN=localhost", "-addext", f"subjectAltName=IP:127.0.0.1,DNS:localhost,DNS:{LAB_HOST}", "-days", "1", stderr=subprocess.DEVNULL)
     (root / "legacy.py").write_bytes(subprocess.check_output(["git", "show", "7ff2cf43e2b400f1858d33a497110e2e161b4294:vps/owrt-remote-hub.py"], cwd=ROOT))
     archive = root / IPK
     if os.environ.get("BELT_TEST_NATIVE_IPK"):
@@ -108,12 +111,12 @@ def lab(image, interrupted=False, migration=False, recovery=False):
                     payload = payload.replace(marker, br'\"certificates\":[{\"certificateFile\":\"/lab/cert.pem\",\"usage\":\"verify\"}], ' + marker)
                 path.write_bytes(payload)
                 path.chmod(0o755)
-        mounts = ["--env", "https_proxy=", "--env", "http_proxy=", "--env", "HTTP_PROXY=", "--env", "HTTPS_PROXY=", "-v", f"{root}:/lab:ro", "-v", f"{ROOT}:/src:ro"]
+        mounts = ["--env", "RO_LAB_HOST=" + LAB_HOST, "--env", "https_proxy=", "--env", "http_proxy=", "--env", "HTTP_PROXY=", "--env", "HTTPS_PROXY=", "-v", f"{root}:/lab:ro", "-v", f"{ROOT}:/src:ro"]
         helper = run("docker", "run", "-d", "--network", "none", "--user", "0:0", *mounts,
                      "--env", "BELT_LAB_MIGRATION=" + str(int(migration)),
                      "--env", "BELT_LAB_RECOVERY=" + str(int(recovery)),
                      "--env", "BELT_LAB_NO_REVERSE=" + str(int(interrupted)),
-                     "--entrypoint", "sh", image, "-c", "cp -a /lab/state /tmp/state && OWRT_REMOTE_STATE_DIR=/tmp/state exec python /src/tests/belt_mobile_lab_hub.py")
+                     "--add-host", LAB_HOST + ":127.0.0.1", "--entrypoint", "sh", image, "-c", "cp -a /lab/state /tmp/state && OWRT_REMOTE_STATE_DIR=/tmp/state exec python /src/tests/belt_mobile_lab_hub.py")
         stack.callback(subprocess.run, ["docker", "rm", "-f", helper], stdout=subprocess.DEVNULL)
         # Copy isolated native TLS tools plus dynamic dependencies; the router
         # itself runs the firmware's uci, ubus, procd, rc.common and BusyBox.
@@ -139,6 +142,7 @@ def lab(image, interrupted=False, migration=False, recovery=False):
         router = run("docker", "run", "-d", "--network", f"container:{helper}", *mounts,
                      "--tmpfs", "/tmp:rw,exec,size=256m,mode=1777", "--env", "BELT_LAB_NO_SSH=" + str(int(interrupted)), "--entrypoint", "/bin/ash", ROUTER, "-ec", """
             unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+            printf '127.0.0.1 %s\n' "$RO_LAB_HOST" >> /etc/hosts
             mkdir -p /var/run/ubus /var/lock /root/.belt-mobile
             for tool in openssl curl; do
                 rm -f /usr/bin/$tool

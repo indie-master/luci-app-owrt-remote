@@ -48,7 +48,7 @@ class UpdatesTests(unittest.TestCase):
                 row = hub.upsert_router(conn, {'id': ['main', 'node-2'][index], 'name': name,
                                              'entry_port': 18080 + index, 'ssh_entry_port': 19080 + index})
                 conn.execute('update routers set status_json=? where id=?',
-                             (json.dumps({'name': 'Советская 30' if index == 0 else name}), row['id']))
+                             (json.dumps({'name': 'Тестовый узел 2' if index == 0 else name}), row['id']))
         self.addCleanup(self.manager.stop)
 
     def finish(self):
@@ -56,6 +56,7 @@ class UpdatesTests(unittest.TestCase):
         self.assertFalse(self.manager.thread.is_alive())
         return self.manager.snapshot()
 
+    @mock.patch.dict(os.environ, RO_TRUST_SHA256='a'*64)
     def test_belt_audit_uses_the_same_signed_preflight_and_disposes_stage(self):
         import belt_fleet_update
         from belt_token_bridge import ROSTER
@@ -68,7 +69,7 @@ class UpdatesTests(unittest.TestCase):
         success = 'BELT_XRAY_VERSION=26.11.9\nBELT_PROFILE=' + 'a' * 64 + ' ws tls\n'
         with mock.patch.object(hub, 'DOCKER_RUNTIME', True):
             with self.app.conn() as conn:
-                conn.execute(f'create table {ROSTER}(id text,vless_uuid text,legacy_allowed int,confirmed_at int)')
+                conn.execute(f'create table if not exists {ROSTER}(id text,vless_uuid text,legacy_allowed int,confirmed_at int)')
                 conn.execute(f"insert into {ROSTER} select id,vless_uuid,0,1 from routers where id='main'")
                 conn.execute("update routers set last_seen=? where id='main'", (hub.now_ts(),))
             for expected, result in [('error', RuntimeError(mismatch)), ('success', success)]:
@@ -128,7 +129,7 @@ class UpdatesTests(unittest.TestCase):
 
         with mock.patch.object(hub, 'DOCKER_RUNTIME', True):
             with self.app.conn() as conn:
-                conn.execute(f'create table {ROSTER}(id text,vless_uuid text,legacy_allowed int,confirmed_at int)')
+                conn.execute(f'create table if not exists {ROSTER}(id text,vless_uuid text,legacy_allowed int,confirmed_at int)')
                 conn.execute(f"insert into {ROSTER} select id,vless_uuid,0,1 from routers where id='main'")
                 conn.execute("update routers set last_seen=?, vps_transport='ws' where id='main'", (hub.now_ts(),))
             with mock.patch.object(self.manager, '_ssh', side_effect=ssh), mock.patch.object(
@@ -151,7 +152,7 @@ class UpdatesTests(unittest.TestCase):
         def ssh(row, script, password):
             calls.append((row['id'], script, password))
             if 'OWRT_UPDATE_READY=1' in script:
-                return 'OWRT_UPDATE_READY=1\nOWRT_UPDATE_BOOT_ID=' + old_boot + '\nOWRT_UPDATE_NAME_TEXT=АНТОН ВПН\n'
+                return 'OWRT_UPDATE_READY=1\nOWRT_UPDATE_BOOT_ID=' + old_boot + '\nOWRT_UPDATE_NAME_TEXT=Тестовый узел 1\n'
             if 'OWRT_REBOOT_RUNNER' in script:
                 return 'OWRT_UPDATE_STARTED=1\n'
             polls[row['id']] = polls.get(row['id'], 0) + 1
@@ -162,7 +163,7 @@ class UpdatesTests(unittest.TestCase):
             job = self.finish()
         self.assertEqual(job['operation'], 'reboot')
         self.assertEqual([item['state'] for item in job['items']], ['success', 'success'])
-        self.assertTrue(all(item['name'] == 'АНТОН ВПН' for item in job['items']))
+        self.assertTrue(all(item['name'] == 'Тестовый узел 1' for item in job['items']))
         self.assertEqual([row for row, _, _ in calls], ['main'] * 4 + ['node-2'] * 4)
         self.assertTrue(all(password == 'shared-secret' for _, _, password in calls))
         self.assertNotIn('shared-secret', json.dumps(job))
@@ -246,7 +247,7 @@ class UpdatesTests(unittest.TestCase):
             if 'OWRT_UPDATE_READY=1' in script: return 'OWRT_UPDATE_READY=1\n'
             calls.append((row['id'], script, password))
             if 'exec setsid /bin/sh' in script:
-                return 'OWRT_UPDATE_STARTED=1\nOWRT_UPDATE_NAME=' + b64('Советская 30' if row['id'] == 'main' else 'node-2')
+                return 'OWRT_UPDATE_STARTED=1\nOWRT_UPDATE_NAME=' + b64('Тестовый узел 2' if row['id'] == 'main' else 'node-2')
             if 'OWRT_UPDATE_OUTPUT_TEXT=' in script:
                 return 'OWRT_UPDATE_STATE=done\nOWRT_UPDATE_RC=' + ('0' if row['id'] == 'main' else '5') + '\nOWRT_UPDATE_OUTPUT=' + b64('ssh-secret\nhub_token=hidden\nCompleted')
             return ''
@@ -255,7 +256,7 @@ class UpdatesTests(unittest.TestCase):
             job = self.finish()
         self.assertEqual([x[0] for x in calls], ['main'] * 3 + ['node-2'] * 3)
         self.assertTrue(all(x[2] == 'ssh-secret' for x in calls))
-        self.assertEqual(job['items'][0]['name'], 'Советская 30')
+        self.assertEqual(job['items'][0]['name'], 'Тестовый узел 2')
         self.assertEqual([x['state'] for x in job['items']], ['success', 'error'])
         self.assertNotIn('ssh-secret', json.dumps(job))
         self.assertNotIn('hub_token=hidden', json.dumps(job))
@@ -501,7 +502,7 @@ class UpdatesTests(unittest.TestCase):
             job = self.finish()
         self.assertEqual(launches, ['node-2'])
         self.assertEqual([item['state'] for item in job['items']], ['error', 'success'])
-        self.assertEqual(job['items'][0]['name'], 'Советская 30')
+        self.assertEqual(job['items'][0]['name'], 'Тестовый узел 2')
         self.assertIn('индивидуальный пароль', job['items'][0]['message'])
         self.assertNotIn('common-secret', json.dumps(job))
 
@@ -523,7 +524,7 @@ class UpdatesTests(unittest.TestCase):
         launches = []
         def ssh(row, script, password):
             if 'OWRT_UPDATE_READY=1' in script:
-                name = 'АНТОН ВПН' if row['id'] == 'main' else 'Второй роутер'
+                name = 'Тестовый узел 1' if row['id'] == 'main' else 'Второй роутер'
                 response = 'OWRT_UPDATE_NAME_TEXT=' + name + '\n'
                 if row['id'] == 'main':
                     return response + ('OWRT_UPDATE_STATE=not_started\nOWRT_UPDATE_ERROR='
@@ -538,7 +539,7 @@ class UpdatesTests(unittest.TestCase):
             job = self.finish()
         self.assertEqual(launches, ['node-2'])
         self.assertEqual([item['state'] for item in job['items']], ['error', 'success'])
-        self.assertEqual(job['items'][0]['name'], 'АНТОН ВПН')
+        self.assertEqual(job['items'][0]['name'], 'Тестовый узел 1')
         self.assertIn('setsid', job['items'][0]['message'])
         self.assertIn('не запускалась', job['items'][0]['message'])
         self.assertNotIn('не подтвержден', job['items'][0]['message'].lower())
@@ -548,7 +549,7 @@ class UpdatesTests(unittest.TestCase):
         def ssh(row, script, password):
             calls.append(script)
             if 'OWRT_UPDATE_READY=1' in script:
-                return 'OWRT_UPDATE_READY=1\nOWRT_UPDATE_NAME_TEXT=АНТОН ВПН\n'
+                return 'OWRT_UPDATE_READY=1\nOWRT_UPDATE_NAME_TEXT=Тестовый узел 1\n'
             if 'exec setsid /bin/sh' in script:
                 return ('OWRT_UPDATE_STATE=not_started\nOWRT_UPDATE_ERROR='
                         'Подготовка задачи на роутере завершилась ошибкой, rc=1. Команда обновления не запускалась.\n')
@@ -586,25 +587,25 @@ class UpdatesTests(unittest.TestCase):
         self.assertEqual(fields['STATE'], 'running')
         self.assertNotIn('RC', fields)
         self.assertEqual(fields['OUTPUT'], output)
-        fields = hub.router_update_fields('OWRT_UPDATE_NAME_TEXT=АНТОН ВПН\nOWRT_UPDATE_READY=1\n')
-        self.assertEqual(fields['NAME'], 'АНТОН ВПН')
+        fields = hub.router_update_fields('OWRT_UPDATE_NAME_TEXT=Тестовый узел 1\nOWRT_UPDATE_READY=1\n')
+        self.assertEqual(fields['NAME'], 'Тестовый узел 1')
 
     def test_preflight_reads_uci_name_even_if_launch_fails(self):
         def ssh(row, script, password):
             if 'OWRT_UPDATE_READY=1' in script:
-                return 'OWRT_UPDATE_NAME_TEXT=АНТОН ВПН\nOWRT_UPDATE_READY=1\n'
+                return 'OWRT_UPDATE_NAME_TEXT=Тестовый узел 1\nOWRT_UPDATE_READY=1\n'
             return 'OWRT_UPDATE_STATE=not_started\nOWRT_UPDATE_ERROR=Недостаточно места; команда не запускалась\n'
         with mock.patch.object(self.manager, '_ssh', side_effect=ssh):
             self.manager.start('echo install', '', 'request-uci-name-read')
             job = self.finish()
-        self.assertTrue(all(item['name'] == 'АНТОН ВПН' for item in job['items']))
+        self.assertTrue(all(item['name'] == 'Тестовый узел 1' for item in job['items']))
         self.assertEqual([item['id'] for item in job['items']], ['main', 'node-2'])
         self.assertEqual(hub.router_update_name({'id': 'node-5', 'name': 'Роутер node-5'}),
                          'Имя роутера не получено')
-        self.assertEqual(hub.router_update_name({'id': 'node-5', 'custom_name': 'Имя карандашом'}, 'АНТОН ВПН'),
+        self.assertEqual(hub.router_update_name({'id': 'node-5', 'custom_name': 'Имя карандашом'}, 'Тестовый узел 1'),
                          'Имя карандашом')
         self.assertEqual(hub.router_update_name({'id': 'node-5', 'custom_name': 'Имя карандашом',
-                                                'status_json': '{"name":"АНТОН ВПН"}'}), 'Имя карандашом')
+                                                'status_json': '{"name":"Тестовый узел 1"}'}), 'Имя карандашом')
 
     def test_rename_updates_open_queue_even_when_ssh_reports_old_name(self):
         class Quiet(hub.Handler):
@@ -730,7 +731,7 @@ class UpdatesTests(unittest.TestCase):
             self.assertIn('online', json.loads(body)['routers'][0])
             with self.app.conn() as conn:
                 conn.execute('update routers set last_seen=?, status_json=? where id=?',
-                             (hub.now_ts(), json.dumps({'name':'АНТОН ВПН', 'xray':'running'}), 'main'))
+                             (hub.now_ts(), json.dumps({'name':'Тестовый узел 1', 'xray':'running'}), 'main'))
             self.assertEqual(request('/api/router-updates/start', payload, csrf=self.manager.csrf, origin='https://attacker.example')[0], 403)
             for fields in [{'router_ids': None}, {'router_ids': []}, {'router_ids': ['missing']},
                            {'router_ids': ['main'], 'ssh_passwords': None},
@@ -761,7 +762,7 @@ class UpdatesTests(unittest.TestCase):
             data = json.loads(body)
             self.assertIsNone(data['job'])
             self.assertFalse(data['routers'][0]['online'])
-            self.assertEqual(data['routers'][0]['name'], 'АНТОН ВПН')
+            self.assertEqual(data['routers'][0]['name'], 'Тестовый узел 1')
             def reboot_ssh(row, script, password):
                 if 'OWRT_UPDATE_READY=1' in script:
                     return 'OWRT_UPDATE_READY=1\nOWRT_UPDATE_BOOT_ID=aaaaaaaa-1111-1111-1111-aaaaaaaaaaaa\n'
@@ -821,7 +822,7 @@ class RouterTaskTests(unittest.TestCase):
             # Match minimal OpenWrt builds: invoking base64 must fail, even if
             # it is installed on the test host. Update transport needs none.
             Path(folder, 'base64').write_text('#!/bin/sh\necho "base64: applet not found" >&2\nexit 127\n', encoding='ascii', newline='\n')
-            Path(folder, 'uci').write_text("#!/bin/sh\nprintf '%s\\n' 'АНТОН ВПН'\n", encoding='utf-8', newline='\n')
+            Path(folder, 'uci').write_text("#!/bin/sh\nprintf '%s\\n' 'Тестовый узел 1'\n", encoding='utf-8', newline='\n')
             def run(script):
                 file = Path(folder) / 'invoke.sh'
                 file.write_text(script.replace('/tmp/owrt-remote-update-fixture', task_dir), encoding='utf-8', newline='\n')
@@ -829,7 +830,7 @@ class RouterTaskTests(unittest.TestCase):
                                       encoding='utf-8', errors='replace', env=env, timeout=15)
             preflight = hub.router_update_fields(run(hub.router_update_preflight_script()).stdout)
             self.assertEqual(preflight['READY'], '1')
-            self.assertEqual(preflight['NAME'], 'АНТОН ВПН')
+            self.assertEqual(preflight['NAME'], 'Тестовый узел 1')
             launch = hub.router_update_launch_script('fixture', 'i=0; while [ "$i" -lt 1200 ]; do echo "A line of output to keep in a bounded tail only"; i=$((i+1)); done; false | cat')
             result = run(launch)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -847,7 +848,7 @@ class RouterTaskTests(unittest.TestCase):
             self.assertFalse(Path(task_dir).exists())
             # A successful command yields rc=0 only after completion, and a
             # replay of the same task cannot execute that command twice.
-            good = hub.router_update_launch_script('fixture', 'echo run >>"' + root + '/runs"; printf \'%s\\n\' \'АНТОН ВПН\'')
+            good = hub.router_update_launch_script('fixture', 'echo run >>"' + root + '/runs"; printf \'%s\\n\' \'Тестовый узел 1\'')
             adapted = good
             self.assertEqual(run(adapted).returncode, 0)
             self.assertEqual(run(adapted).returncode, 0)
@@ -856,7 +857,7 @@ class RouterTaskTests(unittest.TestCase):
                 time.sleep(.05)
             fields = hub.router_update_fields(run(hub.router_update_poll_script('fixture')).stdout)
             self.assertEqual(fields['RC'], '0')
-            self.assertIn('АНТОН ВПН', fields['OUTPUT'])
+            self.assertIn('Тестовый узел 1', fields['OUTPUT'])
             self.assertEqual((Path(folder)/'runs').read_text().splitlines(), ['run'])
             self.assertEqual(run(hub.router_update_poll_script('fixture', cleanup=True)).returncode, 0)
             # A short line must be visible while the installer is still alive.
@@ -914,7 +915,7 @@ class RouterTaskTests(unittest.TestCase):
             script.write_text(decode.split(' >"$job/command.sh"', 1)[0], encoding='ascii', newline='\n')
             decoded = subprocess.run([str(busybox), 'ash', str(script)], capture_output=True)
             self.assertEqual(decoded.returncode, 0, decoded.stderr)
-            self.assertEqual(decoded.stdout, ('echo run >>"' + root + '/runs"; printf \'%s\\n\' \'АНТОН ВПН\'').encode('utf-8'))
+            self.assertEqual(decoded.stdout, ('echo run >>"' + root + '/runs"; printf \'%s\\n\' \'Тестовый узел 1\'').encode('utf-8'))
             script.write_text(launch, encoding='utf-8', newline='\n')
             self.assertEqual(subprocess.run([str(busybox), 'ash', '-n', str(script)], capture_output=True).returncode, 0)
             script.write_text(hub.router_update_cancel_script('fixture'), encoding='utf-8', newline='\n')

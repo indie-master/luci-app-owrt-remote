@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Review and expire inactive Router Orchestrator checkpoints and local release copies."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import time
+
+CHECKPOINT = re.compile(r"v126-checkpoint\.[a-zA-Z0-9_-]+\Z")
+DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+IMAGE = re.compile(r"sha256:[0-9a-f]{64}\Z")
+ARCHIVES = {"previous-image.tar", "rollback-image.tar", "state.tar"}
+
+
+def docker(*args):
+    return subprocess.check_output(["docker", *args], text=True)
+
+
+def referenced():
+    ids = docker("container", "ls", "-aq", "--no-trunc").split()
+    return {i["Image"] for i in json.loads(docker("container", "inspect", *ids))} if ids else set()
+
+
+def managed(path, *, directory=False):
+    st = path.lstat()
+    return ((stat.S_ISDIR if directory else stat.S_ISREG)(st.st_mode)
+            and st.st_uid == os.geteuid() and not st.st_mode & 0o022 and (directory or st.st_nlink == 1))
+
+
+def checksum(path):
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024**2), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def plan(root, keep, days):
+    if keep < 1 or days < 1 or root != root.resolve() or not managed(root, directory=True):
+        raise ValueError("Invalid installation root or retention limits")
+    cutoff = time.time() - days*86400
+    active = referenced()
+    saved = []
+    for p in root.iterdir():
+        if not CHECKPOINT.fullmatch(p.name):
+            continue
+        if not managed(p, directory=True) or not all(managed(p/n) for n in ("upgrade.json", "phase")):
+            raise ValueError("Unrecognised checkpoint")
+        record = json.loads((p/"upgrade.json").read_text())
+        images = {record[k] for k in ("previous","candidate","rollback")}
+        if not all(IMAGE.fullmatch(i) for i in images):
+            raise ValueError("Invalid checkpoint image inventory")
+        phase = (p/"phase").read_text().strip()
+        if phase not in {"committed","rolled-back","rolled-back-previous"}:
+            raise ValueError("Unfinished operation protects all rollback resources")
+        saved.append(((p/"upgrade.json").stat().st_mtime,p,images))
+    files = []
+    protected = set(active)
+    saved.sort(reverse=True)
+    for i,(mtime,p,images) in enumerate(saved):
+        if i < keep or mtime >= cutoff or active & images:
+            protected.update(images)
+            continue
+        index = p/"archives.json"
+        if not managed(index):
+            raise ValueError("Invalid checkpoint archive index")
+        for name,digest in json.loads(index.read_text()).items():
+            if name not in ARCHIVES or not DIGEST.fullmatch(digest):
+                raise ValueError("Unexpected checkpoint file")
+            file=p/name
+            if not file.exists() and not file.is_symlink():
+                continue
+            if not managed(file) or checksum(file)!=digest:
+                raise ValueError("Checkpoint archive identity changed")
+            files.append((str(file.relative_to(root)),file.stat().st_size,digest))
+    # Local, content-addressed downloads and interrupted imports produced by
+    # retain_download. Never visit application state or arbitrary temp paths.
+    cache=root/"release-downloads"
+    if cache.exists() or cache.is_symlink():
+        if not managed(cache,directory=True):
+            raise ValueError("Unsafe release download directory")
+        downloads=[]
+        for file in cache.iterdir():
+            if (not re.fullmatch(r"[a-f0-9]{64}\.(?:zip|partial)",file.name)
+                    or not managed(file)):
+                raise ValueError("Unexpected local download")
+            downloads.append((file.stat().st_mtime,file))
+        for i,(mtime,file) in enumerate(sorted(downloads,reverse=True)):
+            if i>=keep and mtime<cutoff:
+                digest=checksum(file)
+                if file.suffix==".zip" and digest!=file.stem:
+                    raise ValueError("Download digest changed")
+                files.append((str(file.relative_to(root)),file.stat().st_size,digest))
+    # Only images explicitly marked by this product and associated with an
+    # inspected old checkpoint are eligible. Docker enforces container references.
+    known = set().union(*(row[2] for row in saved))
+    eligible = set(docker("image","ls","--no-trunc","--quiet","--filter","label=org.opencontainers.image.title=Router Orchestrator HUB").split())
+    images=[]
+    for image_id in sorted((eligible & known)-protected):
+        item,=json.loads(docker("image","inspect",image_id))
+        images.append((image_id,item["Size"]))
+    return {"files":sorted(files),"images":images,"file_bytes":sum(f[1] for f in files),
+            "image_bytes_before_shared_layers":sum(i[1] for i in images)}
+
+
+def retain_download(root, original):
+    """Keep only an original ZIP that the caller already verified against CI."""
+    if root != root.resolve() or not managed(root,directory=True):
+        raise ValueError("Invalid cache root")
+    cache=root/"release-downloads"
+    cache.mkdir(mode=0o700,exist_ok=True)
+    if not managed(cache,directory=True):
+        raise ValueError("Unsafe release cache")
+    digest=checksum(original)
+    target=cache/(digest+".zip")
+    if target.exists() and managed(target) and checksum(target)==digest:
+        return
+    pending=cache/(digest+".partial")
+    with pending.open("xb") as stream, original.open("rb") as source:
+        import shutil
+        shutil.copyfileobj(source,stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    if checksum(pending)!=digest:
+        raise ValueError("ZIP changed during archival")
+    os.replace(pending,target)
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root",type=Path,required=True)
+    parser.add_argument("--keep",type=int,default=3)
+    parser.add_argument("--days",type=int,default=30)
+    parser.add_argument("--confirm-plan",help="SHA256 of a reviewed dry run")
+    args=parser.parse_args()
+    # Serialize with the existing HUB upgrade and token migration protocol.
+    fd=os.open("/run/lock/belt-agent-token-migration.lock",os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,"r+") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        root=args.root.absolute()
+        report=plan(root,args.keep,args.days)
+        digest=hashlib.sha256(json.dumps(report,sort_keys=True).encode()).hexdigest()
+        if not args.confirm_plan:
+            print(json.dumps({**report,"confirm_plan":digest},indent=2))
+            return
+        if digest!=args.confirm_plan:
+            raise ValueError("Plan changed; review a new dry run")
+        for name,size,expected in report["files"]:
+            p=root/name
+            if not managed(p) or checksum(p)!=expected:
+                raise ValueError("File changed after planning")
+            p.unlink()
+        for image_id,_ in report["images"]:
+            if image_id in referenced():
+                raise ValueError("Image acquired a container reference")
+            docker("image","rm",image_id)
+
+
+if __name__=="__main__":
+    main()

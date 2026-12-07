@@ -806,7 +806,7 @@ public final class NativeRedesignInstrumentation extends NativeSmokeInstrumentat
       view.setTag("gradient-unit");
       old.addView(view);
       android.graphics.Shader previous = null;
-      for (String name : new String[] {"Основа", "Советская 30", "Очень длинное название домашнего роутера node-3", "موجه المنزل"}) {
+      for (String name : new String[] {"Основа", "Тестовый узел 2", "Очень длинное название домашнего роутера node-3", "موجه المنزل"}) {
         android.widget.LinearLayout fresh = ui.column();
         android.widget.TextView next = ui.routerName(name, 20);
         next.setTag("gradient-unit");

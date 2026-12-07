@@ -8,3 +8,6 @@
 !docker/
 !docker/hub/
 !docker/hub/**
+!deploy/
+!deploy/router-orchestrator/
+!deploy/router-orchestrator/versions.json

@@ -6,7 +6,16 @@ on:
 permissions:
   contents: read
 jobs:
+  privacy:
+    name: privacy-and-secret-scan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 scripts/privacy_gate.py --source
   installer-safari:
+    needs: privacy
     runs-on: macos-15
     timeout-minutes: 8
     steps:
@@ -18,6 +27,7 @@ jobs:
           python3 tests/check_belt_install_browser.py --safari
 
   openwrt-cold-boot:
+    needs: privacy
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -36,6 +46,7 @@ jobs:
             unshare --mount --propagation private sh -ec 'mount -t tmpfs -o size=1G,exec,nosuid tmpfs "$BELT_FIRMWARE_TMP"; exec python3 tests/run_belt_openwrt_boot.py'
 
   operator-python310:
+    needs: privacy
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
@@ -59,6 +70,7 @@ jobs:
           test "$(stat -c '%d:%i' "$root/run/router-orchestrator")" = "$before"
 
   rehearsal:
+    needs: privacy
     permissions:
       contents: read
       actions: read
@@ -68,7 +80,7 @@ jobs:
       BELT_SOURCE: 7ff2cf43e2b400f1858d33a497110e2e161b4294
       BRIDGE_SOURCE: daca8a5d35b7dbaf9959a379d19ed986aa942cc2
       AGENT01_BASE: 42d1fc7d80f7b89a7bb9fe8ab77477de006f0aad
-      PRODUCTION_BASE: 5b3aff578c83d4965a26f05da8dde3ab766f0fca
+      PRODUCTION_BASE: 87f77c1eb7c03e47ea3391cb5e358d97ab13461c
       UCI: 74f6277aabffc943d026f406df57c22595134c42
       BUSYBOX_IMAGE: busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
       XRAY: ghcr.io/xtls/xray-core@sha256:447ffc750a0b87d6e4f2c38425f68105bfc8c789e59c22d83b94eb7e1e648c50
@@ -86,8 +98,8 @@ jobs:
           python3 scripts/embed-file-manager.py --check
           python3 scripts/embed-hub-language.py --check
           python3 -m unittest tests.test_v126_tls_default tests.test_security_revision tests.test_reverse_firewall tests.test_xray_port_ownership tests.test_hub_update tests.test_hub_update_components tests.test_file_manager tests.test_mobile_api.MobileApiTests
-          git fetch --no-tags --depth=1 origin "$BELT_SOURCE" 74ceaa7c0d77e28fcc783d75806bef4777add87e e2efaf4a615efd52bb788a7c5ef3d9b97ef21deb 8975bf62f7dde46980c5bfea1642e6238d916ded 990ed6897bdaf0c3208c37b746b048e16ff39f87 5b3aff578c83d4965a26f05da8dde3ab766f0fca
-          PYTHONPATH=tests:vps:docker/hub python3 -m unittest tests.test_belt_upgrade_command tests.test_belt_release_pipeline tests.test_router_updates
+          git fetch --no-tags --depth=1 origin "$BELT_SOURCE" 74ceaa7c0d77e28fcc783d75806bef4777add87e e2efaf4a615efd52bb788a7c5ef3d9b97ef21deb 8975bf62f7dde46980c5bfea1642e6238d916ded 990ed6897bdaf0c3208c37b746b048e16ff39f87 5b3aff578c83d4965a26f05da8dde3ab766f0fca 87f77c1eb7c03e47ea3391cb5e358d97ab13461c
+          PYTHONPATH=tests:vps:docker/hub python3 -m unittest tests.test_universal tests.test_belt_upgrade_command tests.test_belt_release_pipeline tests.test_router_updates
       - name: Exercise dependency preparation on BusyBox without stat or timeout
         run: |
           set -euo pipefail
@@ -202,19 +214,21 @@ jobs:
         run: |
           image="owrt-v126-ci:$(git rev-parse HEAD)"
           python3 tests/run_belt_mobile_lab.py "$image" --recover --interrupt
-          python3 tests/run_belt_mobile_lab.py "$image" --recover
+          RO_LAB_HOST=lab-a.example.net python3 tests/run_belt_mobile_lab.py "$image" --recover
           python3 tests/run_belt_mobile_lab.py "$image" --migrate
           python3 tests/run_belt_mobile_lab.py "$image" --interrupt
-          python3 tests/run_belt_mobile_lab.py "$image"
+          RO_LAB_HOST=lab-b.example.net python3 tests/run_belt_mobile_lab.py "$image"
 
       - name: Prepare unsigned candidate from the tested image and source
         run: python3 scripts/belt-release.py stage --image "owrt-v126-ci:$(git rev-parse HEAD)" --output "$RUNNER_TEMP/belt-candidate"
       - name: Scan the exact amd64 release candidate
         run: |
           bash scripts/belt-scan-image.sh "$RUNNER_TEMP/belt-candidate" belt-hub.tar.gz "owrt-v126-ci:$(git rev-parse HEAD)"
+      - name: Inspect exact candidate contents before upload
+        run: python3 scripts/privacy_gate.py "$RUNNER_TEMP/belt-candidate"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: belt-security-scan-${{ github.sha }}
+          name: router-orchestrator-security-scan-${{ github.sha }}
           path: |
             ${{ runner.temp }}/belt-candidate/trivy.json
             ${{ runner.temp }}/belt-candidate/sbom.cdx.json
@@ -240,7 +254,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         id: candidate
         with:
-          name: belt-candidate-${{ github.sha }}
+          name: router-orchestrator-candidate-${{ github.sha }}
           path: ${{ runner.temp }}/belt-candidate
           if-no-files-found: error
 
@@ -260,6 +274,7 @@ jobs:
           PYTHON
 
   host-probe:
+    needs: privacy
     name: host-${{ matrix.os.version }}-${{ matrix.arch.name }}
     runs-on: ${{ matrix.arch.runner }}
     timeout-minutes: 10
@@ -311,6 +326,7 @@ jobs:
           '
 
   hub-arm64:
+    needs: privacy
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 12
     steps:
@@ -342,8 +358,10 @@ jobs:
           sha256sum belt-hub-arm64.tar.gz docker-inspect.json > SHA256SUMS
       - name: Scan the native arm64 image
         run: bash scripts/belt-scan-image.sh "$RUNNER_TEMP/belt-candidate-arm64" belt-hub-arm64.tar.gz belt-arm64-ci
+      - name: Inspect native release files before upload
+        run: python3 scripts/privacy_gate.py "$RUNNER_TEMP/belt-candidate-arm64"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: belt-candidate-arm64-${{ github.sha }}
+          name: router-orchestrator-candidate-arm64-${{ github.sha }}
           path: ${{ runner.temp }}/belt-candidate-arm64
           if-no-files-found: error

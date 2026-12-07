@@ -50,7 +50,7 @@ jsonfilter() {
         return
     fi
     cat >/dev/null
-    case "$2" in '@.l3_device') printf pppoe-wan ;; *) printf 1.1.1.1 ;; esac
+    case "$2" in '@.l3_device') printf pppoe-wan ;; *) printf 192.0.2.3 ;; esac
 }
 ip() {
     local previous arg family action rule address mark priority table
@@ -145,14 +145,14 @@ nft() {
 nslookup() {
     printf '%s\n' "$*" >>"$TEST_ROOT/dns"
     [ "${DNS_FAIL:-0}" = 0 ] || return 1
-    printf 'Server: 1.1.1.1\nAddress: 1.1.1.1:53\n\nName: hub.example\nAddress 1: %s\n' "${DNS_ANSWER:-193.233.82.38}"
+    printf 'Server: 192.0.2.3\nAddress: 192.0.2.3:53\n\nName: hub.example\nAddress 1: %s\n' "${DNS_ANSWER:-192.0.2.4}"
 }
 curl() { printf '<%s>\n' "$@" >"$TEST_ROOT/curl"; }
 '''
 
 
 class HostPolicyTests(unittest.TestCase):
-    def row(self, mode="manual", host="193.233.82.38"):
+    def row(self, mode="manual", host="192.0.2.4"):
         return {"id": "test-router", "vps_host": "hub.example", "public_url": "https://hub.example", "status_json": json.dumps({"vps_host_mode": mode, "vps_host": host})}
 
     def test_manual_heartbeat_never_proposes_a_new_tunnel_host(self):
@@ -165,7 +165,7 @@ class HostPolicyTests(unittest.TestCase):
         self.assertEqual(hub.canonical_router_hub_update({"vps_host": "hub.example"})["vps_host"], "hub.example")
 
     def test_new_config_explicitly_defaults_to_manual(self):
-        payload = hub.build_openwrt_config_payload({"id": "new", "vps_host": "193.233.82.38",
+        payload = hub.build_openwrt_config_payload({"id": "new", "vps_host": "192.0.2.4",
                                                      "vless_uuid": "3f5b0d7b-d52a-4f85-911c-71ff05195813"}, "https://hub.example")
         self.assertEqual(payload["vps_host_mode"], "manual")
 
@@ -201,13 +201,13 @@ class HostPolicyTests(unittest.TestCase):
 
     def test_rebind_prefers_manual_reported_ip_over_public_hostname(self):
         bundle, url, host = hub.router_current_hub_bundle(self.row(), "https://hub.example")
-        self.assertEqual(host, "193.233.82.38")
+        self.assertEqual(host, "192.0.2.4")
         self.assertEqual(url, "https://hub.example")
         self.assertEqual(bundle["vps_host"], host)
 
     def test_mode_reads_row_and_api_status_and_handles_invalid_json(self):
         for status in ("not-json", "[]", "null"):
-            self.assertEqual(hub.router_reported_connection({"status_json": status, "vps_host": "193.233.82.38"}), ("auto", "193.233.82.38"))
+            self.assertEqual(hub.router_reported_connection({"status_json": status, "vps_host": "192.0.2.4"}), ("auto", "192.0.2.4"))
         self.assertEqual(hub.router_reported_connection({"status": {"vps_host_mode": "auto", "vps_host": "hub.example"}}), ("auto", "hub.example"))
 
     def test_ui_validates_host_before_queueing(self):
@@ -230,7 +230,7 @@ class HostPolicyTests(unittest.TestCase):
         handler.send_json = mock.Mock()
         handler.headers = {'X-VPS-Host-Request': '1', 'Content-Type': 'application/json', 'Content-Length': '150'}
         handler.run_router_ssh_script = mock.Mock(side_effect=AssertionError("SSH must never be used"))
-        handler.read_payload = mock.Mock(return_value={"vps_host": "193.233.82.38", "vps_host_mode": "manual", "request_id": "f" * 32})
+        handler.read_payload = mock.Mock(return_value={"vps_host": "192.0.2.4", "vps_host_mode": "manual", "request_id": "f" * 32})
         handler.require_owner = lambda **kwargs: False
         handler.do_POST()
         handler.read_payload.assert_not_called()
@@ -272,23 +272,23 @@ class RouterShellTests(unittest.TestCase):
         (self.directory / "response").write_text(json.dumps(response), encoding="utf-8")
         diagnostics = ""
         for mode in (None, "manual", "invalid"):
-            values = {"vps_host": "193.233.82.38", "hub_url": "https://hub.example", "public_url": "https://hub.example"}
+            values = {"vps_host": "192.0.2.4", "hub_url": "https://hub.example", "public_url": "https://hub.example"}
             if mode: values["vps_host_mode"] = mode
             self.config(**values)
             result = self.run_shell('heartbeat_apply_hub_update "$TEST_ROOT/response" https://hub.example; uci_get vps_host ""')
             diagnostics += result.stderr
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout, "193.233.82.38")
+            self.assertEqual(result.stdout, "192.0.2.4")
         self.assertIn("reason=manual", diagnostics)
         self.assertFalse((self.directory / "log").exists(), "CLI diagnostics are not archived")
 
     def test_explicit_auto_changes_host_and_logs_old_new_reason(self):
-        self.config(vps_host="193.233.82.38", vps_host_mode="auto")
+        self.config(vps_host="192.0.2.4", vps_host_mode="auto")
         (self.directory / "response").write_text(json.dumps({"hub_update": {"vps_host": "hub.example"}}), encoding="utf-8")
         result = self.run_shell('heartbeat_apply_hub_update "$TEST_ROOT/response" https://hub.example; uci_get vps_host ""')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "hub.example")
-        self.assertIn("old=193.233.82.38 new=hub.example reason=hub_update mode=auto", result.stderr)
+        self.assertIn("old=192.0.2.4 new=hub.example reason=hub_update mode=auto", result.stderr)
 
     def test_heartbeat_never_downgrades_configured_https_in_manual_or_auto_mode(self):
         (self.directory / "response").write_text(json.dumps({"hub_update": {
@@ -297,7 +297,7 @@ class RouterShellTests(unittest.TestCase):
         diagnostics = ""
         for mode in ("manual", "auto"):
             with self.subTest(mode=mode):
-                self.config(vps_host_mode=mode, vps_host="193.233.82.38",
+                self.config(vps_host_mode=mode, vps_host="192.0.2.4",
                             hub_url="https://hub.example:9443", public_url="https://hub.example:9443")
                 result = self.run_shell('''
 heartbeat_apply_hub_update "$TEST_ROOT/response" http://hub.example:8088
@@ -306,13 +306,13 @@ printf '%s|%s|%s' "$(uci_get hub_url '')" "$(uci_get public_url '')" "$(uci_get 
 ''')
                 diagnostics += result.stderr
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout, "https://hub.example:9443|https://hub.example:9443|193.233.82.38")
+                self.assertEqual(result.stdout, "https://hub.example:9443|https://hub.example:9443|192.0.2.4")
         self.assertFalse((self.directory / "commits").exists())
         self.assertEqual(diagnostics.count("reason=https-downgrade"), 2)
         self.assertFalse((self.directory / "log").exists(), "rejected proposals are not archived")
 
     def test_successful_fallback_heartbeat_does_not_replace_configured_hub_url(self):
-        self.config(hub_url="https://hub.example", public_url="https://backup.example", hub_token="test-token", vps_host="193.233.82.38")
+        self.config(hub_url="https://hub.example", public_url="https://backup.example", hub_token="test-token", vps_host="192.0.2.4")
         result = self.run_shell('''
 heartbeat_json() { printf '{"id":"test-router"}'; }
 post_json() {
@@ -341,33 +341,33 @@ printf '%s' "$(uci_get hub_url '')"
                 self.assertEqual(result.stdout, f"{proposed}|{proposed}")
 
     def test_hub_generated_rebind_preserves_manual_ip_and_wan_options(self):
-        self.config(vps_host="193.233.82.38", wan_direct="1", wan_dns="9.9.9.9", wan_interface="internet")
+        self.config(vps_host="192.0.2.4", wan_direct="1", wan_dns="192.0.2.5", wan_interface="internet")
         payload = hub.build_openwrt_config_payload(self.row(), "https://hub.example")
         script = "\n".join(hub.build_openwrt_config_lines(payload, mode="ssh-apply"))
         result = self.run_shell(script + '\nprintf "host=%s wan=%s dns=%s iface=%s" "$(uci_get vps_host "")" "$(uci_get wan_direct "")" "$(uci_get wan_dns "")" "$(uci_get wan_interface "")"')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("host=193.233.82.38 wan=1 dns=9.9.9.9 iface=internet", result.stdout)
+        self.assertIn("host=192.0.2.4 wan=1 dns=192.0.2.5 iface=internet", result.stdout)
 
     def row(self):
         return {"id": "test-router", "name": "test", "vps_host": "hub.example", "reverse_tag": "test-in",
                 "vless_uuid": "3f5b0d7b-d52a-4f85-911c-71ff05195813"}
 
     def test_wan_routes_only_local_hub_and_dns_without_nft_marking(self):
-        self.config(vps_host="193.233.82.38", hub_url="https://hub.example", vps_host_mode="manual")
+        self.config(vps_host="192.0.2.4", hub_url="https://hub.example", vps_host_mode="manual")
         result = self.run_shell("wan_prepare")
         self.assertEqual(result.returncode, 0, result.stderr)
         rules = (self.directory / "rules-4").read_text().splitlines()
-        self.assertEqual(set(rules), {"104: from all to 193.233.82.38 iif lo lookup 210", "104: from all to 1.1.1.1 iif lo lookup 210"})
+        self.assertEqual(set(rules), {"104: from all to 192.0.2.4 iif lo lookup 210", "104: from all to 192.0.2.3 iif lo lookup 210"})
         self.assertTrue(all(" iif lo " in rule for rule in rules), "forwarded br-lan traffic must not match")
         self.assertNotIn("mark set", (self.directory / "nft").read_text())
         routes = (self.directory / "ip").read_text()
         self.assertIn("via 10.0.0.1 dev pppoe-wan onlink table 210", routes)
-        self.assertIn("priority 104 iif lo to 193.233.82.38 table 210", routes)
+        self.assertIn("priority 104 iif lo to 192.0.2.4 table 210", routes)
         self.assertIn("unreachable default metric 42760 table 210", routes)
         self.assertFalse((self.directory / "dns").exists(), "an IP pin does not need DNS")
 
     def test_busybox_large_table_failure_is_detected_before_route_mutation(self):
-        self.config(vps_host="193.233.82.38")
+        self.config(vps_host="192.0.2.4")
         result = self.run_shell("WAN_TABLE=20110; wan_preflight")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("invalid argument '20110' to 'table'", result.stderr)
@@ -377,7 +377,7 @@ printf '%s' "$(uci_get hub_url '')"
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_foreign_table_or_priority_is_preserved_on_failure_and_cleanup(self):
-        self.config(vps_host="193.233.82.38")
+        self.config(vps_host="192.0.2.4")
         for conflict in ("rule", "priority", "route"):
             result = self.run_shell("wan_prepare", TABLE_CONFLICT=conflict)
             self.assertNotEqual(result.returncode, 0)
@@ -390,7 +390,7 @@ printf '%s' "$(uci_get hub_url '')"
             self.assertNotIn("route flush", (self.directory / "ip").read_text())
 
     def test_cleanup_removes_routes_owned_during_partial_prepare_failure(self):
-        self.config(vps_host="193.233.82.38")
+        self.config(vps_host="192.0.2.4")
         (self.directory / "legacy-nft").write_text("meta mark set 0x40000000\n")
         result = self.run_shell("wan_prepare", NFT_FAIL="1")
         self.assertNotEqual(result.returncode, 0)
@@ -402,7 +402,7 @@ printf '%s' "$(uci_get hub_url '')"
         self.assertFalse((self.directory / "owrt-remote-wan/route-owner-4").exists())
 
     def test_cleanup_preserves_foreign_rule_with_different_mark_mask(self):
-        self.config(vps_host="193.233.82.38")
+        self.config(vps_host="192.0.2.4")
         foreign = "104: from all fwmark 0x40000000/0x40000000 lookup 210\n"
         (self.directory / "rules-4").write_text(foreign)
         result = self.run_shell("wan_prepare")
@@ -415,7 +415,7 @@ printf '%s' "$(uci_get hub_url '')"
         self.assertNotIn("route flush", log)
 
     def test_ipv4_prepares_with_disabled_ipv6_and_missing_iproute2_table(self):
-        self.config(vps_host="193.233.82.38")
+        self.config(vps_host="192.0.2.4")
         result = self.run_shell("wan_prepare", IPV6_DISABLED="1", TABLE_MISSING="1")
         self.assertEqual(result.returncode, 0, result.stderr)
         routes = (self.directory / "ip").read_text()
@@ -423,11 +423,11 @@ printf '%s' "$(uci_get hub_url '')"
         self.assertNotIn("-6 route replace", routes)
 
     def test_curl_preserves_https_hostname_and_uses_pinned_ip(self):
-        self.config(vps_host="193.233.82.38", vps_host_mode="manual")
+        self.config(vps_host="192.0.2.4", vps_host_mode="manual")
         result = self.run_shell('wan_prepare && wan_post_json https://hub.example/api/heartbeat test-token "$TEST_ROOT/payload"')
         self.assertEqual(result.returncode, 0, result.stderr)
         args = (self.directory / "curl").read_text()
-        self.assertIn("<hub.example:443:193.233.82.38>", args)
+        self.assertIn("<hub.example:443:192.0.2.4>", args)
         self.assertIn("<pppoe-wan>", args)
         self.assertIn("<https://hub.example/api/heartbeat>", args)
         self.assertNotIn("<-k>", args)
@@ -438,18 +438,18 @@ printf '%s' "$(uci_get hub_url '')"
         self.assertNotIn("<--location>", args)
 
     def test_busybox_empty_table_is_confirmed_before_wan_start(self):
-        self.config(vps_host="193.233.82.38", hub_url="https://hub.example", wan_direct="1", vless_uuid="11111111-1111-4111-8111-111111111111")
+        self.config(vps_host="192.0.2.4", hub_url="https://hub.example", wan_direct="1", vless_uuid="11111111-1111-4111-8111-111111111111")
         result = self.run_shell('render_client_config --stdout', TABLE_QUERY_ERROR="busybox")
         self.assertEqual(result.returncode, 0, result.stderr)
         config = json.loads(result.stdout)
-        self.assertEqual(config["outbounds"][2]["settings"]["address"], "193.233.82.38")
+        self.assertEqual(config["outbounds"][2]["settings"]["address"], "192.0.2.4")
         routes = self.directory.joinpath("ip").read_text()
         self.assertIn("-4 route show table all", routes)
         self.assertIn("-4 route replace default", routes)
         self.assertEqual(self.directory.joinpath("owrt-remote-wan/active-interface").read_text().strip(), "wan")
 
     def test_table_dump_error_does_not_hide_foreign_routes_or_read_failures(self):
-        self.config(vps_host="193.233.82.38")
+        self.config(vps_host="192.0.2.4")
         for settings in ({"TABLE_QUERY_ERROR": "busybox", "ALL_TABLES_FOREIGN": "1"},
                          {"TABLE_QUERY_ERROR": "busybox", "ALL_TABLES_FAIL": "1"},
                          {"TABLE_QUERY_ERROR": "denied"}):
@@ -459,7 +459,7 @@ printf '%s' "$(uci_get hub_url '')"
                 self.assertNotIn("route replace", self.directory.joinpath("ip").read_text())
 
     def test_table_dump_fallback_recognizes_named_foreign_table(self):
-        self.config(vps_host="193.233.82.38")
+        self.config(vps_host="192.0.2.4")
         result = self.run_shell('''
 wan_table_names() { printf '210\nremote_named\n'; }
 wan_prepare
@@ -491,7 +491,7 @@ wan_prepare
         self.assertEqual(self.directory.joinpath("xray-called").read_text().strip(), 'run -config ' + config.as_posix())
 
     def test_plain_http_heartbeat_uses_controlled_authenticated_posts(self):
-        self.config(vps_host="193.233.82.38", vps_host_mode="manual")
+        self.config(vps_host="192.0.2.4", vps_host_mode="manual")
         result = self.run_shell('''
 curl() {
     printf '<%s>\n' "$@" >"$TEST_ROOT/curl"
@@ -506,18 +506,18 @@ post_json http://hub.example/api/heartbeat test-token "$TEST_ROOT/payload"
         self.assertNotIn("<--location>", args)
 
     def test_literal_ip_fallback_is_not_rewritten_to_a_different_pin(self):
-        self.config(vps_host="193.233.82.38", vps_host_mode="manual")
+        self.config(vps_host="192.0.2.4", vps_host_mode="manual")
         result = self.run_shell('wan_endpoint_ip http://192.0.2.5:8088/api/heartbeat')
         self.assertEqual(result.stdout, "192.0.2.5")
 
     def test_wan_refresh_does_not_accumulate_policy_rules(self):
-        self.config(vps_host="193.233.82.38", hub_url="https://hub.example")
+        self.config(vps_host="192.0.2.4", hub_url="https://hub.example")
         result = self.run_shell('wan_prepare && wan_prepare && wan_prepare')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.directory / "ip").read_text().count("rule add"), 2)
 
     def test_migration_passes_original_podkop_diagnostic_and_keeps_foreign_warnings(self):
-        self.config(vps_host="193.233.82.38", wan_direct="1")
+        self.config(vps_host="192.0.2.4", wan_direct="1")
         legacy = self.directory / "legacy-nft"
         legacy.write_text("meta mark set 0x40000000\n")
         (self.directory / "rules-4").write_text("104: from all fwmark 0x40000000 lookup 210\n105: from all fwmark 0x100000/0x100000 lookup podkop\n")
@@ -542,13 +542,13 @@ post_json http://hub.example/api/heartbeat test-token "$TEST_ROOT/payload"
 
     def test_changed_hub_keeps_running_xray_destination_and_prunes_stale_http_ip(self):
         config = self.directory / "xray.json"
-        config.write_text(json.dumps({"outbounds": [{"tag": "vps-interconn", "settings": {"address": "193.233.82.38"}}]}))
+        config.write_text(json.dumps({"outbounds": [{"tag": "vps-interconn", "settings": {"address": "192.0.2.4"}}]}))
         self.config(vps_host="192.0.2.2", public_url="https://192.0.2.3:9443", xray_config=config.as_posix())
         (self.directory / "rules-4").write_text("104: from all to 192.0.2.99 iif lo lookup 210\n")
         result = self.run_shell('wan_prepare')
         self.assertEqual(result.returncode, 0, result.stderr)
         rules = (self.directory / "rules-4").read_text()
-        self.assertIn("193.233.82.38 iif lo", rules)
+        self.assertIn("192.0.2.4 iif lo", rules)
         self.assertIn("192.0.2.2 iif lo", rules)
         self.assertIn("192.0.2.3 iif lo", rules)
         self.assertNotIn("192.0.2.99", rules)
@@ -580,19 +580,19 @@ post_json http://hub.example/api/heartbeat test-token "$TEST_ROOT/payload"
         result = self.run_shell('wan_resolve_host hub.example', DNS_FAIL="1")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual((self.directory / "dns").read_text().count("nslookup"), 0)
-        self.assertIn("hub.example 1.1.1.1", (self.directory / "dns").read_text())
+        self.assertIn("hub.example 192.0.2.3", (self.directory / "dns").read_text())
 
     def test_wan_dns_ignores_local_fakeip_and_uses_uplink_resolver(self):
-        self.config(vps_host="hub.example", wan_dns="9.9.9.9")
+        self.config(vps_host="hub.example", wan_dns="192.0.2.5")
         result = self.run_shell('wan_prepare; wan_resolve_host hub.example')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "193.233.82.38")
-        self.assertIn("hub.example 9.9.9.9", (self.directory / "dns").read_text())
+        self.assertEqual(result.stdout, "192.0.2.4")
+        self.assertIn("hub.example 192.0.2.5", (self.directory / "dns").read_text())
         result = self.run_shell('rm -f "$WAN_STATE"/resolve-*; wan_resolve_host hub.example', DNS_ANSWER="198.18.1.5")
         self.assertNotEqual(result.returncode, 0)
 
     def test_wan_prepare_fails_without_wan_and_releases_lock_on_failure(self):
-        self.config(vps_host="193.233.82.38")
+        self.config(vps_host="192.0.2.4")
         (self.directory / "legacy-nft").write_text("meta mark set 0x40000000\n")
         for env in ({"WAN_DOWN": "1"}, {"NFT_FAIL": "1"}):
             result = self.run_shell("wan_prepare", **env)
@@ -600,7 +600,7 @@ post_json http://hub.example/api/heartbeat test-token "$TEST_ROOT/payload"
             self.assertFalse((self.directory / "owrt-remote-wan/lock").exists())
 
     def test_xray_only_reverse_sockets_are_bound_to_wan(self):
-        self.config(vps_host="193.233.82.38", wan_direct="1", vless_uuid="11111111-1111-4111-8111-111111111111")
+        self.config(vps_host="192.0.2.4", wan_direct="1", vless_uuid="11111111-1111-4111-8111-111111111111")
         result = self.run_shell("render_client_config --stdout")
         self.assertEqual(result.returncode, 0, result.stderr)
         config = json.loads(result.stdout)
@@ -608,17 +608,17 @@ post_json http://hub.example/api/heartbeat test-token "$TEST_ROOT/payload"
         for outbound in config["outbounds"]:
             if outbound["tag"].startswith("vps-"):
                 self.assertEqual(outbound["streamSettings"]["sockopt"], {"mark": 2097152, "interface": "pppoe-wan"})
-                self.assertEqual(outbound["settings"]["address"], "193.233.82.38")
+                self.assertEqual(outbound["settings"]["address"], "192.0.2.4")
             else:
                 self.assertNotIn("streamSettings", outbound)
 
     def test_cgi_saves_manual_auto_and_wan_flags_without_exposing_secrets(self):
         cgi = (ROOT / "files/www/cgi-bin/owrt-remote").read_text(encoding="utf-8").split('\nread_request\n')[0]
-        self.config(vps_host="193.233.82.38", vps_host_mode="auto")
+        self.config(vps_host="192.0.2.4", vps_host_mode="auto")
         commands = cgi + '''
 param() {
   case "$1" in
-    vps_host) echo 193.233.82.38 ;;
+    vps_host) echo 192.0.2.4 ;;
     wan_interface) echo wan ;;
     *) printf '' ;;
   esac

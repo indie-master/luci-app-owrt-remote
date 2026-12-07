@@ -1,4 +1,4 @@
-"""Belt-specific operations for the existing RouterUpdateManager queue."""
+"""Router Orchestrator-specific operations for the existing RouterUpdateManager queue."""
 import base64
 from functools import lru_cache
 import hashlib
@@ -11,7 +11,7 @@ import subprocess
 import time
 import tarfile
 
-from belt_release import KEY_FINGERPRINT, verify, verify_asset
+from belt_release import trust_pin, release_key, parse, verify, verify_asset
 
 COMMAND = "belt-signed"
 STAGE_LIMIT = 2 * 1024**2
@@ -19,8 +19,8 @@ ROUTER_TOOLS = "uci ubus jsonfilter openssl curl sha256sum readlink tar base64 s
 
 
 @lru_cache(maxsize=8)
-def cached_offer(raw, signature, key, key_inode, key_mtime, minimum, previous):
-    return verify(raw, signature, key, minimum=minimum, previous_digest=previous)
+def cached_offer(raw, signature, key, key_inode, key_mtime, minimum, previous, pin):
+    return verify(raw, signature, key, minimum=minimum, previous_digest=previous, expected_key=pin)
 
 
 def small(path, limit):
@@ -36,7 +36,7 @@ def offer(state, *, with_agent=False, with_proof=False):
     if pointer.exists():
         slot = small(pointer, 20).decode().strip()
         if not slot.isascii() or not slot.isdecimal() or not 1 <= int(slot) <= 999999999:
-            raise ValueError("Invalid Belt release slot")
+            raise ValueError("Invalid Router Orchestrator release slot")
         stage = state / "belt-release-cache" / ("belt-" + str(int(slot)))
     else:
         stage = state / "belt-release"
@@ -44,14 +44,15 @@ def offer(state, *, with_agent=False, with_proof=False):
     signature = small(stage / "belt-release.json.sig", 64)
     marker = state / "belt-hub-release.json"
     previous = json.loads(small(marker, 1024)) if marker.exists() else {}
-    key = state / "belt-agent-public-key.pem"
+    sequence = parse(raw)["sequence"]
+    key = release_key(state, sequence)
     identity = key.stat()
     if with_agent:
         data = verify(raw, signature, key, minimum=previous.get("sequence", 0),
                       previous_digest=previous.get("sha256"))
     else:
         data = cached_offer(raw, signature, key, identity.st_ino, identity.st_mtime_ns,
-                            previous.get("sequence", 0), previous.get("sha256"))
+                            previous.get("sequence", 0), previous.get("sha256"), trust_pin(sequence))
 
     if not with_agent:
         if with_proof:
@@ -70,7 +71,7 @@ def offer(state, *, with_agent=False, with_proof=False):
 def strict_ssh(args, state):
     path = state / "belt-known_hosts"
     if not path.is_file() or path.is_symlink() or path.stat().st_mode & 0o022:
-        raise ValueError("Install the operator-verified Belt SSH known_hosts first")
+        raise ValueError("Install the operator-verified Router Orchestrator SSH known_hosts first")
     return [("StrictHostKeyChecking=yes" if item == "StrictHostKeyChecking=no" else
              "UserKnownHostsFile=" + str(path) if item == "UserKnownHostsFile=/dev/null" else item)
             for item in args]
@@ -118,14 +119,14 @@ for tool in {ROUTER_TOOLS}; do
     command -v "$tool" >/dev/null || {{ echo "Required tool missing: $tool"; exit 1; }}
 done
 key=/etc/owrt-remote/belt-agent-public-key.pem
-[ -f "$key" ] && [ ! -L "$key" ] || {{ echo 'Belt public key needs trusted enrollment'; exit 1; }}
+[ -f "$key" ] && [ ! -L "$key" ] || {{ echo 'Router Orchestrator public key needs trusted enrollment'; exit 1; }}
 {identity_guard(row)}
 stage={shlex.quote(stage)}
 flash="$(df -Pk /root | awk 'END {{print $4}}')"
 case "$flash" in ''|*[!0-9]*) echo 'Cannot determine persistent Flash capacity'; exit 1 ;; esac
-[ "$flash" -ge {required} ] || {{ echo 'Insufficient Flash before staging the Belt bundle'; exit 1; }}
+[ "$flash" -ge {required} ] || {{ echo 'Insufficient Flash before staging the Router Orchestrator bundle'; exit 1; }}
 awk '/^MemAvailable:/ && $2 >= 16384 {{ok=1}} END {{exit !ok}}' /proc/meminfo ||
-    {{ echo 'Insufficient RAM before staging the Belt bundle'; exit 1; }}
+    {{ echo 'Insufficient RAM before staging the Router Orchestrator bundle'; exit 1; }}
 mkdir "$stage"
 trap 'rm -rf "$stage"' EXIT
 cd "$stage"
@@ -174,7 +175,7 @@ if command -v uci >/dev/null && command -v sha256sum >/dev/null; then
 fi
 key=/etc/owrt-remote/belt-agent-public-key.pem
 if [ -f "$key" ] && [ ! -L "$key" ]; then
-    if [ "$(openssl pkey -pubin -in "$key" -outform DER 2>/dev/null | sha256sum | awk '{{print $1}}')" = {KEY_FINGERPRINT} ]; then
+    if [ "$(openssl pkey -pubin -in "$key" -outform DER 2>/dev/null | sha256sum | awk '{{print $1}}')" = {trust_pin()} ]; then
         echo key=trusted
     else
         echo key=unexpected
