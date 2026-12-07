@@ -33,6 +33,7 @@ def small(path, limit):
 
 def offer(state, *, with_agent=False, with_proof=False):
     pointer = state / "belt-release-current"
+    slot = None
     if pointer.exists():
         slot = small(pointer, 20).decode().strip()
         if not slot.isascii() or not slot.isdecimal() or not 1 <= int(slot) <= 999999999:
@@ -45,6 +46,8 @@ def offer(state, *, with_agent=False, with_proof=False):
     marker = state / "belt-hub-release.json"
     previous = json.loads(small(marker, 1024)) if marker.exists() else {}
     sequence = parse(raw)["sequence"]
+    if slot is not None and sequence != int(slot):
+        raise ValueError("Signed catalogue sequence differs from the active slot")
     key = release_key(state, sequence)
     identity = key.stat()
     if with_agent:
@@ -143,7 +146,8 @@ sh ./install.sh check "$stage"
 """
 
 
-def audit_script(row):
+def audit_script(row, *, sequence=None):
+    pin = trust_pin(sequence) if sequence is not None else ""
     identity = hashlib.sha256("\0".join(str(row[key]) for key in ("id", "vless_uuid", "ssh_vless_uuid")).encode()).hexdigest()
     return rf"""
 printf 'tools='
@@ -175,7 +179,9 @@ if command -v uci >/dev/null && command -v sha256sum >/dev/null; then
 fi
 key=/etc/owrt-remote/belt-agent-public-key.pem
 if [ -f "$key" ] && [ ! -L "$key" ]; then
-    if [ "$(openssl pkey -pubin -in "$key" -outform DER 2>/dev/null | sha256sum | awk '{{print $1}}')" = {trust_pin()} ]; then
+    if [ -z {shlex.quote(pin)} ]; then
+        echo key=unverified
+    elif [ "$(openssl pkey -pubin -in "$key" -outform DER 2>/dev/null | sha256sum | awk '{{print $1}}')" = {shlex.quote(pin)} ]; then
         echo key=trusted
     else
         echo key=unexpected

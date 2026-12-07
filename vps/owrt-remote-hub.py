@@ -19419,7 +19419,13 @@ class RouterUpdateManager:
             return
         self._set(index, state="connecting", message="Проверяю устройство по закреплённому SSH host key")
         try:
-            output = self._ssh(row, audit_script(row), password, belt=True)
+            data, package = offer(STATE_DIR, with_agent=True)
+            flash = bundle_flash_kib(package)
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+            data = package = flash = None
+        try:
+            script = audit_script(row, sequence=data["sequence"] if data else None)
+            output = self._ssh(row, script, password, belt=True)
         except (ValueError, RuntimeError) as exc:
             self._set(index, state="error", message="SSH host key или подключение не подтверждены. " + self._ssh_error(exc, password))
             return
@@ -19429,11 +19435,6 @@ class RouterUpdateManager:
                 select 1 from {ROSTER}
                 where id=? and vless_uuid=? and legacy_allowed=0 and confirmed_at>0
                 """, (row["id"], row["vless_uuid"])).fetchone()
-        try:
-            data, package = offer(STATE_DIR, with_agent=True)
-            flash = bundle_flash_kib(package)
-        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
-            flash = None
         release = values.get("release", "")
         missing = values.get("tools", "").strip()
         blockers = []

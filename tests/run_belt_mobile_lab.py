@@ -50,6 +50,10 @@ def prep(root, private_dir):
     run(sys.executable, ROOT/"tools/ro_trust.py", "--store", trust,"authorize","--public",next_public,
         "--since",str(SEQ+1),"--old-key",key,"--new-key",new_key,"--proof",root/"transition.json")
     (root/"installation-id").write_text(json.loads((trust/"epochs.json").read_text())["installation"])
+    # Verify an actual forward manifest under the rotated key without committing another sequence.
+    forward = root / "next-agent"
+    b.prepare_bundle(forward, SEQ + 1, REV, signing_pin=release["fingerprint"](next_public))
+    b.sign(new_key, forward / "local.manifest")
     stage = root / "agent"
     b.prepare_bundle(stage, SEQ, REV, signing_pin=pin)
     # The disposable native lab uses its own key and x86_64 OpenWrt image.
@@ -322,7 +326,12 @@ def lab(image, interrupted=False, migration=False, recovery=False):
                     old=$(sha256sum "$key")
                     for action in check apply apply undo; do
                         sh /src/tools/ro_rotate_agent_key.sh "$action" "$proof" "$public" "$id" >/dev/null
-                        if [ "$action" = apply ]; then cmp "$key" "$public"; fi
+                        if [ "$action" = apply ]; then
+                            cmp "$key" "$public"
+                            cd /lab/next-agent
+                            openssl pkeyutl -verify -pubin -inkey "$key" -rawin -in local.manifest -sigfile local.manifest.sig >/dev/null
+                            grep -Fqx "$(sha256sum install.sh | awk '{print $1}')  install.sh" local.manifest
+                        fi
                     done
                     test "$old" = "$(sha256sum "$key")"
                 """)

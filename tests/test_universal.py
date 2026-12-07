@@ -20,6 +20,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "tools"), str(ROOT / "docker/hub")]
 import belt_release
+import belt_fleet_update
 import privacy_gate
 import belt_mobile
 import fetch_belt_release
@@ -72,6 +73,10 @@ class UniversalTests(unittest.TestCase):
         with patch.dict(os.environ, RO_TRUST_DIR=str(stores[0])):
             self.assertEqual(belt_release.trust_pin(6), a[2].read_text())
             self.assertEqual(belt_release.trust_pin(7), b[2].read_text())
+            row = {"id":"fixture","vless_uuid":"first","ssh_vless_uuid":"second"}
+            self.assertIn(a[2].read_text(), belt_fleet_update.audit_script(row, sequence=6))
+            self.assertIn(b[2].read_text(), belt_fleet_update.audit_script(row, sequence=7))
+            self.assertNotIn(b[2].read_text(), belt_fleet_update.audit_script(row, sequence=6))
             data = json.loads((ROOT / "deploy/belt/release-input.json").read_text())
             data.update(
                 schema=1,
