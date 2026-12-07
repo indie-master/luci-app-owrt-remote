@@ -19,7 +19,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "docker/hub"))
 sys.path.insert(0, str(ROOT / "tools"))
-from belt_release import ASSETS, COMPATIBILITY, FORK, trust_pin, file_info, parse, verify
+from belt_release import ASSETS, COMPATIBILITY, FORK, trust_pin, file_info, fingerprint, parse, verify
 
 spec = importlib.util.spec_from_file_location("builder", ROOT / "scripts/prepare-belt-v126-agent.py")
 builder = importlib.util.module_from_spec(spec)
@@ -317,10 +317,9 @@ def sign_candidate(run, revision, key, destination, local_zip=None, artifact_id=
         signer = read_offline_key(key, private=True)
         public_key = signer.public_key()
         public = root / "public.pem"
-        public_der = public_key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
-        if hashlib.sha256(public_der).hexdigest() != pin:
-            raise ValueError("Signing key differs from the enrolled Router Orchestrator key")
         public.write_bytes(public_key.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+        if fingerprint(public) != pin:
+            raise ValueError("Signing key differs from the enrolled Router Orchestrator key")
         output = root / "release"
         output.mkdir()
         # Only the reviewed templates are specialised on the offline signer.
