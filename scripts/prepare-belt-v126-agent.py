@@ -174,6 +174,87 @@ def branded_agent_ui(name, data, product, upstream, sequence):
         return replace(data.decode(), '"title": "OWRT Hub"', '"title": "Router Orchestrator"').encode()
     return data
 
+
+def client_update_asset(source):
+    source = replace(source, "(data.version ? ' · В GitHub: ' + data.version : '')",
+                     "(data.status === 'available' && data.version ? ' · Подписанный каталог HUB: ' + data.version : '')")
+    source = replace(source, "install.hidden = data.status !== 'available';",
+                     "install.hidden = data.remote_install || data.status !== 'available';")
+    source = replace(source, "if (pendingInstall || !job || job.status !== 'available') return;",
+                     "if (pendingInstall || !job || job.remote_install || job.status !== 'available') return;")
+    # Keep the existing explicit check button. A page visit must not contact HUB.
+    return replace(source, """  poll().then(function (data) {
+    if (data && (data.status === 'idle' || data.status === 'succeeded' || (!busy() && Date.now() / 1000 - (data.updated_at || 0) > 600))) checkNow();
+  });""", "")
+
+
+def client_panel(source):
+    start = source.index("render_donate_page() {")
+    end = source.index("render_page() {", start)
+    source = source[:start] + (ASSETS / "client-overview.sh").read_text() + "\n" + source[end:]
+    source = replace(source, "\tdonate) render_donate_page; exit 0 ;;\n", "")
+    start = source.index('    <div class="routerNavCaption">Сообщество</div>')
+    end = source.index("  </nav>", start)
+    source = source[:start] + source[end:]
+    source = replace(source, 'action="$(param action)"\n\nif [ "$action" = panel_update ]; then',
+                     'action="$(param action)"\n\nif [ "$action" = overview ]; then client_overview_json; exit 0; fi'
+                     '\n\nif [ "$action" = panel_update ]; then')
+    source = replace(source, 'if xray_running; then\n\t\txray_state=', 'client_overview\n\tif [ "$xray_state" = running ]; then'
+                     '\n\t\txray_state=')
+    source = replace(source, 'xray_state="Остановлен"\n\t\txray_tone="bad"',
+                     'case "$xray_state" in stopped) xray_state="Остановлен" ;; *) xray_state="Не подтверждено" ;; esac'
+                     '\n\t\txray_tone="warn"')
+    start = source.index('<span>Router ID: $(h "$router_id")</span></div>')
+    end = source.index('  <section class="grid" id="routerStatus">', start)
+    source = source[:start] + """</div>
+  <details class="panel"><summary>Версии и сведения об установке</summary>
+    <p>Продукт · $(h "${product_version:-—}")</p><p>Агент · $(h "${agent_version:-—}")</p>
+    <p>Подписанная сборка · $(h "${build_sequence:-—}")</p><p>Xray · $(h "${xray_version:-—}")</p>
+    <p><a href="https://github.com/kzolotarev95/luci-app-owrt-remote" rel="noreferrer">Upstream · luci-app-owrt-remote</a> $(h "${upstream_version:-—}")</p>
+    <label>Технический ID <input readonly value="$(h "$router_id")" onclick="this.select()"></label>
+  </details>
+""" + source[end:]
+    source = replace(source, '\tmetric "Сервис procd" "$service_state" "$service_tone"',
+                     """	case "$agent_state" in
+		running) metric "Служба агента" "Работает" good ;;
+		stopped) metric "Служба агента" "Остановлена" warn ;;
+		*) metric "Служба агента" "Не подтверждено" warn ;;
+	esac
+	metric "Автозапуск" "$service_state" "$service_tone"
+	case "$hub_state" in
+		acknowledged) metric "Heartbeat" "Последний подтверждён HUB" ;;
+		authorization) metric "Heartbeat" "HUB отклонил учётные данные" warn ;;
+		network) metric "Heartbeat" "Последняя попытка: HUB недоступен" warn ;;
+		tls) metric "Heartbeat" "Последняя попытка: ошибка TLS" warn ;;
+		unconfigured) metric "Heartbeat" "Адрес HUB не настроен" ;;
+		failed) metric "Heartbeat" "Последняя попытка не удалась" warn ;;
+		*) metric "Heartbeat" "Подтверждения пока нет" ;;
+	esac
+	metric "Каналы LuCI и SSH" "Проверяются в HUB"
+""".rstrip())
+    source = source.replace("Xray туннель", "Процесс Xray").replace("Xray настройки", "Настройки Xray")
+    source = source.replace("Обновление панели", "Обновление агента").replace("Проверить обновление панели", "Проверить обновление агента")
+    source = source.replace("Запустить Remote", "Запустить агент").replace("Остановить Remote", "Остановить агент").replace("Перезапустить Remote", "Перезапустить агент")
+    source = source.replace("например http://VPS_IP:8088.", "из мастера установки в HUB.")
+    source = source.replace('Доступная сборка проверяется по подписанному каталогу HUB.',
+                            'Для первой установки используйте мастер установки в HUB. Fleet Updater обновляет агент по подписанному каталогу. Xray управляется отдельно.')
+    source = replace(source, '<button class="btn clearBtn" name="action" value="clear_config">Очистить Конфигурацию</button>',
+                     '<button class="btn clearBtn" name="action" value="clear_config"'
+                     """ onclick="return confirm('Сброс удалит параметры подключения и может оборвать удалённый доступ. Продолжить?')">Сбросить подключение</button>""")
+    source = replace(source, '      <div class="formgrid">\nEOF\n\tfield router_id',
+                     '      <details class="clientAdvanced"><summary>Расширенные параметры подключения</summary><div class="formgrid">\nEOF\n\tfield router_id')
+    source = replace(source, '      </div>\n      <div class="actions saveActions">', '      </div></details>\n      <div class="actions saveActions">')
+    source = replace(source, '</style>\n</head>\n<body class="routerShell">', """.routerShell :is(.panel,.formgrid,.metricLine,.routerConnectionNode){min-width:0;overflow-wrap:anywhere}
+.routerShell .clientAdvanced>summary,.routerShell details>summary{cursor:pointer;padding:12px 0}
+.routerShell details input[readonly]{width:100%;max-width:28rem;box-sizing:border-box;font-size:16px}
+@media(max-width:600px){.routerShell .formgrid{grid-template-columns:1fr}.routerShell .routerTopActions{min-width:0;flex-wrap:wrap}
+.routerShell :is(input:not([type=checkbox]),select,textarea){font-size:16px}}
+</style>
+</head>
+<body class="routerShell">""")
+    return source
+
+
 def build(output, key):
     public = subprocess.check_output(["openssl", "pkey", "-in", str(key), "-pubout"])
     kind = subprocess.check_output(["openssl", "pkey", "-pubin", "-noout", "-text_pub"], input=public)
@@ -222,6 +303,7 @@ def prepare_bundle(stage, sequence=None, revision=None, signing_pin=None):
         if not all(re.fullmatch(r"[0-9][0-9A-Za-z.-]{0,40}", product[field])
                    for field in ("product_version", "agent_version")):
             raise ValueError("Invalid product or agent presentation version")
+    transform_update_ui = client_update_asset if sequence is not None and sequence >= 9 else update_ui
     for name, mode in files.items():
         if name == "usr/share/owrt-remote/belt-agent-build":
             data = f"{sequence} {revision}\n".encode()
@@ -237,8 +319,24 @@ def prepare_bundle(stage, sequence=None, revision=None, signing_pin=None):
             data = (ROOT / "files" / name).read_bytes()
         if product:
             data = branded_agent_ui(name, data, product, reviewed["upstream_tag"], sequence)
+        if sequence is not None and sequence >= 9:
+            if name == "www/luci-static/resources/view/owrt_remote.js":
+                data = (ASSETS / "luci-overview.js").read_bytes()
+            elif name == "www/cgi-bin/owrt-remote":
+                data = client_panel(data.decode()).encode()
         if name == "usr/sbin/owrt-remote":
-            data = agent_source(data.decode()).encode()
+            source = agent_source(data.decode())
+            if sequence is not None and sequence >= 9:
+                source = replace(source, "\tdoctor)\n", """	xray-status)
+		if xray_running; then printf 'running\\n'; else printf 'stopped\\n'; fi
+		;;
+	xray-version)
+		binary="$(xray_bin_path)"
+		[ -x "$binary" ] && "$binary" version
+		;;
+	doctor)
+""")
+            data = source.encode()
         if name == "usr/lib/owrt-remote/control.sh":
             data = control_source(data.decode()).encode()
         if name == "usr/lib/owrt-remote/logs.sh" and sequence is not None and sequence >= 4:
@@ -268,13 +366,13 @@ def prepare_bundle(stage, sequence=None, revision=None, signing_pin=None):
                               and b't.me/+' not in line
                               and b'<div class="routerNavCaption">' not in line
                               and b'<div class="routerNavSep">' not in line)
-            asset = hashlib.sha256(update_ui((ROOT / "files/www/luci-static/resources/owrt_remote_update.js").read_text()).encode()).hexdigest()[:16]
+            asset = hashlib.sha256(transform_update_ui((ROOT / "files/www/luci-static/resources/owrt_remote_update.js").read_text()).encode()).hexdigest()[:16]
             data, count = re.subn(rb'(?m)^OWRT_REMOTE_UPDATE_ASSET_VERSION="[^"]*"$',
                                   f'OWRT_REMOTE_UPDATE_ASSET_VERSION="{asset}"'.encode(), data)
             if count != 1:
                 raise ValueError("Unexpected upstream update UI cache key")
         if name == "www/luci-static/resources/owrt_remote_update.js":
-            data = update_ui(data.decode()).encode()
+            data = transform_update_ui(data.decode()).encode()
         path = stage / "files" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         data = data.replace(b"@RO_TRUST_SHA256@", pin.encode())

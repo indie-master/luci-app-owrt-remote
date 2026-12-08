@@ -12,12 +12,15 @@ sequence=${build%% *}
 case "$sequence" in ''|0[0-9]*|*[!0-9]*) ;; *) [ "${#sequence}" -gt 9 ] || installed=$sequence ;; esac
 
 case "${1:-}" in
-    status|check) ;;
+    status|check|cached) ;;
     *) printf '{"ok":false,"status":"failed","error":"Для установки используйте Fleet Updater в HUB."}\n'; exit 2 ;;
 esac
 reply() {
-    printf '{"ok":true,"status":"%s","installed_version":"Router Orchestrator %s","version":"%s","remote_install":true,"message":"%s"}\n' \
-        "$1" "$installed" "$2" "$3"
+    local offer='' installed_label='Не подтверждена'
+    [ "$installed" = 0 ] || installed_label="Подписанная сборка $installed"
+    [ "$1" != available ] || offer=$available
+    printf '{"ok":true,"status":"%s","installed_version":"%s","version":"%s","available_sequence":"%s","remote_install":true,"message":"%s"}\n' \
+        "$1" "$installed_label" "$2" "$offer" "$3"
 }
 
 if [ ! -f "$key" ] || [ -L "$key" ]; then
@@ -65,7 +68,7 @@ if [ -f "$cache" ] && [ ! -L "$cache" ] && verify "$cache"; then
     cached=$available
     old_hash=$catalog_hash
 fi
-if [ "$1" = check ] || [ "$cached" -eq 0 ]; then
+if [ "$1" = check ]; then
     hub="$(uci -q get owrtremote.main.hub_url || true)"
     case "$hub" in
         https://*)
@@ -77,10 +80,23 @@ if [ "$1" = check ] || [ "$cached" -eq 0 ]; then
             fi ;;
     esac
 fi
-if ! verify "$cache"; then
+compatible() {
+    local release abi
+    release="$(sed -n "s/^DISTRIB_RELEASE='\([^']*\)'$/\1/p" "$root/etc/openwrt_release" 2>/dev/null || true)"
+    abi="$(sed -n "s/^DISTRIB_ARCH='\([^']*\)'$/\1/p" "$root/etc/openwrt_release" 2>/dev/null || true)"
+    case "$abi" in aarch64_cortex-a53|mipsel_24kc) ;; *) return 1 ;; esac
+    case "$release" in 23.05.*|24.10.*) ;; *) return 1 ;; esac
+    jsonfilter -i "$scratch/catalog" -e '@.compatibility.openwrt[*]' | grep -Fxq "${release%.*}"
+}
+
+if [ -L "$cache" ] || ! verify "$cache"; then
     reply idle '' 'Проверенный каталог Router Orchestrator пока недоступен.'
 elif [ "$available" -gt "$installed" ]; then
-    reply available "Router Orchestrator $available ($available_tag)" 'Доступна подписанная сборка. Для установки используйте Fleet Updater в HUB.'
+    if compatible; then
+        reply available "$available ($available_tag)" 'Доступна подписанная сборка. Для установки используйте Fleet Updater в HUB.'
+    else
+        reply idle '' 'Проверенный каталог не подтверждает совместимость этой платформы.'
+    fi
 elif [ "$available" -eq "$installed" ]; then
     reply current "Router Orchestrator $available ($available_tag)" 'Установлена последняя проверенная сборка Router Orchestrator.'
 else

@@ -80,7 +80,8 @@ jobs:
       BELT_SOURCE: 7ff2cf43e2b400f1858d33a497110e2e161b4294
       BRIDGE_SOURCE: daca8a5d35b7dbaf9959a379d19ed986aa942cc2
       AGENT01_BASE: 42d1fc7d80f7b89a7bb9fe8ab77477de006f0aad
-      PRODUCTION_BASE: 78e3fbdf706d2ea7e6312d9570c4330c781b656f
+      PRODUCTION_BASE: bd0dd7ebb06f39fdd953d16d0904d34d8ad08830
+      AGENT_SEQUENCE_SEVEN: 78e3fbdf706d2ea7e6312d9570c4330c781b656f
       UCI: 74f6277aabffc943d026f406df57c22595134c42
       BUSYBOX_IMAGE: busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
       XRAY: ghcr.io/xtls/xray-core@sha256:447ffc750a0b87d6e4f2c38425f68105bfc8c789e59c22d83b94eb7e1e648c50
@@ -99,7 +100,7 @@ jobs:
           python3 scripts/embed-hub-language.py --check
           python3 -m unittest tests.test_v126_tls_default tests.test_security_revision tests.test_reverse_firewall tests.test_xray_port_ownership tests.test_hub_update tests.test_hub_update_components tests.test_file_manager tests.test_mobile_api.MobileApiTests
           git fetch --no-tags --depth=1 origin "$BELT_SOURCE" 74ceaa7c0d77e28fcc783d75806bef4777add87e e2efaf4a615efd52bb788a7c5ef3d9b97ef21deb 8975bf62f7dde46980c5bfea1642e6238d916ded 990ed6897bdaf0c3208c37b746b048e16ff39f87 5b3aff578c83d4965a26f05da8dde3ab766f0fca 87f77c1eb7c03e47ea3391cb5e358d97ab13461c 2ca5ddffabe2def78d3089ac2ff44011a3ec6f08
-          PYTHONPATH=tests:vps:docker/hub python3 -m unittest tests.test_universal tests.test_belt_upgrade_command tests.test_belt_release_pipeline tests.test_router_updates
+          PYTHONPATH=tests:vps:docker/hub python3 -m unittest tests.test_universal tests.test_ro_client_ui tests.test_belt_upgrade_command tests.test_belt_release_pipeline tests.test_router_updates
       - name: Check installer at six Chromium viewport widths
         run: python3 tests/check_belt_install_browser.py --chrome-driver
       - name: Exercise dependency preparation on BusyBox without stat or timeout
@@ -132,7 +133,7 @@ jobs:
           fixture=$(mktemp -d)
           trap 'rm -rf -- "$fixture"' EXIT
           chmod 755 "$fixture"
-          git fetch --no-tags --depth=1 origin "$BELT_SOURCE" "$BRIDGE_SOURCE" "$PRODUCTION_BASE" "$AGENT01_BASE"
+          git fetch --no-tags --depth=1 origin "$BELT_SOURCE" "$BRIDGE_SOURCE" "$PRODUCTION_BASE" "$AGENT01_BASE" "$AGENT_SEQUENCE_SEVEN"
           git show "$BELT_SOURCE:vps/owrt-remote-hub.py" > "$fixture/belt.py"
           git show "$BRIDGE_SOURCE:vps/owrt-remote-hub.py" > "$fixture/bridge.py"
           git show "$BRIDGE_SOURCE:docker/hub/belt_token_bridge.py" > "$fixture/belt_token_bridge.py"
