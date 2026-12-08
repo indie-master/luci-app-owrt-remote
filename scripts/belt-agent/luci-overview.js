@@ -72,7 +72,7 @@ return view.extend({
 			E('p', {}, _('Install using the router wizard in HUB. Update the agent using Fleet Updater. Xray is managed separately.')),
 			E('p', {}, E('a', {'href':'https://github.com/kzolotarev95/luci-app-owrt-remote', 'rel':'noreferrer'},
 				'Upstream · luci-app-owrt-remote'))
-		]);
+		].filter(Boolean));
 	},
 
 	handleSaveApply: null,
