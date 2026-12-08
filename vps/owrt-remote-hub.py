@@ -7468,8 +7468,18 @@ HUB_DASHBOARD_VANTAGE_CSS = r'''
 .hubDashboard .cardBody .routerCardGroup{margin:8px 0}
 .hubDashboard .hubInstallEntry{display:inline-flex;align-items:center;justify-content:center;min-height:44px;text-align:center;border-color:var(--cyan);color:var(--text);white-space:normal}
 .hubDashboard .hubVantageIntro{flex-wrap:wrap}
-.hubDashboard .status.pending,.hubDashboard .hubNetworkBranch.is-pending .hubNetworkBranchState{color:var(--muted)}
-.hubDashboard .hubNetworkLegendPending::before{background:var(--muted)}
+.hubDashboard .hubKpiRow .statCard.pending::before{background:var(--amber)}
+.hubDashboard .status.pending{color:var(--amber);border-color:color-mix(in srgb,var(--amber) 40%,var(--line));background:color-mix(in srgb,var(--amber) 10%,var(--panel))}
+.hubDashboard .status.pending i{background:var(--amber);box-shadow:none;animation:none}
+.hubDashboard .hubNetworkBranch.is-pending :is(.hubNetworkBranchState,.hubNetworkIcon){color:var(--amber)}
+.hubDashboard .hubNetworkWire.is-pending{stroke:var(--amber);stroke-dasharray:3 5}
+.hubDashboard #routerForm{align-items:center;gap:8px}
+.hubDashboard #routerForm :is(input,select,button){min-height:36px;padding:7px 10px;box-sizing:border-box}
+.hubDashboard #routerForm>p{grid-column:1/-1;margin:0;color:var(--muted);overflow-wrap:anywhere}
+.hubDashboard .routerFormHead{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-block:8px}
+@media(max-width:767px){
+ .hubDashboard #routerForm :is(input,select,button),.hubDashboard #routerFormClose{min-height:44px}
+}
 .hubDashboard .hubNavItem.hubNavDonate,.hubDashboard .hubNavItem.hubNavDonate:hover,.hubDashboard .hubNavItem.hubNavDonate:focus-visible{color:var(--amber)}
 .hubDashboard .hubShellTopbar{min-height:53px;margin-bottom:19px;padding:0 0 14px;border:0;border-bottom:1px solid var(--line);border-radius:0;background:none}
 .hubDashboard #hubUpdateBtnDesktop,.hubDashboard #hubUpdateBtnMobile{border-radius:6px;background:var(--panel);border-color:var(--line)}
@@ -7480,11 +7490,10 @@ HUB_DASHBOARD_VANTAGE_CSS = r'''
 .hubDashboard .hubVantageIntro[data-attention="true"] .hubIntroDot{background:var(--amber);box-shadow:0 0 18px color-mix(in srgb,var(--amber) 30%,transparent)}
 .hubDashboard .hubVantageIntro p{margin:6px 0 0 19px;color:var(--muted);font-size:11px!important}
 .hubDashboard .hubMapMotionButton{display:flex;align-items:center;gap:7px;flex:none;padding:7px 10px;min-height:31px;border:1px solid var(--line);background:var(--panel);border-radius:6px;color:var(--muted);font-size:10px!important}
-.hubDashboard .hubKpiRow{display:grid;grid-template-columns:minmax(0,4fr) minmax(0,2fr);gap:10px;margin-bottom:14px}
-.hubDashboard .hubKpiRow .routerStats{margin:0;gap:10px}
+.hubDashboard .hubKpiRow{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:10px;margin-bottom:14px}
+.hubDashboard .hubKpiRow :is(.routerStats,.hubExtraStats){display:contents}
 .hubDashboard .hubKpiRow:has(>.routerStats[hidden]){display:none}
 html[data-hub-stats-hidden="1"] .hubDashboard .hubKpiRow{display:none}
-.hubDashboard .hubExtraStats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;min-width:0}
 .hubDashboard .hubKpiRow .statCard{position:relative;min-height:84px;border-radius:8px;padding:9px 9px 12px;background:var(--panel);overflow:visible}
 .hubDashboard .statCardHead{min-height:14px}
 .hubDashboard .hubKpiRow .statCardHead span{font-size:9px!important;text-transform:uppercase;letter-spacing:.055em;font-weight:550!important}
@@ -7589,8 +7598,7 @@ html[data-hub-design] .hubDashboard :is(#routerForm button[type="submit"],.actio
 @media(min-width:681px) and (max-width:1180px){
  .hubDashboard .wrap{padding-left:222px;padding-right:16px}
  .hubDashboard .hubSidebar{width:190px;left:16px}
- .hubDashboard .hubKpiRow{grid-template-columns:1fr}
- .hubDashboard .hubExtraStats{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .hubDashboard .hubKpiRow{grid-template-columns:repeat(4,minmax(0,1fr))}
  .hubDashboard .hubExtraStats .statCard{min-height:80px}
  .hubDashboard .hubVantageIntro h1{font-size:15px!important}
 }
@@ -7604,9 +7612,7 @@ html[data-hub-design] .hubDashboard :is(#routerForm button[type="submit"],.actio
  .hubDashboard .hubVantageIntro p{font-size:10px!important;margin-left:14px;max-width:260px}
  .hubDashboard .hubMapMotionButton{width:30px;min-height:30px;padding:6px;justify-content:center}
  .hubDashboard .hubMapMotionButton span{display:none}
- .hubDashboard .hubKpiRow{grid-template-columns:1fr;gap:8px;margin-bottom:12px}
- .hubDashboard .hubKpiRow .routerStats{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
- .hubDashboard .hubExtraStats{gap:8px}
+ .hubDashboard .hubKpiRow{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:12px}
  .hubDashboard .hubKpiRow .statCard{min-height:80px;padding:8px 8px 12px}
  .hubDashboard .hubKpiRow .statCard strong,.hubDashboard .hubExtraStats .vpsResource strong{font-size:21px!important}
  .hubDashboard .hubOverview{grid-template-columns:1fr;gap:14px;margin-bottom:18px}
@@ -7635,7 +7641,7 @@ html[data-hub-design="lite"] .hubDashboard .hubIntroDot{box-shadow:none}
 @media(min-width:1025px){html:not([data-hub-ios="1"]) .hubDashboard .hubDiskPanel{justify-content:flex-start}html:not([data-hub-ios="1"]) .hubDashboard .hubDiskPanel>#hubDiskBody{flex:1;display:flex;flex-direction:column;justify-content:center}html:not([data-hub-ios="1"]) .hubDashboard .hubDiskPanel .hubDiskBanner{flex:1;padding:12px 0}html:not([data-hub-ios="1"]) .hubDashboard .hubDiskPanel .hubOverviewFoot{flex:none}}
 /* Standalone iOS keeps readable numbers in a smaller statistics block. */
 @media(max-width:1024px){
- html[data-hub-ios="1"] .hubDashboard .hubKpiRow{grid-template-columns:1fr;gap:6px;margin-bottom:10px}
+ html[data-hub-ios="1"] .hubDashboard .hubKpiRow{gap:6px;margin-bottom:10px}
  html[data-hub-ios="1"] .hubDashboard .hubKpiRow .routerStats,html[data-hub-ios="1"] .hubDashboard .hubExtraStats{gap:6px}
  html[data-hub-ios="1"] .hubDashboard .hubKpiRow .statCard{min-height:66px;padding:6px 6px 9px}
  html[data-hub-ios="1"] .hubDashboard .hubKpiRow .statCard.has-kpi-spark{min-height:78px;padding-bottom:22px}
@@ -7680,6 +7686,7 @@ HUB_DASHBOARD_NETWORK_CSS = r'''
 .hubDashboard .hubNetworkLegendItem{display:inline-flex;align-items:center;gap:5px}
 .hubDashboard .hubNetworkLegendItem::before{content:"";width:5px;height:5px;border-radius:50%;background:var(--green)}
 .hubDashboard .hubNetworkLegendOffline::before{background:var(--red)}
+.hubDashboard .hubNetworkLegendPending::before{background:var(--amber)}
 .hubDashboard .hubNetworkStage{--hub-network-height:245px;position:relative;min-height:var(--hub-network-height);margin:0 16px;background-image:radial-gradient(color-mix(in srgb,var(--line) 80%,transparent) .65px,transparent .65px);background-size:15px 15px}
 .hubDashboard .hubNetworkWires{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible}
 .hubDashboard .hubNetworkWire,.hubDashboard .hubNetworkPulse{fill:none;stroke:color-mix(in srgb,var(--green) 38%,var(--line));stroke-width:1;vector-effect:non-scaling-stroke;stroke-linecap:round}
@@ -7934,7 +7941,7 @@ HUB_DASHBOARD_NETWORK_JS = r'''
         var geometry = routers.map(function (router) {
           var target = savedItems.get(idOf(router)).firstElementChild.getBoundingClientRect();
           var left = target.left + target.width / 2 < source.left + source.width / 2;
-          return {x: (left ? target.right : target.left) - box.left, y: target.top + target.height / 2 - box.top, offline: !onlineOf(router) && !router.awaiting_connection};
+          return {x: (left ? target.right : target.left) - box.left, y: target.top + target.height / 2 - box.top, state: networkState(router)};
         });
         var mobileSignature = JSON.stringify([box.width, box.height, sx, sy, geometry]);
         if (mobileSignature === viewSignature) return;
@@ -7945,32 +7952,36 @@ HUB_DASHBOARD_NETWORK_JS = r'''
           var bend = Math.min(6, Math.abs(target.x - sx));
           var d = 'M' + sx + ' ' + sy + ' V' + (target.y - bend) +
             ' Q' + sx + ' ' + target.y + ' ' + (sx + (target.x < sx ? -bend : bend)) + ' ' + target.y + ' H' + target.x;
-          wire(d, target.offline, false);
-          if (!target.offline) wire(d, false, true);
+          wire(d, target.state);
+          if (target.state === 'online') wire(d, 'online', true);
         });
         return;
       }
       var rowCount = routers.length;
       var height = Math.max(245, rowCount * 59 + 26);
-      var pathsSignature = routers.map(function (router) { return onlineOf(router) ? '1' : '0'; }).join('');
+      var pathsSignature = routers.map(networkState).join(',');
       if (pathsSignature === viewSignature) return;
       viewSignature = pathsSignature;
       stage.style.setProperty('--hub-network-height', height + 'px');
       wires.setAttribute('viewBox', '0 0 1000 ' + height);
       wires.replaceChildren();
-      wire('M230 ' + height / 2 + ' H280', false, false);
-      wire('M230 ' + height / 2 + ' H280', false, true);
+      wire('M230 ' + height / 2 + ' H280', 'online');
+      wire('M230 ' + height / 2 + ' H280', 'online', true);
       routers.forEach(function (router, index) {
         var y = rowCount <= 1 ? height / 2 : 34 + index * (height - 68) / (rowCount - 1);
         var d = 'M520 ' + height / 2 + ' C575 ' + height / 2 + ' 588 ' + y + ' 640 ' + y;
-        wire(d, !onlineOf(router) && !router.awaiting_connection, false);
-        if (onlineOf(router)) wire(d, false, true);
+        wire(d, networkState(router));
+        if (onlineOf(router)) wire(d, 'online', true);
       });
     }
 
-    function wire(d, offline, pulse) {
+    function networkState(router) {
+      return router.awaiting_connection ? 'pending' : onlineOf(router) ? 'online' : 'offline';
+    }
+
+    function wire(d, state, pulse = false) {
       var path = document.createElementNS(SVG_NS, 'path');
-      path.setAttribute('class', pulse ? 'hubNetworkPulse' : 'hubNetworkWire' + (offline ? ' is-offline' : ''));
+      path.setAttribute('class', pulse ? 'hubNetworkPulse' : 'hubNetworkWire is-' + state);
       path.setAttribute('d', d);
       if (pulse) path.style.animationDelay = String(-wires.childNodes.length * .24) + 's';
       wires.appendChild(path);
@@ -8211,7 +8222,8 @@ function renderHubRouterQuickMetrics(router) {
   const temperature = online ? String(temperatureValueForRouter(router)).trim() : '';
   const temp = /^-?\d+(?:[.,]\d+)?(?:\s*°?\s*C)?$/i.test(temperature)
     ? temperature.replace(/\s*°?\s*C$/i, '') + ' °C' : '—';
-  return `<div class="routerQuickMetrics"><div><span>Xray</span><b data-xray="${escapeAttr(xray)}">${escapeHtml(online ? statusRu(xray) : 'Нет связи')}</b></div><div><span>ОЗУ</span><b>${used}</b></div><div><span>Температура</span><b>${escapeHtml(temp)}</b></div></div>`;
+  const xrayLabel = router.awaiting_connection ? 'Ожидает агента' : online ? statusRu(xray) : 'Нет связи';
+  return `<div class="routerQuickMetrics"><div><span>Xray</span><b data-xray="${escapeAttr(xray)}">${escapeHtml(xrayLabel)}</b></div><div><span>ОЗУ</span><b>${used}</b></div><div><span>Температура</span><b>${escapeHtml(temp)}</b></div></div>`;
 }
 
 /* Five minutes of actual observations; a bounded tab cache survives reload. */
@@ -8931,7 +8943,7 @@ function updateHubSidebarSummary(list) {
 }
 
 function renderHubAvailability(list) {
-  const routers = Array.isArray(list) ? list : [];
+  const routers = Array.isArray(list) ? list.filter(router => !router.awaiting_connection) : [];
   const online = routers.filter(router => Boolean(router.online)).length;
   const history = window.HUB_AVAILABILITY;
   const now = history && Number.isFinite(history.to)
@@ -9209,6 +9221,12 @@ function initHubSidebar() {
       if (!dialog.hidden) trapFocus(event, dialog);
       else if (mobileLayoutMq.matches && sidebar.classList.contains('is-open')) trapFocus(event, sidebar);
     }
+  });
+  const addRouter = document.getElementById('hubAddRouter');
+  document.getElementById('routerFormClose').addEventListener('click', () => {
+    routerFormWrap.hidden = true;
+    updateRouterFormToggle();
+    (mobileLayoutMq.matches ? menu : addRouter).focus({preventScroll:true});
   });
   const showAdd = () => {
     if (!authCanAddRouter()) return;
@@ -9868,6 +9886,7 @@ input,select{{min-width:0;border:1px solid var(--line);border-radius:8px;padding
 
   <button class="routerFormToggle primary" id="routerFormToggle" type="button" hidden>Открыть добавление</button>
   <div class="routerFormWrap" id="routerFormWrap" hidden>
+  <div class="routerFormHead"><strong>Ручное добавление роутера</strong><button class="btn" type="button" id="routerFormClose">Закрыть форму</button></div>
   <section class="routerCsvPanel" id="routerCsvPanel" aria-label="Импорт роутеров CSV" hidden>
     <p class="routerCsvHint">CSV до 256 КиБ. Существующие карточки не заменяются.</p>
     <p class="routerCsvColumns"><span>Столбцы:</span> <code>id, name, role, vps_host, admin_host, admin_port, ssh_host, ssh_port</code></p>
@@ -11869,7 +11888,7 @@ function renderRouterStats(list) {{
     `<article class="statCard total"><div class="statCardHead"><span>Всего роутеров</span></div><div class="statValueRow"><strong>${{total}}</strong></div><em>в хабе</em></article>`,
     `<article class="statCard online"><div class="statCardHead"><span>В сети</span></div><div class="statValueRow"><strong>${{online}}</strong></div><em>heartbeat активен</em></article>`,
     offlineCard,
-    ...(pending ? [`<article class="statCard pending"><div class="statCardHead"><span>Ожидает подключения</span></div><div class="statValueRow"><strong>${{pending}}</strong></div><em>до первого heartbeat</em></article>`] : []),
+    `<article class="statCard pending"><div class="statCardHead"><span>Ожидает подключения</span></div><div class="statValueRow"><strong>${{pending}}</strong></div><em>до первого heartbeat</em></article>`,
     `<article class="statCard xray"><div class="statCardHead"><span>Xray запущен</span></div><div class="statValueRow"><strong>${{list.filter(r => r.online && (r.status || {{}}).xray === 'running').length}}</strong></div><em>по данным роутеров в сети</em></article>`
   ].join('');
   window.HubKpiSparks?.renderRouterCards();

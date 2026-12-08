@@ -261,15 +261,15 @@ def verify_detached_update(directory, port, identity, known):
 
         def accept_direct_upgrade(label, expected):
             # Each physical router has one rollback checkpoint per target
-            # build. Branch the fixture before any sequence 7 trial.
+            # build. Branch the fixture before any sequence 8 trial.
             target = directory / label
             shutil.copytree(device, target, symlinks=True)
             direct_build = target / build.relative_to(device)
-            subprocess.run(remote + [action(7, "install", target)], check=True, stdout=subprocess.DEVNULL)
-            assert direct_build.read_text().startswith("7 ")
-            subprocess.run(remote + [action(7, "rollback", target)], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(remote + [action(8, "install", target)], check=True, stdout=subprocess.DEVNULL)
+            assert direct_build.read_text().startswith("8 ")
+            subprocess.run(remote + [action(8, "rollback", target)], check=True, stdout=subprocess.DEVNULL)
             assert direct_build.read_bytes() == expected
-        for number in (2, 3, 4, 5, 6, 7):
+        for number in (2, 3, 4, 5, 6, 7, 8):
             shutil.copytree(FIXTURE / f"seq{number}", directory / f"seq{number}")
         subprocess.run(remote + [action(2, "install")], check=True, stdout=subprocess.DEVNULL)
         build = device / "usr/share/owrt-remote/belt-agent-build"
@@ -301,6 +301,7 @@ def verify_detached_update(directory, port, identity, known):
         assert build.read_text().startswith("6 ")
         subprocess.run(remote + [action(7, "install")], check=True, stdout=subprocess.DEVNULL)
         assert build.read_text().startswith("7 ")
+        accept_direct_upgrade("direct-from-seven", build.read_bytes())
         subprocess.run(remote + [action(7, "rollback")], check=True, stdout=subprocess.DEVNULL)
         assert build.read_text().startswith("6 ")
         subprocess.run(remote + [action(6, "rollback")], check=True, stdout=subprocess.DEVNULL)

@@ -26,7 +26,7 @@ background-position:calc(100% - 19px) center,calc(100% - 14px) center;background
 .beltTool :focus-visible{outline:2px solid var(--cyan,var(--blue));outline-offset:3px}
 .beltTool summary{cursor:pointer;box-sizing:border-box;padding:12px 0}
 .beltTool details{border-top:1px solid var(--line);margin-top:.7rem}
-.wizardModes{display:grid;gap:8px}.wizardModes .btn{display:grid;justify-content:start;gap:3px;width:100%;padding:12px}
+.wizardModes{display:grid;gap:8px}.beltTool .wizardModes .btn{display:grid;justify-content:stretch;justify-items:start;text-align:left;gap:3px;width:100%;padding:12px}
 .wizardModes span,.checklist small{color:var(--muted)}
 .checklist{display:grid;gap:6px;padding:0;list-style:none}
 .checklist li{display:flex;justify-content:space-between;gap:8px;padding:8px 0;border-bottom:1px solid var(--line)}
@@ -46,10 +46,10 @@ background-position:calc(100% - 19px) center,calc(100% - 14px) center;background
 <div class="wizardModes">
 <button class="btn" id="fresh" type="button"><strong>Добавить новый роутер</strong><span>Создайте карточку и подключите устройство впервые.</span></button>
 <button class="btn" id="migration" type="button"><strong>Перенести существующий роутер</strong><span>Установите агент, сохранив прежнюю карточку и параметры подключения.</span></button>
-<button class="btn" id="recovery" type="button"><strong>Восстановить подключение</strong><span>Верните исторический роутер по его учётным данным, даже если обратный туннель недоступен.</span></button>
+<button class="btn" id="recovery" type="button"><strong>Восстановить подключение</strong><span>Верните ранее подключённый роутер по его учётным данным, даже если обратный туннель недоступен.</span></button>
 </div></section>
 <section class="panel" id="step-2" aria-labelledby="heading-2" hidden>
-<h2 id="heading-2" tabindex="-1">Карточка роутера</h2>
+<h2 id="heading-2" tabindex="-1">Карточка роутера</h2><p class="selectedMode muted"></p>
 <form id="newCard">
 <label for="name">Название устройства</label><input id="name" maxlength="80" autocomplete="off" required placeholder="Например, Роутер на первом этаже">
 <p class="muted">Новое устройство подключается через защищённый WSS/TLS.</p>
@@ -60,17 +60,20 @@ background-position:calc(100% - 19px) center,calc(100% - 14px) center;background
 <div class="actions"><button class="btn primary" type="submit" id="create">Создать и продолжить</button></div>
 </form>
 <h3 id="choose-title">Выберите карточку</h3>
-<label for="filter">Поиск по названию или ID</label><input type="search" id="filter" autocomplete="off" autocapitalize="off" spellcheck="false">
+<label for="filter">Поиск по названию</label><input type="search" id="filter" autocomplete="off" autocapitalize="off" spellcheck="false">
 <label for="card">Карточка</label><select id="card" autocomplete="off"><option value="">Выберите карточку</option></select>
 <p id="choices" role="status"></p>
+<details id="card-details" hidden><summary>Технический ID карточки</summary><code class="selectedId"></code></details>
 <details id="unavailable" hidden><summary id="unavailable-title">Недоступные устройства</summary><ul id="unavailable-list"></ul></details>
 <div class="actions"><button class="btn" type="button" id="back-2">Назад</button><button class="btn primary" type="button" id="continue">Продолжить</button></div>
 </section>
 <section class="panel" id="step-3" aria-labelledby="heading-3" hidden>
-<h2 id="heading-3" tabindex="-1">Подготовка и установка</h2><p class="selectedCard muted"></p>
+<h2 id="heading-3" tabindex="-1">Подготовка и установка</h2><p class="selectedMode muted"></p><p class="selectedCard muted"></p>
 <p role="status" id="check"></p><ul id="readiness" class="checklist"></ul>
-<p id="hold" class="warn" hidden></p>
+<p id="hold" class="warn" hidden></p><p id="profile-explanation" hidden></p>
 <details id="technical"><summary>Технические подробности</summary>
+<p id="hold-detail" class="muted" hidden>Защита серверной конфигурации (HOLD) включена.</p>
+<p id="install-card-id" hidden>Технический ID · <code class="selectedId"></code></p>
 <p id="check-detail" class="muted"></p><pre id="profile-preview" hidden></pre>
 <div class="actions"><button class="btn" id="preview" type="button" hidden>Предпросмотр WSS/TLS</button><button class="btn" id="diagnose" type="button">Диагностика каналов</button></div>
 <ul id="checks" class="checklist"></ul></details>
@@ -177,10 +180,10 @@ function show(next) {
     if (index + 1 === step) item.setAttribute('aria-current', 'step');
     else item.removeAttribute('aria-current');
   });
-  const row = rows.find(item => item.id === el('card').value);
-  document.querySelectorAll('.selectedCard').forEach(item => {
-    item.textContent = row ? row.name + ' · ' + row.id : '';
+  document.querySelectorAll('.selectedMode').forEach(item => {
+    item.textContent = mode ? 'Сценарий · ' + el(mode).querySelector('strong').textContent : '';
   });
+  showCard();
   el('heading-' + step).focus();
 }
 function reset() {
@@ -197,30 +200,55 @@ function reset() {
   renderReadiness();
   renderState();
 }
+const russianLetters = {
+  а:'a', б:'b', в:'v', г:'g', д:'d', е:'e', ё:'yo', ж:'zh', з:'z',
+  и:'i', й:'y', к:'k', л:'l', м:'m', н:'n', о:'o', п:'p', р:'r', с:'s',
+  т:'t', у:'u', ф:'f', х:'h', ц:'ts', ч:'ch', ш:'sh', щ:'shch',
+  ъ:'', ы:'y', ь:'', э:'e', ю:'yu', я:'ya'
+};
 function suggestID(name) {
-  return Array.from(name.trim().toLowerCase().normalize('NFKD'), ch => {
+  const latin = Array.from(name.trim().toLowerCase().normalize('NFC'),
+    ch => russianLetters[ch] ?? (ch === '№' ? '-' : ch)).join('').normalize('NFKD');
+  return Array.from(latin, ch => {
     if (/\p{Mark}/u.test(ch)) return '';
     if (/[a-z0-9]/.test(ch)) return ch;
     if (/[\p{Letter}\p{Number}]/u.test(ch)) return 'u' + ch.codePointAt(0).toString(16) + '-';
     return '-';
   }).join('').replace(/-+/g, '-').slice(0, 64).replace(/^-|-$/g, '') || (name.trim() ? 'router' : '');
 }
+
+function showCard() {
+  const row = rows.find(item => item.id === el('card').value);
+  document.querySelectorAll('.selectedCard').forEach(item => { item.textContent = row?.name || ''; });
+  document.querySelectorAll('.selectedId').forEach(item => { item.textContent = row?.id || ''; });
+  el('card-details').hidden = el('install-card-id').hidden = !row;
+}
+
 function options(selected = '') {
   const query = el('filter').value.trim().toLocaleLowerCase();
   const select = el('card'), unavailable = el('unavailable-list');
   select.replaceChildren(new Option('Выберите карточку', ''));
   unavailable.replaceChildren();
+  const names = new Map();
+  for (const row of rows) {
+    if (row.install_modes.includes(mode)) names.set(row.name, (names.get(row.name) || 0) + 1);
+  }
+  const occurrences = new Map();
   for (const row of rows) {
     if (!(row.name + ' ' + row.id).toLocaleLowerCase().includes(query)) continue;
     if (row.install_modes.includes(mode)) {
-      select.add(new Option(row.name + ' · ' + row.id + ' · ' + stateLabel(row), row.id));
+      const index = (occurrences.get(row.name) || 0) + 1;
+      occurrences.set(row.name, index);
+      const label = names.get(row.name) > 1 ? row.name + ' (' + index + ')' : row.name;
+      select.add(new Option(label + ' · ' + stateLabel(row), row.id));
     } else if (row.install_reasons?.[mode]) {
       const item = document.createElement('li');
-      item.textContent = row.name + ' · ' + row.id + ' · ' + row.install_reasons[mode];
+      item.textContent = row.name + ' · ' + row.install_reasons[mode];
       unavailable.append(item);
     }
   }
   select.value = selected;
+  showCard();
   el('unavailable').hidden = !unavailable.childElementCount;
   el('unavailable-title').textContent = 'Недоступные устройства (' + unavailable.childElementCount + ')';
   el('choices').textContent = select.options.length === 1 ? (query ? 'По запросу нет доступных карточек.' :
@@ -249,11 +277,15 @@ function renderReadiness() {
       'Новая карточка создана. Подготовьте её серверный профиль.' :
       readiness ? 'Выдача приглашения пока недоступна.' : '';
   el('check-detail').textContent = readiness?.reason || '';
-  el('hold').hidden = !readiness?.hold;
-  el('hold').textContent = readiness?.hold ? (checks.profile === 'unprepared' ?
-    'Действует HOLD. Владелец должен согласовать снятие ограничения перед применением профиля.' :
-    readiness.ready ? 'Действует HOLD. Установка по готовому профилю доступна без изменения Xray.' :
-      'Действует HOLD. Серверный Xray защищён от изменений.') : '';
+  const needsProfile = checks.profile === 'unprepared';
+  el('hold').hidden = el('hold-detail').hidden = !readiness?.hold;
+  el('hold').textContent = needsProfile
+    ? 'Изменения на сервере защищены. Согласуйте с владельцем разрешение на настройку подключения.'
+    : 'Изменения серверной конфигурации защищены.';
+  el('profile-explanation').hidden = !needsProfile && !readiness?.ready;
+  el('profile-explanation').textContent = needsProfile
+    ? 'Для нового подключения нужно отдельно подтвердить настройку сервера. Перезапуск Xray может временно прервать связь.'
+    : 'Подключение уже настроено. Установка доступна без изменения серверной конфигурации.';
   list('readiness', [['Карточка и доступ','card'],['Подписанный каталог','catalog'],
     ['Связь с Host Adapter','adapter'],['Серверный профиль','profile']].map(([label, key]) =>
     [label, labels[checks[key]] || 'Не проверено']));
@@ -442,7 +474,11 @@ el('diagnose').onclick = async () => {
     if (stamp === generation) sync();
   }
 };
-el('card').onchange = reset;
+el('card').onchange = () => {
+  el('card-details').open = false;
+  showCard();
+  reset();
+};
 el('filter').oninput = () => {
   const previous = el('card').value;
   options(previous);

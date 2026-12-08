@@ -35,6 +35,13 @@ ROUTERS = (
 )
 
 
+RESOURCES = {
+    "ok": True, "cpu": {"percent": 12, "cores": 2},
+    "memory": {"percent": 37, "used_bytes": 400_000_000, "total_bytes": 1_073_741_824},
+    "disk": {"percent": 42, "used_bytes": 4_200_000_000, "free_bytes": 5_800_000_000, "total_bytes": 10_000_000_000},
+}
+
+
 class Fixture(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -60,7 +67,11 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             profile = {"username": "owner", "is_owner": True, "can_add_router": True}
             with patch.dict(dashboard.__globals__, DOCKER_RUNTIME=True, load_auth=lambda: profile,
                             web_push_backend_status=lambda: {"ready": False}):
-                self.send(dashboard(list(ROUTERS), "owner", auth_bootstrap=profile), "text/html; charset=utf-8")
+                self.send(dashboard(list(ROUTERS), "owner", auth_bootstrap=profile, vps_resources=RESOURCES), "text/html; charset=utf-8")
+        elif path.path == "/api/vps/resources":
+            self.send(RESOURCES)
+        elif path.path == "/api/hub-update":
+            self.send({"ok":True, "runtime":"docker", "current_version":"v126", "current_release":10})
         elif path.path.startswith("/api/"):
             self.send({"ok": False}, status=404)
         elif path.path == "/frame":
@@ -133,7 +144,15 @@ async (width, full) => {
       if(node.matches('input,textarea,select')) expect(parseFloat(getComputedStyle(node).fontSize)>=16, stage+' input font');
    }
  }
- layout('scenario');click('fresh');
+ layout('scenario');
+ expect(getComputedStyle(by('fresh')).textAlign==='left','scenario alignment');
+ expect(suggestID('Роутер на кухне')==='router-na-kuhne','Russian transliteration');
+ expect(suggestID('Домашний роутер')==='domashniy-router','Russian soft consonant');
+ expect(suggestID('Роутер №2')==='router-2','number sign');
+ expect(suggestID('Роутер №2')===suggestID('Роутер 2'),'deterministic collision');
+ expect(suggestID('北')==='u5317' && suggestID('🎛')==='router','Unicode fallback');
+ expect(suggestID('Щ'.repeat(80)).length===64,'long suggestion');
+ click('fresh');
  await wait(()=>by('card').options.length===2);
  layout('card');
  expect(by('card').options[1].text.includes('Ожидает подключения'), 'pending card');
@@ -150,7 +169,12 @@ async (width, full) => {
    await wait(()=>by('check').textContent.includes('Новая карточка'));
  }
  expect(by('issue').disabled && !by('revoke').getClientRects().length,'unprepared card blocks invitation');
- expect(by('hold').textContent.includes('HOLD'),'HOLD explanation');
+ expect(by('hold').textContent.includes('защищены') &&
+        by('hold-detail').textContent.includes('HOLD') &&
+        !by('technical').open &&
+        by('profile-explanation').textContent.includes('временно прервать связь'),'server protection explanation');
+ expect(by('step-3').querySelector('.selectedMode').textContent.includes('Добавить новый'),'selected scenario');
+ expect(!by('step-3').querySelector('.selectedCard').textContent.includes(existing),'technical ID hidden');
  by('technical').open=true;click('preview');await wait(()=>visible('profile-preview'));
  expect(!visible('apply') && by('profile-preview').textContent.includes('19080'),'preview without apply');
  click('diagnose');expect(by('checks').textContent.includes('появятся после установки'),'expected missing channels');
@@ -167,6 +191,7 @@ async (width, full) => {
  value('card','test','change');click('continue');await wait(()=>!by('issue').disabled);
  await new Promise(r=>setTimeout(r,330));
  expect(!by('check-detail').textContent.includes('устаревший'),'stale migration check');
+ expect(by('profile-explanation').textContent.includes('без изменения серверной конфигурации'),'ready profile explanation');
  by('technical').open=true;click('diagnose');await wait(()=>by('checks').textContent.includes('штатным ключом'));
  expect(by('checks').textContent.includes('Host keyOK'),'host key distinct from authentication');
  click('issue');click('issue');await wait(()=>visible('credentials') && visible('revoke'));
@@ -293,6 +318,50 @@ def dashboard_stats(page, url):
     assert result == {"before": [[1, 1, 1], [1, 1, 1]], "offline": ["test"],
                       "pending": [ROUTERS[1]["id"]], "after": [[2, 1, 0], [2, 1, 0]], "entry": True}, result
 
+
+def polish_dashboard(browser, url, screenshots):
+    for theme in ("default", "winter", "lite"):
+        context = browser.new_context()
+        context.add_init_script(f"localStorage.setItem('owrtRemote:hubDesign', {json.dumps(theme)})")
+        for width in (320, 390, 768, 1280, 1440, 1920, 2560):
+            page = context.new_page()
+            page.set_viewport_size({"width":width, "height":900})
+            page.goto(url + "/dashboard")
+            page.wait_for_function("document.querySelectorAll('.hubKpiRow .statCard').length === 7")
+            if screenshots and width in (390, 1440):
+                page.screenshot(path=screenshots / f"dashboard-{theme}-{width}.png", full_page=True)
+                page.goto(url + "/router-install/")
+                page.screenshot(path=screenshots / f"wizard-{theme}-{width}.png", full_page=True)
+                page.goto(url + "/dashboard")
+                page.wait_for_function("document.querySelectorAll('.hubKpiRow .statCard').length === 7")
+            metrics = page.evaluate("""() => {
+              const cards = [...document.querySelectorAll('.hubKpiRow .statCard')];
+              const bounds = cards.map(el => el.getBoundingClientRect());
+              const badge = document.querySelector('.status.pending');
+              return {rows: new Set(bounds.map(b => b.top)).size,
+                uniform: Math.max(...bounds.map(b => b.width)) - Math.min(...bounds.map(b => b.width)) < 1,
+                height: Math.max(...bounds.map(b => b.height)) - Math.min(...bounds.map(b => b.height)),
+                overflow: document.documentElement.scrollWidth > innerWidth,
+                pending: badge && getComputedStyle(badge.querySelector('i')).animationName === 'none',
+                waiting: document.querySelector('.card.pending .routerQuickMetrics').textContent.includes('Ожидает агента')};
+            }""")
+            assert not metrics["overflow"] and metrics["uniform"] and metrics["pending"] and metrics["waiting"], (theme, width, metrics)
+            if width >= 1280:
+                assert metrics["rows"] == 1 and metrics["height"] < 1, (theme, width, metrics)
+            assert page.locator("#routerFormWrap").is_hidden()
+            if width in (390, 1440):
+                page.evaluate("document.getElementById('hubAddRouter').click()")
+                page.locator("#routerForm").wait_for()
+                assert page.locator('#routerForm input[name=name]').bounding_box()["height"] <= 48
+                page.locator("#routerCsvToggle").click()
+                page.locator("#routerCsvFile").wait_for()
+                page.locator("#hubShellDialogClose").click()
+                page.locator("#routerFormClose").click()
+                assert page.locator("#routerFormWrap").is_hidden()
+            page.close()
+        context.close()
+    print("PASS 7 KPI, manual form, CSV and Pending across all themes and desktop/mobile widths")
+
 def chromium(url, fixture, screenshots):
     from playwright.sync_api import sync_playwright
     with sync_playwright() as tool:
@@ -334,6 +403,7 @@ def chromium(url, fixture, screenshots):
             page.locator("#result").click()
             page.wait_for_function("document.getElementById('phase').textContent.includes('Ожидаем запуска')")
             page.screenshot(path=screenshots / "05-result.png", full_page=True)
+        polish_dashboard(browser, url, screenshots)
         browser.close()
 
 
