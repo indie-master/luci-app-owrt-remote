@@ -17,6 +17,9 @@ body.beltTool{--hub-font-size:14px;color-scheme:dark;min-height:100vh}
 .beltTool :is(input,textarea,select){--hub-font-size:16px;width:100%;min-width:0;font:inherit;font-size:16px;box-sizing:border-box}
 .beltTool textarea{padding:10px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--text);resize:vertical;min-height:6rem}
 .beltTool :is(.btn,input,select,textarea,summary){min-height:44px}
+.beltTool select{-webkit-appearance:none;appearance:none;block-size:44px;padding-inline-end:35px;
+background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),linear-gradient(135deg,var(--muted) 50%,transparent 50%);
+background-position:calc(100% - 19px) center,calc(100% - 14px) center;background-size:5px 5px;background-repeat:no-repeat;text-overflow:ellipsis}
 .beltTool button.btn{-webkit-appearance:none;appearance:none;text-align:left;justify-content:center;line-height:1.35}
 .beltTool .btn.primary{border-color:var(--cyan,var(--blue));background:color-mix(in srgb,var(--cyan,var(--blue)) 20%,var(--panel));font-weight:700}
 .beltTool .btn:disabled{opacity:.55;cursor:default}
