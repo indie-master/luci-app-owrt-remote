@@ -258,7 +258,7 @@ def verify_detached_update(directory, port, identity, known):
         def action(number, verb):
             stage = directory / f"seq{number}"
             return f"OWRT_V126_TEST_ROOT={device} {ash} {stage}/install.sh {verb} {stage}"
-        for number in (2, 3, 4, 5, 6):
+        for number in (2, 3, 4, 5, 6, 7):
             shutil.copytree(FIXTURE / f"seq{number}", directory / f"seq{number}")
         subprocess.run(remote + [action(2, "install")], check=True, stdout=subprocess.DEVNULL)
         build = device / "usr/share/owrt-remote/belt-agent-build"
@@ -286,9 +286,21 @@ def verify_detached_update(directory, port, identity, known):
         fifth = build.read_bytes()
         subprocess.run(remote + [action(6, "install")], check=True, stdout=subprocess.DEVNULL)
         assert build.read_text().startswith("6 ")
+        subprocess.run(remote + [action(7, "install")], check=True, stdout=subprocess.DEVNULL)
+        assert build.read_text().startswith("7 ")
+        subprocess.run(remote + [action(7, "rollback")], check=True, stdout=subprocess.DEVNULL)
+        assert build.read_text().startswith("6 ")
         subprocess.run(remote + [action(6, "rollback")], check=True, stdout=subprocess.DEVNULL)
         assert build.read_bytes() == fifth
+        subprocess.run(remote + [action(7, "install")], check=True, stdout=subprocess.DEVNULL)
+        assert build.read_text().startswith("7 ")
+        subprocess.run(remote + [action(7, "rollback")], check=True, stdout=subprocess.DEVNULL)
+        assert build.read_bytes() == fifth
         subprocess.run(remote + [action(5, "rollback")], check=True, stdout=subprocess.DEVNULL)
+        assert build.read_bytes() == installed
+        subprocess.run(remote + [action(7, "install")], check=True, stdout=subprocess.DEVNULL)
+        assert build.read_text().startswith("7 ")
+        subprocess.run(remote + [action(7, "rollback")], check=True, stdout=subprocess.DEVNULL)
         assert build.read_bytes() == installed
         subprocess.run(remote + [action(4, "rollback")], check=True, stdout=subprocess.DEVNULL)
         assert build.read_bytes() == previous

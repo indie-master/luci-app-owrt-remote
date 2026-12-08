@@ -81,6 +81,7 @@ except Exception:
 
 
 APP_NAME = "OWRT Hub"
+PRODUCT_NAME = "Router Orchestrator"
 DOCKER_RUNTIME = os.environ.get("OWRT_REMOTE_RUNTIME") == "docker"
 HUB_SECURITY_REVISION = 1
 HUB_FLEET_MIGRATION_READY = False
@@ -231,6 +232,20 @@ def _hub_source_identity():
 
 HUB_LOADED_REVISION, HUB_LOADED_VERSION, HUB_LOADED_RELEASE = _hub_source_identity()
 HUB_LOADED_NOTES = hub_update_notes(Path(__file__).read_bytes())
+def installed_metadata(filename, checkout_path):
+    try:
+        path = APP_DIR / filename
+        if not path.is_file():
+            path = APP_DIR.parent / checkout_path
+        metadata = json.loads(path.read_text())
+        return metadata if isinstance(metadata, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+PRODUCT_VERSIONS = installed_metadata("product-versions.json", "deploy/router-orchestrator/versions.json")
+INSTALLED_CATALOG_SEQUENCE = installed_metadata("release-input.json", "deploy/belt/release-input.json").get("sequence")
+PRODUCT_VERSION = str(PRODUCT_VERSIONS.get("product_version") or "—")
 STATIC_DIR = APP_DIR / "static"
 BRAND_THEME_COLOR = "#0d0e10"
 FAVICON_ICO_FILE = STATIC_DIR / "favicon.ico"
@@ -2873,11 +2888,11 @@ self.addEventListener('push', event => {
   try {
     data = event.data ? event.data.json() : {};
   } catch (e) {
-    data = {title: 'OWRT Hub', body: event.data ? event.data.text() : ''};
+    data = {title: 'Router Orchestrator', body: event.data ? event.data.text() : ''};
   }
   const notificationData = data && typeof data.notification === 'object' ? data.notification : null;
   const payload = notificationData ? {
-    title: notificationData.title || data.title || 'OWRT Hub',
+    title: notificationData.title || data.title || 'Router Orchestrator',
     body: notificationData.body || data.body || '',
     tag: notificationData.tag || data.tag || 'owrt-remote-hub',
     url: notificationData.navigate || data.url || '/',
@@ -2885,7 +2900,7 @@ self.addEventListener('push', event => {
     icon: notificationData.icon || data.icon || undefined,
     kind: data.kind || 'info'
   } : data;
-  const title = payload.title || 'OWRT Hub';
+  const title = payload.title || 'Router Orchestrator';
   const options = {
     body: payload.body || '',
     tag: payload.tag || 'owrt-remote-hub',
@@ -2926,8 +2941,8 @@ def web_manifest_json():
     return json.dumps(
         {
             "id": "/",
-            "name": "OWRT Hub",
-            "short_name": "OWRT Hub",
+            "name": PRODUCT_NAME,
+            "short_name": PRODUCT_NAME,
             "start_url": "/",
             "scope": "/",
             "display": "standalone",
@@ -3006,7 +3021,7 @@ def ios_install_html(target="/"):
     target_json = json.dumps(ios_install_target(target), ensure_ascii=False).replace("<", "\\u003c")
     return f'''<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Добавить OWRT Hub на экран «Домой»</title>
+<title>Добавить Router Orchestrator на экран «Домой»</title>
 <!-- owrt-hub-ios-install -->
 {branding_head_tags(include_ios_gate=False)}
 <style>
@@ -3024,14 +3039,14 @@ def ios_install_html(target="/"):
 .iosInstall button:focus-visible{{outline:2px solid #c5ed34;outline-offset:3px}}.iosInstallHint{{margin:18px 0 0;font-size:12px}}#iosInstallStatus{{min-height:18px;margin:12px 0 0;color:#49cbb1;font-size:12px;line-height:1.5}}
 @media(max-width:350px){{.iosInstall{{padding:24px 18px}}h1{{font-size:21px}}}}
 </style></head><body><main class="iosInstall" aria-labelledby="iosInstallTitle">
-<span class="iosInstallLogo" aria-hidden="true">{favicon_svg()}</span><p class="iosInstallBrand">OWRT Hub</p>
+<span class="iosInstallLogo" aria-hidden="true">{favicon_svg()}</span><p class="iosInstallBrand">Router Orchestrator</p>
 <h1 id="iosInstallTitle">Добавьте на экран «Домой»</h1>
 <p class="iosInstallNotice">В браузере панель недоступна</p>
-<p class="iosInstallIntro">На iPhone и iPad открывайте OWRT Hub через ярлык. После добавления появится вход в панель.</p>
+<p class="iosInstallIntro">На iPhone и iPad открывайте Router Orchestrator через ярлык. После добавления появится вход в панель.</p>
 <ol class="iosInstallSteps">
 <li><span>Откройте меню «Поделиться» <svg class="iosInstallShare" viewBox="0 0 24 26" aria-hidden="true"><path d="M12 17V2m-5 5 5-5 5 5M7 11H4v13h16V11h-3"/></svg> в браузере.</span></li>
 <li><span>Выберите <strong>«На экран “Домой”»</strong> и включите <strong>«Открывать как веб-приложение»</strong>, если есть такой переключатель.</span></li>
-<li><span>Нажмите <strong>«Добавить»</strong>, затем откройте <strong>OWRT Hub</strong> с домашнего экрана.</span></li>
+<li><span>Нажмите <strong>«Добавить»</strong>, затем откройте <strong>Router Orchestrator</strong> с домашнего экрана.</span></li>
 </ol><button type="button" id="iosInstallCopy">Скопировать ссылку</button>
 <p id="iosInstallStatus" role="status" aria-live="polite"></p>
 <p class="iosInstallHint">Если пункта «На экран “Домой”» нет, откройте ссылку в Safari. Ярлык добавляется через меню браузера.</p>
@@ -3074,7 +3089,7 @@ def branding_head_tags(include_manifest=True, include_ios_gate=True):
             f'<meta name="theme-color" content="{BRAND_THEME_COLOR}">',
             '<meta name="mobile-web-app-capable" content="yes">',
             '<meta name="apple-mobile-web-app-capable" content="yes">',
-            '<meta name="apple-mobile-web-app-title" content="OWRT Hub">',
+            '<meta name="apple-mobile-web-app-title" content="Router Orchestrator">',
         ]
     )
     return (hub_ios_app_gate_head() if include_ios_gate else "") + "\n".join(parts)
@@ -3184,7 +3199,7 @@ def record_hub_start_event():
         add_notification(
             "hub_restart",
             "Hub перезапущен",
-            "Служба OWRT Hub снова запущена.",
+            "Служба Router Orchestrator снова запущена.",
             "info",
             [],
             {"boot_id": boot_id},
@@ -3194,7 +3209,7 @@ def record_hub_start_event():
         add_notification(
             "hub_start",
             "Hub запущен",
-            "OWRT Hub стартовал первый раз на этом VPS.",
+            "Router Orchestrator запущен первый раз на этом VPS.",
             "info",
             [],
             {"boot_id": boot_id},
@@ -3625,14 +3640,17 @@ def encode_router_notes_entries(entries):
 
 
 @contextmanager
-def connect(db_path=DB_PATH):
+def connect(db_path=DB_PATH, *, read_only=False):
     """Own the connection: commit/rollback the transaction, then always close.
 
     SQLite's native context manager handles transactions only; it does not close
     the connection. Keep every DB operation inside this managed context.
     """
-    ensure_state()
-    conn = sqlite3.connect(str(db_path))
+    if read_only:
+        conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
+    else:
+        ensure_state()
+        conn = sqlite3.connect(str(db_path))
     try:
         conn.row_factory = sqlite3.Row
         with conn:
@@ -7161,6 +7179,9 @@ def inject_hub_appearance(path, body, content_type):
         return body
     if "owrt-hub-ios-install" in text or "</head>" not in text.lower():
         return body
+    title = re.search(r'<title>(.*?)</title>', text, re.I | re.S)
+    if title and PRODUCT_NAME not in title[1]:
+        text = text[:title.end(1)] + " · " + PRODUCT_NAME + text[title.end(1):]
     if "owrt-hub-ios-app-gate" not in text:
         head = re.search(r'<head\b[^>]*>', text, re.I)
         if head:
@@ -7443,6 +7464,12 @@ HUB_DASHBOARD_VANTAGE_CSS = r'''
 .hubDashboard .hubNavItem{border-radius:6px;min-height:36px;color:var(--muted)}
 .hubDashboard .hubNavItem.is-active,.hubDashboard .hubNavItem[aria-current="page"]{color:var(--cyan);background:color-mix(in srgb,var(--cyan) 10%,var(--bg));border-color:transparent;box-shadow:inset 2px 0 var(--cyan)}
 .hubDashboard .hubNavItem:hover{color:var(--text);background:var(--panel2)}
+.hubDashboard .card:has(.cardBody[hidden]){gap:6px;padding-block:10px}
+.hubDashboard .cardBody .routerCardGroup{margin:8px 0}
+.hubDashboard .hubInstallEntry{display:inline-flex;align-items:center;justify-content:center;min-height:44px;text-align:center;border-color:var(--cyan);color:var(--text);white-space:normal}
+.hubDashboard .hubVantageIntro{flex-wrap:wrap}
+.hubDashboard .status.pending,.hubDashboard .hubNetworkBranch.is-pending .hubNetworkBranchState{color:var(--muted)}
+.hubDashboard .hubNetworkLegendPending::before{background:var(--muted)}
 .hubDashboard .hubNavItem.hubNavDonate,.hubDashboard .hubNavItem.hubNavDonate:hover,.hubDashboard .hubNavItem.hubNavDonate:focus-visible{color:var(--amber)}
 .hubDashboard .hubShellTopbar{min-height:53px;margin-bottom:19px;padding:0 0 14px;border:0;border-bottom:1px solid var(--line);border-radius:0;background:none}
 .hubDashboard #hubUpdateBtnDesktop,.hubDashboard #hubUpdateBtnMobile{border-radius:6px;background:var(--panel);border-color:var(--line)}
@@ -7791,7 +7818,8 @@ HUB_DASHBOARD_NETWORK_JS = r'''
     var legend = element(document, 'div', 'hubNetworkLegend');
     var onlineLabel = element(document, 'span', 'hubNetworkLegendItem hubNetworkLegendOnline');
     var offlineLabel = element(document, 'span', 'hubNetworkLegendItem hubNetworkLegendOffline');
-    legend.append(onlineLabel, offlineLabel);
+    var pendingLabel = element(document, 'span', 'hubNetworkLegendItem hubNetworkLegendPending');
+    legend.append(onlineLabel, offlineLabel, pendingLabel);
     var heading = element(document, 'div', 'hubNetworkHeading');
     heading.append(title, legend);
     var collapse = element(document, 'button', 'hubPanelToggle', 'Скрыть');
@@ -7809,7 +7837,7 @@ HUB_DASHBOARD_NETWORK_JS = r'''
     var browser = element(document, 'div', 'hubNetworkNode hubNetworkBrowser');
     browser.append(icon(document, 'browser'), nodeCopy(document, 'ПАНЕЛЬ УПРАВЛЕНИЯ', 'Ваш браузер', 'Подключение к Hub'));
     var hub = element(document, 'div', 'hubNetworkNode hubNetworkHub');
-    hub.append(icon(document, 'hub'), nodeCopy(document, 'ЦЕНТР УПРАВЛЕНИЯ', 'VPS · OWRT Hub', 'Статусы от агентов'));
+    hub.append(icon(document, 'hub'), nodeCopy(document, 'ЦЕНТР УПРАВЛЕНИЯ', 'Router Orchestrator', 'Статусы от агентов'));
     var branches = element(document, 'div', 'hubNetworkBranches');
     branches.id = mapId + '-routers';
     branches.setAttribute('role', 'list');
@@ -7887,11 +7915,14 @@ HUB_DASHBOARD_NETWORK_JS = r'''
       }
       target.hubNetworkRouter = router;
       var isOnline = onlineOf(router);
-      target.classList.toggle('is-offline', !isOnline);
+      var pending = Boolean(router.awaiting_connection);
+      var label = pending ? 'Ожидает подключения' : isOnline ? 'Онлайн' : 'Офлайн';
+      target.classList.toggle('is-offline', !isOnline && !pending);
+      target.classList.toggle('is-pending', pending);
       target.querySelector('.hubNetworkBranchName .routerNameGradient').textContent = nameOf(router);
       target.querySelector('.hubNetworkBranchId').textContent = id;
-      target.querySelector('.hubNetworkBranchState').textContent = isOnline ? 'Онлайн' : 'Офлайн';
-      target.setAttribute('aria-label', nameOf(router) + ' · ' + id + ' · ' + (isOnline ? 'Онлайн' : 'Офлайн'));
+      target.querySelector('.hubNetworkBranchState').textContent = label;
+      target.setAttribute('aria-label', nameOf(router) + ' · ' + id + ' · ' + label);
       return item;
     }
 
@@ -7903,7 +7934,7 @@ HUB_DASHBOARD_NETWORK_JS = r'''
         var geometry = routers.map(function (router) {
           var target = savedItems.get(idOf(router)).firstElementChild.getBoundingClientRect();
           var left = target.left + target.width / 2 < source.left + source.width / 2;
-          return {x: (left ? target.right : target.left) - box.left, y: target.top + target.height / 2 - box.top, offline: !onlineOf(router)};
+          return {x: (left ? target.right : target.left) - box.left, y: target.top + target.height / 2 - box.top, offline: !onlineOf(router) && !router.awaiting_connection};
         });
         var mobileSignature = JSON.stringify([box.width, box.height, sx, sy, geometry]);
         if (mobileSignature === viewSignature) return;
@@ -7932,7 +7963,7 @@ HUB_DASHBOARD_NETWORK_JS = r'''
       routers.forEach(function (router, index) {
         var y = rowCount <= 1 ? height / 2 : 34 + index * (height - 68) / (rowCount - 1);
         var d = 'M520 ' + height / 2 + ' C575 ' + height / 2 + ' 588 ' + y + ' 640 ' + y;
-        wire(d, !onlineOf(router), false);
+        wire(d, !onlineOf(router) && !router.awaiting_connection, false);
         if (onlineOf(router)) wire(d, false, true);
       });
     }
@@ -7955,7 +7986,7 @@ HUB_DASHBOARD_NETWORK_JS = r'''
       });
       currentRouters = routers;
       if (routers.length <= maxNodes) expanded = false;
-      var next = JSON.stringify([expanded, routers.map(function (router) { return [idOf(router), nameOf(router), onlineOf(router), root.HubRouterPhotos ? root.HubRouterPhotos.resolve(router)?.id : '']; })]);
+      var next = JSON.stringify([expanded, routers.map(function (router) { return [idOf(router), nameOf(router), onlineOf(router), Boolean(router.awaiting_connection), root.HubRouterPhotos ? root.HubRouterPhotos.resolve(router)?.id : '']; })]);
       if (next === signature) {
         routers.forEach(function (router) {
           var saved = savedItems.get(idOf(router));
@@ -7966,10 +7997,15 @@ HUB_DASHBOARD_NETWORK_JS = r'''
       signature = next;
       var online = routers.filter(onlineOf).length;
       onlineLabel.textContent = 'Онлайн ' + online;
-      offlineLabel.textContent = 'Офлайн ' + (routers.length - online);
+      var pending = routers.filter(function (router) { return router.awaiting_connection; }).length;
+      var offline = routers.length - online - pending;
+      offlineLabel.textContent = 'Офлайн ' + offline;
+      pendingLabel.textContent = 'Ожидает подключения ' + pending;
+      pendingLabel.hidden = !pending;
       map.dataset.routerCount = String(routers.length);
       map.dataset.onlineCount = String(online);
-      map.dataset.offlineCount = String(routers.length - online);
+      map.dataset.offlineCount = String(offline);
+      map.dataset.pendingCount = String(pending);
       stage.hidden = !routers.length;
       empty.hidden = Boolean(routers.length);
       controls.hidden = routers.length <= maxNodes;
@@ -8148,15 +8184,16 @@ function initHubVantageDashboard() {
 function updateHubVantageDashboard(allRouters, visibleRouters) {
   const rows = Array.isArray(allRouters) ? allRouters : [];
   const online = rows.filter(row => Boolean(row.online)).length;
-  const offline = rows.length - online;
+  const pending = rows.filter(row => row.awaiting_connection).length;
+  const offline = rows.length - online - pending;
   const intro = document.getElementById('hubVantageIntro');
   if (intro) {
     intro.dataset.attention = String(offline > 0);
     document.getElementById('hubVantageTitle').textContent = !rows.length ? 'Добавьте первый роутер'
-      : offline ? 'Есть роутеры без связи' : 'Все роутеры на связи';
+      : offline ? 'Есть роутеры без связи' : pending ? 'Есть устройства, ожидающие подключения' : 'Все роутеры на связи';
     document.getElementById('hubVantageSummary').textContent = !rows.length
       ? 'Подключённые устройства и их состояние появятся здесь.'
-      : `${online} из ${rows.length} на связи · данные от агентов Heartbeat`;
+      : `${online} на связи · ${offline} офлайн${pending ? ` · ${pending} ожидают подключения` : ''}`;
   }
   window.hubDashboardNetwork?.update(sortHubRouterList(visibleRouters));
 }
@@ -8315,7 +8352,7 @@ window.HubKpiSparks = (() => {
   function recordRouters(rows) {
     if (!Array.isArray(rows)) return;
     const now=Date.now(),online=rows.filter(row => Boolean(row.online)).length;
-    record('total',rows.length,now);record('online',online,now);record('offline',rows.length-online,now);
+    record('total',rows.length,now);record('online',online,now);record('offline',rows.filter(row => !row.online && !row.awaiting_connection).length,now);
     record('xray',rows.filter(row => row.online && row.status?.xray === 'running').length,now);
     persist(true);
     renderRouterCards();
@@ -8545,7 +8582,7 @@ def hub_sidebar_html(username, is_owner):
     icon = hub_sidebar_icon
     return f'''<button class="hubSidebarBackdrop" id="hubSidebarBackdrop" aria-label="Закрыть меню Hub" hidden></button>
 <aside class="hubSidebar" id="hubSidebar" aria-label="Главное меню Hub" tabindex="-1">
-  <a class="hubSidebarBrand" href="/" aria-label="OWRT Hub v126"><span class="hubBrandMark">{icon('hub')}</span><strong>OWRT Hub <b>v126</b></strong></a>
+  <a class="hubSidebarBrand" href="/" aria-label="Router Orchestrator"><span class="hubBrandMark">{icon('hub')}</span><strong>Router Orchestrator</strong></a>
   <button class="hubSidebarClose" id="hubSidebarClose" type="button" aria-label="Закрыть меню Hub">{icon('close')}</button>
   <nav class="hubSidebarNav" aria-label="Разделы панели">
     <details class="hubNavSection" id="hubWorkspaceSection">
@@ -8559,9 +8596,9 @@ def hub_sidebar_html(username, is_owner):
     <details class="hubNavSection" id="hubManagementSection">
       <summary class="hubNavSectionToggle"><span>Управление</span>{icon('chevron')}</summary>
       <div class="hubNavSectionItems">
-        <button class="hubNavItem" id="hubAddRouter" data-hub-action="add" type="button" data-hub-add hidden>{icon('plus')}<span>Добавить роутер</span></button>
-        <a class="hubNavItem" href="/vps-terminal/" target="_blank" rel="noopener noreferrer" data-hub-owner{owner_hidden}>{icon('terminal')}<span>Терминал VPS</span></a>
         {('<a class="hubNavItem" href="/router-install/" data-hub-owner' + owner_hidden + '>' + icon('plus') + '<span>Установка роутера</span></a>') if DOCKER_RUNTIME else ''}
+        <button class="hubNavItem" id="hubAddRouter" data-hub-action="add" type="button" data-hub-add hidden>{icon('plus')}<span>{'Ручное добавление (расширенное)' if DOCKER_RUNTIME else 'Добавить роутер'}</span></button>
+        <a class="hubNavItem" href="/vps-terminal/" target="_blank" rel="noopener noreferrer" data-hub-owner{owner_hidden}>{icon('terminal')}<span>Терминал VPS</span></a>
         <a class="hubNavItem" href="/router-updates/" target="_blank" rel="noopener noreferrer" data-hub-owner{owner_hidden}>{icon('refresh')}<span>Обновить роутеры</span></a>
         <button class="hubNavItem" data-hub-action="vps-xray" data-hub-owner type="button"{owner_hidden}>{icon('shield')}<span>Xray на VPS</span></button>
       </div>
@@ -8585,14 +8622,14 @@ def hub_sidebar_top_html():
     return f'''<header class="hubShellTopbar" id="hubShellTopbar">
   <button class="hubSidebarMenuButton" id="hubSidebarMenuButton" type="button" aria-controls="hubSidebar" aria-expanded="false" aria-label="Открыть меню Hub">{icon('menu')}</button>
   <div class="hubShellBreadcrumb">{icon('hub')}<span>Рабочее пространство <b>/</b> <strong>Дашборд</strong></span></div>
-  <div class="hubPhoneBrand"><span class="hubBrandMark" aria-hidden="true">{icon('hub')}</span><strong>OWRT Hub <b>v126</b></strong></div>
+  <div class="hubPhoneBrand"><span class="hubBrandMark" aria-hidden="true">{icon('hub')}</span><strong>Router Orchestrator</strong></div>
   <div class="hubShellTools"><div class="hubShellControlsRow"><div id="hubShellUpdateHost"></div></div></div>
 </header>
 <div class="hubSidebarPanels"><div id="hubShellDesignHost"></div><div id="hubShellAccountHost"><div class="hubAccessBackdrop" id="hubAccessBackdrop" aria-hidden="true" hidden></div></div></div>
 '''
 
 
-def hub_vantage_header_html(resources=None):
+def hub_vantage_header_html(resources=None, is_owner=False):
     resources = resources if isinstance(resources, dict) else {}
     kpis = []
     for key, label, caption in [('cpu', 'ЦП VPS', 'нагрузка процессора'),
@@ -8605,6 +8642,7 @@ def hub_vantage_header_html(resources=None):
         kpis.append(f'''<article class="statCard hubResourceKpi"><div class="vpsResource" data-vps-resource="{key}" style="--hub-resource-fraction:{fraction}"><span>{label}</span><strong data-vps-resource-value>{value}</strong></div><em>{caption}</em></article>''')
     return f'''<section class="hubVantageIntro" id="hubVantageIntro" aria-label="Состояние сети">
   <div><h1><i class="hubIntroDot" aria-hidden="true"></i><span id="hubVantageTitle">Обзор вашей сети</span></h1><p id="hubVantageSummary">Получаем состояния роутеров от агентов.</p></div>
+  {('<a class="btn hubInstallEntry" data-hub-owner href="/router-install/">Установка роутера</a>') if DOCKER_RUNTIME and is_owner else ''}
   <button class="hubMapMotionButton" id="hubMapMotion" type="button" aria-pressed="false" aria-label="Приостановить анимацию карты"><b aria-hidden="true">Ⅱ</b><span>Анимация</span></button>
 </section>
 <div class="hubKpiRow"><section id="routerStats" class="routerStats" aria-label="Статистика роутеров"></section><section class="hubExtraStats" aria-label="Ресурсы сервера">{''.join(kpis)}</section></div>
@@ -8666,7 +8704,7 @@ def hub_sidebar_overview_html(resources=None):
   </article>
   {hub_disk_banner_html(resources)}
 </section>
-<section class="hubRoutersHeading" id="hubRoutersHeading"><h2 class="hubSectionTitle">{hub_sidebar_icon('router')}Роутеры <span id="hubVisibleCount"></span></h2><div class="hubRouterFilters"><label class="hubStatusControl"><select id="routerStatusFilter" aria-label="Статус роутеров"><option value="all">Все роутеры</option><option value="online">В сети</option><option value="offline">Не в сети</option></select></label><div id="hubShellSearchHost"></div><div id="hubGroupFilterHost" data-hub-owner></div></div></section>
+<section class="hubRoutersHeading" id="hubRoutersHeading"><h2 class="hubSectionTitle">{hub_sidebar_icon('router')}Роутеры <span id="hubVisibleCount"></span></h2><div class="hubRouterFilters"><label class="hubStatusControl"><select id="routerStatusFilter" aria-label="Статус роутеров"><option value="all">Все роутеры</option><option value="online">В сети</option><option value="offline">Не в сети</option><option value="pending">Ожидает подключения</option></select></label><div id="hubShellSearchHost"></div><div id="hubGroupFilterHost" data-hub-owner></div></div></section>
 <div class="hubShellDialog" id="hubShellDialog" hidden><section class="hubShellDialogCard" role="dialog" aria-modal="true" aria-labelledby="hubShellDialogTitle"><div class="hubShellDialogHead"><h2 id="hubShellDialogTitle"></h2><button class="btn hubShellDialogClose" id="hubShellDialogClose" type="button">Закрыть</button></div><div id="hubShellDialogContent"></div></section></div>'''
 
 
@@ -9081,12 +9119,14 @@ function initHubSidebar() {
   place('hubShellAccountHost', headerActions);
   const update = document.querySelector('.desktopHeader [data-hub-update]');
   place('hubShellUpdateHost', update);
+  const versions = document.getElementById('hubDockerBuild');
+  if (versions) update?.addEventListener('click', () => openModal('Версии Router Orchestrator', versions, update, 'versions'));
   const filterLabel = routerGroupFilter && routerGroupFilter.closest('label');
   place('hubGroupFilterHost', filterLabel);
   const statusKey = 'owrtRemote:routerStatus:v1:' + encodeURIComponent(String(authMeta.username || ''));
-  try { const saved = localStorage.getItem(statusKey); if (['all','online','offline'].includes(saved)) routerStatusFilter.value = saved; } catch (_) {}
+  try { const saved = localStorage.getItem(statusKey); if (['all','online','offline','pending'].includes(saved)) routerStatusFilter.value = saved; } catch (_) {}
   const applyStatus = () => {
-    routerStatusFilterValue = ['online','offline'].includes(routerStatusFilter.value) ? routerStatusFilter.value : 'all';
+    routerStatusFilterValue = ['online','offline','pending'].includes(routerStatusFilter.value) ? routerStatusFilter.value : 'all';
     if (routerStatusFilterValue !== 'all') {
       routerGroupFilterValue = '';
       if (routerGroupFilter) routerGroupFilter.value = '';
@@ -9276,7 +9316,7 @@ def dashboard_html(routers, username, sessions=None, notifications=None, auth_bo
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 {branding_head_tags()}
-<title>{APP_NAME}</title>
+<title>{PRODUCT_NAME}</title>
 <style>
 :root{{color-scheme:dark;--bg:#07040f;--panel:rgba(19,14,32,.88);--panel2:rgba(255,255,255,.07);--text:#f7f2ff;--muted:#b9adc9;--line:rgba(169,126,255,.25);--blue:#7c3aed;--green:#22c55e;--red:#ff3030;--amber:#f59e0b;--cyan:#22d3ee;--teal:#a855f7;--grid:rgba(168,85,247,.14)}}
 *{{box-sizing:border-box}}body{{position:relative;min-height:100vh;margin:0;overflow-x:hidden;background-color:var(--bg);background-image:radial-gradient(circle at 12% 8%,rgba(168,85,247,.46),transparent 31%),radial-gradient(circle at 82% 12%,rgba(79,70,229,.38),transparent 30%),radial-gradient(circle at 50% 105%,rgba(255,48,48,.26),transparent 35%),linear-gradient(145deg,#07040f,#120a24 48%,#05030a),repeating-linear-gradient(0deg,transparent 0 30px,var(--grid) 31px),repeating-linear-gradient(90deg,transparent 0 30px,var(--grid) 31px);background-size:130% 130%,140% 140%,135% 135%,100% 100%,31px 31px,31px 31px;background-attachment:fixed;color:var(--text);font:14px/1.45 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;animation:bgFlow 28s ease-in-out infinite alternate}}
@@ -9416,6 +9456,11 @@ input,select{{min-width:0;border:1px solid var(--line);border-radius:8px;padding
 {hub_sidebar_html(username, is_owner)}
 <main class="wrap">
   <div class="hubUpdateNotice" id="hubUpdateNotice" role="status" aria-live="polite" hidden></div>
+  {('<section id="hubDockerBuild" hidden><dl><dt>Продукт</dt><dd id="versionProduct"></dd>'
+    '<dt>Upstream · luci-app-owrt-remote</dt><dd id="versionUpstream"></dd><dt>Установленный Docker HUB</dt><dd id="versionHub"></dd>'
+    '<dt>Локальный подписанный каталог</dt><dd id="versionCatalogue"></dd>'
+    '<dt>Кандидат обновления HUB</dt><dd id="versionCandidate"></dd></dl>'
+    '<p>Текущая сборка агента указана в карточке роутера. Обновление HUB выполняет оператор.</p></section>') if DOCKER_RUNTIME else ''}
   <div class="hubUpdateConfirm" id="hubUpdateConfirm" hidden>
     <section class="hubUpdateConfirmCard" role="dialog" aria-modal="true" aria-labelledby="hubUpdateConfirmTitle" aria-describedby="hubUpdateConfirmLead">
       <h2 class="hubUpdateConfirmTitle" id="hubUpdateConfirmTitle">Обновление панели VPS</h2>
@@ -9437,7 +9482,7 @@ input,select{{min-width:0;border:1px solid var(--line);border-radius:8px;padding
     <div class="brand">
       <div class="desktopHeader">
         <div class="desktopHeaderTop">
-          <h1 class="appBanner"><span>OWRT Hub <span class="appBannerVersion">v126</span></span></h1>
+          <h1 class="appBanner"><span>Router Orchestrator <span class="appBannerVersion" hidden>v126</span><span>{html.escape(PRODUCT_VERSION)}</span></span></h1>
           <button class="badge hubUpdateButton" data-hub-update type="button" {'hidden' if not is_owner else ''}>Проверить обновление панели</button>
           <div class="routerSearchDock" id="routerSearchDock">
             <button class="routerSearchToggle" id="routerSearchToggle" type="button" aria-expanded="false" aria-controls="routerSearchPanel" data-active="false">
@@ -9858,7 +9903,7 @@ input,select{{min-width:0;border:1px solid var(--line);border-radius:8px;padding
   </section>
 
   <button class="mobilePanelToggle primary" id="routerStatsToggle" type="button" aria-expanded="true" aria-controls="routerStats" hidden>Скрыть статистику</button>
-  {hub_vantage_header_html(vps_resources)}
+  {hub_vantage_header_html(vps_resources, is_owner)}
   {hub_sidebar_overview_html(vps_resources)}
   <section id="cards" class="cards"></section>
   <section id="diagnosticPanel" class="diagnosticPanel" hidden>
@@ -10701,7 +10746,8 @@ function filteredRouters(list = window.ROUTERS || []) {{
   const query = normalizeRouterSearch(routerSearchQuery);
   return list.filter((router) => {{
     if (routerStatusFilterValue === 'online' && !router.online) return false;
-    if (routerStatusFilterValue === 'offline' && router.online) return false;
+    if (routerStatusFilterValue === 'offline' && (router.online || router.awaiting_connection)) return false;
+    if (routerStatusFilterValue === 'pending' && !router.awaiting_connection) return false;
     if (routerStatusFilterValue === 'all' && routerGroupFilterValue && String(router.group_id || '') !== routerGroupFilterValue) return false;
     if (!query) return true;
     return routerMatchesSearch(router, query);
@@ -11602,8 +11648,8 @@ function render(list) {{
     const role = String(r.role || 'node');
     const isMain = role === 'main';
     const online = Boolean(r.online);
-    const stateClass = online ? 'on' : 'off';
-    const stateText = online ? 'Онлайн' : 'Оффлайн';
+    const stateClass = r.awaiting_connection ? 'pending' : online ? 'on' : 'off';
+    const stateText = r.awaiting_connection ? 'Ожидает подключения' : online ? 'Онлайн' : 'Офлайн';
     const model = window.HubRouterPhotos.displayModel(r);
     const release = metricPlaceholder((r.status && r.status.release) || 'waiting heartbeat');
     const xray = (r.status && r.status.xray) || 'unknown';
@@ -11649,13 +11695,14 @@ function render(list) {{
       metric('Xray', statusRu(xray)),
       metric('SSH', statusRu(ssh)),
       metric('В сети уже', uptime),
+      metric('Сборка агента', (r.status || {{}}).belt_agent_build || '—'),
       metric('Был на связи', ago(r.last_seen_iso)),
       metricHtml('Оперативная память', formatMemoryHtml((r.status && r.status.memory) || 'unknown'), memoryClass((r.status && r.status.memory) || 'unknown') + ' metric-compact'),
       metricHtml('Системная Flash', formatFlashHtml(flash), flashClass(flash) + ' metric-compact metric-flash'),
       metricHtml('Температура', formatTemperatureHtml(temperature), tempClass(temperature)),
       metric('Нагрузка', load, 'span2')
     ].join('');
-    return `${{groupHeading}}<div class="routerCardSlot"><article class="card ${{isMain ? 'main' : ''}} ${{online ? 'online' : 'off'}}" data-router-id="${{escapeAttr(r.id)}}" aria-label="${{escapeAttr('Роутер ' + (r.name || r.id) + ', ID ' + r.id)}}">
+    return `${{groupHeading}}<div class="routerCardSlot"><article class="card ${{isMain ? 'main' : ''}} ${{r.awaiting_connection ? 'pending' : online ? 'online' : 'off'}}" data-router-id="${{escapeAttr(r.id)}}" aria-label="${{escapeAttr('Роутер ' + (r.name || r.id) + ', ID ' + r.id)}}">
       <div class="cardTop">
         <div class="status ${{stateClass}}"><i></i>${{stateText}}</div>
       </div>
@@ -11668,6 +11715,7 @@ function render(list) {{
         ${{metricsHtml}}
       </div>
       ${{renderTachyon(r)}}
+      ${{groupSelectHtml}}
       <button class="actionToggle primary" type="button" data-actions-toggle="${{escapeAttr(actionsId)}}" aria-expanded="${{actionsOpen ? 'true' : 'false'}}">${{actionsOpen ? 'Скрыть действия' : 'Открыть действия'}}</button>
       <div class="actions mobileCollapsed${{actionsOpen ? ' open' : ''}}" id="${{escapeAttr(actionsId)}}">
         ${{adminButton}}
@@ -11792,7 +11840,8 @@ function positionOfflinePopover() {{
 function renderRouterStats(list) {{
   const total = list.length;
   const online = list.filter(r => Boolean(r.online)).length;
-  const offlineRouters = list.filter(r => !Boolean(r.online));
+  const offlineRouters = list.filter(r => !r.online && !r.awaiting_connection);
+  const pending = list.filter(r => r.awaiting_connection).length;
   const offline = offlineRouters.length;
   const showOfflineDetails = offline > 1;
   if (!showOfflineDetails) offlineStatsExpanded = false;
@@ -11820,6 +11869,7 @@ function renderRouterStats(list) {{
     `<article class="statCard total"><div class="statCardHead"><span>Всего роутеров</span></div><div class="statValueRow"><strong>${{total}}</strong></div><em>в хабе</em></article>`,
     `<article class="statCard online"><div class="statCardHead"><span>В сети</span></div><div class="statValueRow"><strong>${{online}}</strong></div><em>heartbeat активен</em></article>`,
     offlineCard,
+    ...(pending ? [`<article class="statCard pending"><div class="statCardHead"><span>Ожидает подключения</span></div><div class="statValueRow"><strong>${{pending}}</strong></div><em>до первого heartbeat</em></article>`] : []),
     `<article class="statCard xray"><div class="statCardHead"><span>Xray запущен</span></div><div class="statValueRow"><strong>${{list.filter(r => r.online && (r.status || {{}}).xray === 'running').length}}</strong></div><em>по данным роутеров в сети</em></article>`
   ].join('');
   window.HubKpiSparks?.renderRouterCards();
@@ -11840,8 +11890,8 @@ render = function(list) {{
     const role = String(r.role || 'node');
     const isMain = role === 'main';
     const online = Boolean(r.online);
-    const stateClass = online ? 'on' : 'off';
-    const stateText = online ? 'Онлайн' : 'Оффлайн';
+    const stateClass = r.awaiting_connection ? 'pending' : online ? 'on' : 'off';
+    const stateText = r.awaiting_connection ? 'Ожидает подключения' : online ? 'Онлайн' : 'Офлайн';
     const model = window.HubRouterPhotos.displayModel(r);
     const release = metricPlaceholder((r.status && r.status.release) || 'waiting heartbeat');
     const xray = (r.status && r.status.xray) || 'unknown';
@@ -11902,20 +11952,20 @@ render = function(list) {{
       metric('Xray', statusRu(xray)),
       metric('SSH', statusRu(ssh)),
       metric('В сети уже', uptime),
+      metric('Сборка агента', (r.status || {{}}).belt_agent_build || '—'),
       metric('Был на связи', ago(r.last_seen_iso)),
       metricHtml('Оперативная память', formatMemoryHtml((r.status && r.status.memory) || 'unknown'), memoryClass((r.status && r.status.memory) || 'unknown') + ' metric-compact'),
       metricHtml('Системная Flash', formatFlashHtml(flash), flashClass(flash) + ' metric-compact metric-flash'),
       metricHtml('Температура', formatTemperatureHtml(temperature), tempClass(temperature)),
       metric('Нагрузка', load, 'span2')
     ].join('');
-    return `${{groupStart}}<div class="routerCardSlot"><article class="card ${{isMain ? 'main' : ''}} ${{online ? 'online' : 'off'}}" data-router-id="${{escapeAttr(r.id)}}" aria-label="${{escapeAttr('Роутер ' + (r.name || r.id) + ', ID ' + r.id)}}">
+    return `${{groupStart}}<div class="routerCardSlot"><article class="card ${{isMain ? 'main' : ''}} ${{r.awaiting_connection ? 'pending' : online ? 'online' : 'off'}}" data-router-id="${{escapeAttr(r.id)}}" aria-label="${{escapeAttr('Роутер ' + (r.name || r.id) + ', ID ' + r.id)}}">
       <div class="cardTop">
         <div class="status ${{stateClass}}"><i></i>${{stateText}}</div>
       </div>
       ${{window.HubRouterOrder?.controls(r.id) || ''}}
       <div class="nameRow">${{window.HubRouterPhotos ? window.HubRouterPhotos.markup(r, 'routerCardPhoto') : ''}}<div class="name"><span class="routerNameGradient">${{escapeHtml(r.name || r.id)}}</span></div>${{renameButton}}</div>
       ${{notesPreview ? `<div class="notesPreview cardNotesPreview"><strong>Заметки:</strong> <span>${{escapeHtml(notesPreview)}}</span></div>` : ''}}
-      ${{groupSelectHtml}}
       ${{renderHubRouterQuickMetrics(r)}}
       <button class="mobileToggle cardDetailsToggle" type="button" data-card-toggle="${{escapeAttr(detailsId)}}" aria-controls="${{escapeAttr(detailsId)}}" aria-expanded="${{collapseCards ? 'false' : 'true'}}">${{collapseCards ? 'Открыть данные' : 'Скрыть данные'}}</button>
       <div class="cardBody" id="${{escapeAttr(detailsId)}}" role="region" aria-label="${{escapeAttr('Данные роутера ' + (r.name || r.id))}}"${{collapseCards ? ' hidden' : ''}}>
@@ -11923,6 +11973,7 @@ render = function(list) {{
         ${{metricsHtml}}
       </div>
       ${{renderTachyon(r)}}
+      ${{groupSelectHtml}}
       <button class="actionToggle primary" type="button" data-actions-toggle="${{escapeAttr(actionsId)}}" aria-expanded="${{actionsOpen ? 'true' : 'false'}}">${{actionsOpen ? 'Скрыть действия' : 'Открыть действия'}}</button>
       <div class="actions mobileCollapsed${{actionsOpen ? ' open' : ''}}" id="${{escapeAttr(actionsId)}}">
         ${{adminButton}}
@@ -14852,7 +14903,7 @@ function showBrowserNotification(item) {{
   if (localStorage.getItem('owrtNotifyEnabled') !== '1') return;
   if (localStorage.getItem('owrtPushEnabled') === '1' && document.visibilityState !== 'visible') return;
   try {{
-    new Notification(item.title || 'OWRT Hub', {{
+    new Notification(item.title || 'Router Orchestrator', {{
       body: item.body || '',
       tag: 'owrt-' + (item.id || item.kind || item.ts || Date.now()),
       renotify: false
@@ -15708,14 +15759,25 @@ function initHubUpdate() {{
   const render = () => {{
     if (!state) return;
     if (state.runtime === 'docker') {{
+      const label = release => release ? 'Каталог ' + release.sequence + ' · ' + release.revision.slice(0, 12) : 'Нет подтверждённой версии';
+      const fields = {{
+        versionProduct: state.product_version,
+        versionUpstream: state.current_version + '-r' + state.current_release,
+        versionHub: [state.hub_version, state.docker_revision?.slice(0, 12),
+          state.installed_catalog_sequence ? 'каталог сборки ' + state.installed_catalog_sequence : ''].filter(Boolean).join(' · '),
+        versionCatalogue: state.catalog_error ? 'Проверка каталога не прошла' : label(state.local_signed_catalog),
+        versionCandidate: label(state.docker_candidate)
+      }};
+      for (const [id, text] of Object.entries(fields)) {{
+        const node = document.getElementById(id);
+        if (node) node.textContent = text || '—';
+      }}
       buttons.forEach(button => {{
-        button.textContent = 'Обновление Docker HUB';
-        button.dataset.available = 'false';
-        button.dataset.updateState = 'unavailable';
-        button.title = state.notice;
+        button.textContent = state.docker_candidate ? 'Версии · есть кандидат' : 'Версии и обновление';
+        button.dataset.available = String(Boolean(state.docker_candidate));
+        button.dataset.updateState = state.docker_candidate ? 'available' : 'current';
       }});
-      message(state.current_version + '-r' + state.current_release + ' · Docker ' +
-              (state.docker_revision ? state.docker_revision.slice(0, 12) : 'без метки ревизии') + '. ' + state.notice);
+      message(state.catalog_error ? 'Подпись или содержимое локального каталога не подтверждены. Обновление заблокировано.' : '', state.catalog_error ? 'failed' : '');
       return;
     }}
     const job = state.job || {{}}, busy = active(job), failed = job.status === 'failed';
@@ -15739,8 +15801,7 @@ function initHubUpdate() {{
     }} else if (state.error) message(state.error, 'failed');
     else if (job.status === 'failed') message(job.message, 'failed');
     else if (state.source_incompatible) message(state.notice);
-    else if (state.available) message('Доступно обновление панели: ' + state.remote_version + ' · сборка ' + state.remote_revision.slice(0, 8) + '.');
-    else if (state.checked && !state.checking) message('');
+    else if (state.available || state.checked && !state.checking) message('');
     else if (state.checking) message('Проверяется наличие обновлений панели…');
     else message('');
   }};
@@ -15774,7 +15835,8 @@ function initHubUpdate() {{
     if (loading || active(state?.job)) return;
     loading = true;
     try {{
-      if (!state) await request();
+      if (!state || state.runtime === 'docker') await request();
+      if (state.runtime === 'docker') return;
       if (state.available) {{
         if (await askConfirmation(state)) {{
           deadline = Date.now() + 300000;
@@ -16371,7 +16433,7 @@ def router_updates_html(csrf):
         default_command = "belt-signed"
     return r'''<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Обновить роутеры — OWRT Hub</title><style>
+<title>Обновить роутеры · Router Orchestrator</title><style>
 :root{color-scheme:dark;--line:rgba(169,126,255,.3);--muted:#b9adc9}
 *{box-sizing:border-box}body{min-height:100vh;margin:0;background:#07040f;background-image:radial-gradient(circle at 16% 10%,#a855f740,transparent 35%),linear-gradient(145deg,#07040f,#120a24 54%,#05030a);background-attachment:fixed;color:#f7f2ff;font:14px/1.5 system-ui,sans-serif}
 .wrap{max-width:1100px;margin:auto;padding:20px}.panel{margin-bottom:14px;padding:18px;border:1px solid var(--line);border-radius:12px;background:#191226e8}.head,.actions{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}h1{font-size:22px;margin:0}h2{font-size:16px;margin:0 0 10px}.hint{color:var(--muted);font-size:13px}.form-hint{margin:10px 0 20px;line-height:1.65}.action-hint{margin-top:12px}.note{margin:14px 0;padding:10px 12px;border:1px solid #f59e0b70;border-left:3px solid #f59e0b;border-radius:8px;background:#f59e0b12;color:#fde68a}
@@ -16447,7 +16509,7 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
         secret.addEventListener('input',()=>{state.password=secret.value;});
       }
       row.querySelector('.picker-device strong').textContent=router.name||router.id;
-      const meta=row.querySelector('.picker-device small');meta.textContent=[router.id,router.online?'Онлайн':'Офлайн',router.agent_build,router.transport].filter(Boolean).join(' · ');meta.className=router.online?'ok':'error';
+      const meta=row.querySelector('.picker-device small');meta.textContent=[router.id,router.awaiting_connection?'Ожидает подключения':router.online?'Онлайн':'Офлайн',router.agent_build,router.transport].filter(Boolean).join(' · ');meta.className=router.awaiting_connection?'':router.online?'ok':'error';
       row.querySelector('.router-check').checked=state.selected;row.querySelector('.router-auth').value=state.mode;row.querySelector('.router-secret-label').hidden=state.mode!=='individual';
       // Keep existing fields in place so heartbeat polling preserves focus and typed passwords.
       if(selection.children[index]!==row)selection.insertBefore(row,selection.children[index]||null);
@@ -16487,7 +16549,7 @@ label{display:block;margin:14px 0 6px;font-weight:700}textarea,input{display:blo
     releaseNotice.hidden=!dockerFleet;audit.hidden=!dockerFleet;
     command.parentElement.querySelector('label[for=command]').hidden=dockerFleet;
     command.hidden=dockerFleet;command.nextElementSibling.hidden=dockerFleet;
-    releaseNotice.textContent=verifiedOffer?'Проверен каталог Router Orchestrator '+verifiedOffer.sequence+' · upstream '+verifiedOffer.upstream_tag:'Подписанный каталог Router Orchestrator недоступен.';
+    releaseNotice.textContent=verifiedOffer?'Локальный подписанный каталог '+verifiedOffer.sequence+' · upstream '+verifiedOffer.upstream_tag:'Подписанный каталог Router Orchestrator недоступен.';
     const groups=data.groups||[], signatureGroups=JSON.stringify(groups);
     if(signatureGroups!==groupSignature){
       groupSignature=signatureGroups;groupSelect.replaceChildren(new Option('Выбрать группу',''));
@@ -17182,7 +17244,7 @@ def _legacy_login_html(error=""):
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 {branding_head_tags()}
-<title>OWRT Hub</title>
+<title>Router Orchestrator</title>
 <style>
 :root{{color-scheme:dark;--bg:#07040f;--panel:rgba(19,14,32,.9);--text:#f7f2ff;--muted:#b9adc9;--line:rgba(169,126,255,.28);--blue:#7c3aed;--cyan:#22d3ee;--red:#ff3030;--green:#22c55e;--grid:rgba(168,85,247,.13)}}
 *{{box-sizing:border-box}}
@@ -17252,7 +17314,7 @@ button:hover{{filter:brightness(1.06)}}
       <form class="login" method="post" action="/login">
     {error_html}
     <span class="brand">
-      <h1 class="appBanner"><span>OWRT Hub <span class="appBannerVersion">v126</span></span></h1>
+      <h1 class="appBanner"><span>Router Orchestrator <span class="appBannerVersion" hidden>v126</span><span>{html.escape(PRODUCT_VERSION)}</span></span></h1>
     </span>
     <label for="hubUsername">Логин</label>
     <input id="hubUsername" name="username" autocomplete="off" autofocus required>
@@ -17563,7 +17625,7 @@ def login_html(error=""):
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 {branding_head_tags()}
-<title>OWRT Hub</title>
+<title>Router Orchestrator</title>
 <style>
 :root{{color-scheme:dark;--bg:#07040f;--panel:rgba(19,14,32,.92);--panel-soft:rgba(255,255,255,.06);--text:#f7f2ff;--muted:#b9adc9;--line:rgba(169,126,255,.25);--line-strong:rgba(34,211,238,.56);--blue:#7c3aed;--cyan:#22d3ee;--teal:#a855f7;--red:#ff3030;--amber:#f59e0b;--shadow:0 34px 84px rgba(0,0,0,.5);--grid:rgba(168,85,247,.14);--login-copy-size:14px}}
 *{{box-sizing:border-box}}
@@ -17713,7 +17775,7 @@ body::after{{content:"";position:fixed;inset:0;pointer-events:none;background:li
             <div class="brandSeal" aria-hidden="true">
               {favicon_svg()}
             </div>
-            <h2 class="brandTitle">OWRT Hub <span class="brandVersion">v126</span></h2>
+            <h2 class="brandTitle">Router Orchestrator <span class="brandVersion">{html.escape(PRODUCT_VERSION)}</span></h2>
           </div>
         </div>
         <div class="brandBottom">
@@ -20446,19 +20508,26 @@ class HubUpdateManager:
     def snapshot(self):
         if DOCKER_RUNTIME:
             docker_revision = os.environ.get("OWRT_REMOTE_DOCKER_REVISION", "")
-            candidate = None
+            candidate = catalog = None
+            catalog_error = False
             try:
                 from belt_fleet_update import offer
                 published = offer(STATE_DIR)
-                if published["revision"] != docker_revision:
-                    candidate = {key: published[key] for key in ("sequence", "revision", "upstream_tag")}
+                catalog = {key: published[key] for key in ("sequence", "revision", "upstream_tag")}
+                if (published["revision"] != docker_revision
+                        and (INSTALLED_CATALOG_SEQUENCE is None or published["sequence"] > INSTALLED_CATALOG_SEQUENCE)):
+                    candidate = catalog
             except (ImportError, OSError, ValueError, TypeError, subprocess.SubprocessError):
-                pass
+                catalog_error = (os.path.lexists(STATE_DIR / "belt-release-current")
+                                 or os.path.lexists(STATE_DIR / "belt-release" / "belt-release.json"))
             notice = (f"Проверен релиз Router Orchestrator {candidate['sequence']} ({candidate['upstream_tag']})."
                       if candidate else "Совместимый Docker-кандидат не подтверждён.")
             return {"runtime": "docker", "current_version": HUB_LOADED_VERSION,
                     "current_release": HUB_LOADED_RELEASE, "current_revision": HUB_LOADED_REVISION,
                     "docker_revision": docker_revision, "docker_candidate": candidate,
+                    "local_signed_catalog": catalog, "installed_catalog_sequence": INSTALLED_CATALOG_SEQUENCE,
+                    "catalog_error": catalog_error,
+                    "product_version": PRODUCT_VERSION, "hub_version": PRODUCT_VERSIONS.get("hub_version"),
                     "available": bool(candidate), "checked": bool(candidate), "checking": False, "job": {},
                     "notice": notice + " Обновление выполняется оператором.",
                     "csrf": self.csrf}
@@ -20680,7 +20749,8 @@ class App:
     def snapshot_router_states(self):
         with self.conn() as conn:
             routers = [row_to_router(row) for row in list_router_rows(conn)]
-            self.router_availability.record(conn, routers)
+            pending = belt_pending_ids(conn) if DOCKER_RUNTIME else set()
+            self.router_availability.record(conn, [router for router in routers if router["id"] not in pending])
         return {
             str(router.get("id") or ""): {
                 "online": bool(router.get("online")),
@@ -20944,6 +21014,10 @@ class Handler(BaseHTTPRequestHandler):
     def visible_routers(self, conn, account=None):
         profile = account or self.current_account_profile()
         routers = [row_to_router(r) for r in list_router_rows(conn)]
+        if DOCKER_RUNTIME:
+            pending = belt_pending_ids(conn)
+            for router in routers:
+                router["awaiting_connection"] = router["id"] in pending
         if profile and not profile.get("is_owner"):
             allowed = set(profile.get("router_ids") or [])
             routers = [router for router in routers if str(router.get("id") or "") in allowed]
@@ -22408,8 +22482,8 @@ a{{display:inline-flex;margin-top:18px;color:#93c5fd}}
                 message = html.escape(result.get("server_error", ""))
                 self.send_bytes(200, (f'<!doctype html><html lang="ru"><head><meta charset="utf-8">'
                                       f'<meta name="viewport" content="width=device-width">'
-                                      f'<title>Профиль Xray</title>{BELT_PANEL_STYLE}</head><body class="beltTool"><main><section class="panel">'
-                                      f'<a class="btn" href="/">← OWRT Hub</a><h1>{title} · Профиль Xray</h1>'
+                                      f'<title>Профиль Xray · Router Orchestrator</title>{BELT_PANEL_STYLE}</head><body class="beltTool"><main><section class="panel">'
+                                      f'<a class="btn" href="/">← Router Orchestrator</a><h1>{title} · Профиль Xray</h1>'
                                       f'<p role="status">{message}</p>{enrollment}<dl>{items}</dl></section></main></body></html>').encode(),
                                 "text/html; charset=utf-8")
             else:
@@ -22446,7 +22520,9 @@ a{{display:inline-flex;margin-top:18px;color:#93c5fd}}
                     if payload["candidate_sha256"] != preview["candidate_sha256"]:
                         raise ValueError("Параметры карточки изменились после предварительного просмотра")
                 result = adapter("xray." + operation, expected_sha256=active["sha256"], config=candidate)
-            self.send_json(200, {"ok": True, "sha256": active["sha256"], **result})
+            summary = {"transport": "WSS/TLS", "path": "/owrt-ws/",
+                       "luci_port": row["entry_port"], "ssh_port": row["ssh_entry_port"]}
+            self.send_json(200, {"ok": True, "sha256": active["sha256"], **result, "summary": summary})
         except (OSError, KeyError, TypeError, AttributeError, RuntimeError, ValueError) as error:
             self.send_json(409, {"ok": False, "error": str(error)})
 
@@ -22475,10 +22551,10 @@ a{{display:inline-flex;margin-top:18px;color:#93c5fd}}
             link = "/api/router/" + urllib.parse.quote(router_id, safe="") + "/logs"
             preview = html.escape(raw[-65536:].decode("utf-8", errors="replace"))
             page = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Global Logs</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Global Logs · Router Orchestrator</title>
 __STYLE__</head>
 <body class="beltTool"><main id="logs" data-endpoint="__LINK__"><section class="panel">
-<a class="btn" href="/">← OWRT Hub</a><h1>Global Logs · __TITLE__</h1>
+<a class="btn" href="/">← Router Orchestrator</a><h1>Global Logs · __TITLE__</h1>
 <div class="actions">
 <label>Поиск <input id="query" type="search"></label>
 <label>Уровень <select id="level"><option value="">Все</option><option>INFO</option><option>OK</option><option>WARN</option><option>ERROR</option></select></label>
@@ -22759,49 +22835,58 @@ byId('refresh').addEventListener('click',refresh);render();refresh();setInterval
                         raise ValueError("Требуется HTTPS")
                     if action == "install-diagnostics":
                         from belt_fleet_update import channel_diagnostics
-                        with self.app.conn() as conn:
+                        with connect(self.app.db_path, read_only=True) as conn:
                             row = get_active_router(conn, str(payload.get("router_id", "")))
                         if not row:
                             raise ValueError("Карточка не найдена")
                         self.send_json(200, {"ok": True, "checks": channel_diagnostics(row, STATE_DIR)}, belt_mobile.NOSTORE)
                         return
-                    with self.app.router_admin_lock, self.app.conn() as conn:
-                        conn.execute("begin immediate")
-                        belt_mobile.expire(conn)
-                        if action == "install-card":
-                            rid = belt_mobile.allocate_card(sys.modules[__name__], conn, payload.get("name"),
-                                                           self.app.public_url, payload.get("id"), payload.get("request_id"))
-                            conn.commit()
-                            self.send_json(201, {"ok": True, "id": rid}, belt_mobile.NOSTORE)
-                            return
-                        row = get_active_router(conn, str(payload.get("router_id", "")))
-                        if not row:
-                            raise ValueError("Карточка не найдена")
-                        if action == "revoke":
-                            record = conn.execute("select * from belt_mobile_enroll where router=?", (row["id"],)).fetchone()
-                            if record:
-                                belt_mobile.revoke(conn, record)
-                            result = {"ok": True}
-                        elif action == "install-state":
-                            record = conn.execute("select phase,expires,mode,step from belt_mobile_enroll where router=?", (row["id"],)).fetchone()
-                            result = {"ok": True, "enrollment": dict(record) if record else None}
-                        else:
-                            mode = payload.get("mode") or ("fresh" if row["id"] in belt_pending_ids(conn) else "migration")
-                            hold = os.path.lexists(STATE_DIR / ".xray-maintenance-hold")
-                            try:
-                                release = belt_mobile.admission(sys.modules[__name__], conn, row, mode, STATE_DIR, self.app.public_url)
-                            except (OSError, ValueError, RuntimeError) as error:
-                                if action != "install-check":
-                                    raise
-                                result = {"ok": True, "ready": False, "reason": str(error), "hold": hold}
+                    if action in {"install-check", "install-state"}:
+                        with connect(self.app.db_path, read_only=True) as conn:
+                            row = get_active_router(conn, str(payload.get("router_id", "")))
+                            if not row:
+                                raise ValueError("Карточка не найдена")
+                            enrollment = belt_mobile.enrollment_state(conn, row["id"])
+                            result = {"ok": True, "enrollment": enrollment}
+                            if action == "install-check":
+                                mode = payload.get("mode") or ("fresh" if row["id"] in belt_pending_ids(conn) else "migration")
+                                checks = dict(card="blocked")
+                                hold = os.path.lexists(STATE_DIR / ".xray-maintenance-hold")
+                                result.update(hold=hold, mode=mode, checks=checks)
+                                try:
+                                    release = belt_mobile.admission(sys.modules[__name__], conn, row, mode,
+                                                                    STATE_DIR, self.app.public_url, checks=checks)
+                                except (OSError, ValueError, RuntimeError) as error:
+                                    result.update(ready=False, reason=str(error))
+                                else:
+                                    result.update(ready=True, sequence=release["sequence"])
+                    else:
+                        with self.app.router_admin_lock, self.app.conn() as conn:
+                            conn.execute("begin immediate")
+                            belt_mobile.expire(conn)
+                            if action == "install-card":
+                                rid = belt_mobile.allocate_card(sys.modules[__name__], conn, payload.get("name"),
+                                                               self.app.public_url, payload.get("id"), payload.get("request_id"))
+                                conn.commit()
+                                self.send_json(201, {"ok": True, "id": rid}, belt_mobile.NOSTORE)
+                                return
+                            row = get_active_router(conn, str(payload.get("router_id", "")))
+                            if not row:
+                                raise ValueError("Карточка не найдена")
+                            if action == "revoke":
+                                record = conn.execute("select * from belt_mobile_enroll where router=?", (row["id"],)).fetchone()
+                                if record and record["phase"] in {"issued", "claimed", "trial", "approved"}:
+                                    belt_mobile.revoke(conn, record)
+                                result = {"ok": True}
                             else:
-                                result = {"ok": True, "ready": True, "hold": hold, "mode": mode, "sequence": release["sequence"]}
-                                if action == "invite":
-                                    code = belt_mobile.issue(conn, row, mode, release)
-                                    ticket = belt_mobile.secret_hash(code)[:16]
-                                    result.update(command=belt_mobile.command(STATE_DIR, self.app.public_url, mode, ticket),
-                                                  code=code,
-                                                  expires=int(time.time()) + belt_mobile.TTL)
+                                mode = payload.get("mode") or ("fresh" if row["id"] in belt_pending_ids(conn) else "migration")
+                                release = belt_mobile.admission(sys.modules[__name__], conn, row, mode, STATE_DIR, self.app.public_url)
+                                code = belt_mobile.issue(conn, row, mode, release)
+                                ticket = belt_mobile.secret_hash(code)[:16]
+                                result = {"ok": True, "ready": True, "mode": mode, "sequence": release["sequence"],
+                                          "hold": os.path.lexists(STATE_DIR / ".xray-maintenance-hold"),
+                                          "command": belt_mobile.command(STATE_DIR, self.app.public_url, mode, ticket),
+                                          "code": code, "expires": belt_mobile.enrollment_state(conn, row["id"])["expires"]}
                     self.send_json(200, result, belt_mobile.NOSTORE)
                     return
                 if action == 'start':
@@ -22843,6 +22928,7 @@ byId('refresh').addEventListener('click',refresh);render();refresh();setInterval
                 from belt_mobile import install_options
                 pending = belt_pending_ids(conn)
                 for item, row in zip(routers, rows):
+                    item["awaiting_connection"] = row["id"] in pending
                     item["install_modes"], item["install_reasons"] = install_options(conn, row, pending)
         extra = {}
         if DOCKER_RUNTIME:
@@ -24421,6 +24507,7 @@ exit 127
                 page = (Path(__file__).parent / "static" / "belt-install.html").read_text()
                 page = page.replace("__STYLE__", BELT_PANEL_STYLE).replace("__CSRF__", html.escape(self.app.router_updates.csrf, quote=True))
                 page = page.replace("__XRAY_CSRF__", html.escape(self.app.xray_control_csrf, quote=True))
+                page = page.replace("__PRODUCT_VERSION__", html.escape(PRODUCT_VERSION))
                 self.send_bytes(200, page.encode(), "text/html; charset=utf-8", NOSTORE)
             return
         if path in {'/router-updates', '/router-updates/'}:

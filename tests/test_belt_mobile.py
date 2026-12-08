@@ -10,7 +10,7 @@ import tarfile
 import tempfile
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import belt_mobile as mobile
 import belt_token_bridge as bridge
@@ -108,6 +108,40 @@ class Enrollment(unittest.TestCase):
         self.assertEqual(self.post("finish")["phase"], "complete")
         self.assertFalse(self.db.execute("select 1 from belt_agent_trials").fetchone())
 
+    def test_wizard_owner_csrf_and_https_are_required_before_accessing_state(self):
+        from tests.test_router_updates import hub
+        handler = object.__new__(hub.Handler)
+        handler.require_owner = Mock(return_value=False)
+        handler.send_json = Mock()
+        handler.read_payload = Mock(return_value={})
+        handler.server = types.SimpleNamespace(app=types.SimpleNamespace(
+            router_updates=types.SimpleNamespace(csrf="fixture")))
+        handler.headers = {}
+        hub.Handler.router_updates_api(handler, "invite")
+        handler.require_owner.assert_called_once_with(json_mode=True)
+        handler.read_payload.assert_not_called()
+        handler.require_owner.return_value = True
+        hub.Handler.router_updates_api(handler, "invite")
+        self.assertEqual(handler.send_json.call_args.args[0], 403)
+        handler.read_payload.assert_not_called()
+        handler.headers = {"X-Router-Update-CSRF": "fixture", "Content-Type": "application/json",
+                           "Content-Length": "2"}
+        handler.request = object()
+        handler.client_address = ("192.0.2.1", 0)
+        with patch.object(hub, "DOCKER_RUNTIME", True):
+            hub.Handler.router_updates_api(handler, "install-check")
+        self.assertEqual(handler.send_json.call_args.args[0], 400)
+        self.assertEqual(handler.send_json.call_args.args[1]["error"], "Требуется HTTPS")
+
+    def test_owner_state_reads_expiry_without_mutating_the_invitation(self):
+        self.issue()
+        changes = self.db.total_changes
+        self.assertEqual(mobile.enrollment_state(self.db, "test")["phase"], "issued")
+        self.clock += mobile.TTL
+        self.assertEqual(mobile.enrollment_state(self.db, "test")["phase"], "expired")
+        self.assertEqual(self.db.total_changes, changes)
+        self.assertEqual(self.db.execute("select phase from belt_mobile_enroll").fetchone()[0], "issued")
+
     def test_expiry_revoke_and_binding(self):
         code = self.issue()
         self.clock += mobile.TTL
@@ -118,6 +152,10 @@ class Enrollment(unittest.TestCase):
             self.db.execute("update routers set ssh_entry_port=19222")
         with self.assertRaises(ValueError):
             self.post("claim", mode="fresh", code=live)
+        with self.assertRaisesRegex(ValueError, "действующее приглашение"):
+            self.issue()
+        with self.db:
+            mobile.revoke(self.db, self.db.execute("select * from belt_mobile_enroll").fetchone())
         code = self.issue()
         with self.db:
             mobile.retire(self.db, self.db.execute("select * from belt_mobile_enroll").fetchone())
@@ -212,10 +250,18 @@ class Enrollment(unittest.TestCase):
                 rid = mobile.allocate_card(*args, "a"*32)
                 row = hub.get_active_router(db, rid)
                 self.assertEqual(hub.router_update_name(dict(row)), "Первый этаж")
+                self.assertIn(rid, hub.belt_pending_ids(db))
+                self.assertFalse(hub.row_to_router(row)["online"])
                 hub.heartbeat(db, {"id":rid, "name":"device", "agent_identity":hub.router_agent_identity(row)})
             with hub.connect(path) as db:
                 row = hub.get_active_router(db, rid)
                 self.assertEqual(hub.router_update_name(dict(row)), "Первый этаж")
+                self.assertNotIn(rid, hub.belt_pending_ids(db))
+                self.assertTrue(hub.row_to_router(row)["online"])
+                db.execute("update routers set last_seen=1 where id=?", (rid,))
+                self.assertNotIn(rid, hub.belt_pending_ids(db))
+                with patch.object(hub, "now_ts", return_value=self.clock + 10000):
+                    self.assertFalse(hub.row_to_router(hub.get_active_router(db, rid))["online"])
                 pending = mobile.allocate_card(hub, db, "Запасной", "https://hub.example.net", "spare", "b"*32)
                 former = hub.get_active_router(db, pending)["vless_uuid"]
                 hub.rename_router(db, pending, "Новое имя")

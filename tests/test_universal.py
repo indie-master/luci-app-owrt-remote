@@ -293,7 +293,9 @@ class UniversalTests(unittest.TestCase):
         with sqlite3.connect(":memory:") as conn:
             conn.execute("create table belt_agent_trials (router_id text, task text)")
             conn.execute("create table router_xray_commands (router_id text, status text)")
-            self.assertEqual(belt_mobile.install_options(conn, row, {"example"}), (["fresh"], {}))
+            modes, reasons = belt_mobile.install_options(conn, row, {"example"})
+            self.assertEqual(modes, ["fresh"])
+            self.assertEqual(set(reasons), {"migration", "recovery"})
             modes, reasons = belt_mobile.install_options(conn, row, set())
             self.assertEqual(modes, ["migration"])
             self.assertIn("recovery", reasons)
@@ -304,7 +306,7 @@ class UniversalTests(unittest.TestCase):
             conn.execute(belt_mobile.SCHEMA)
             conn.execute(
                 "insert into belt_mobile_enroll(router,mode,binding,build,expires,phase,session) "
-                "values('example','migration','','',100,'trial','fixture')"
+                "values('example','migration','','',4102444800,'trial','fixture')"
             )
             conn.execute("update belt_agent_trials set task='mobile-fixture'")
             self.assertEqual(belt_mobile.install_options(conn, row, set())[0], ["migration"])

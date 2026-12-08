@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from cryptography.hazmat.primitives import serialization
 from belt_fleet_update import bundle_flash_kib, enrolled_ssh_ready, enrollment_keys, offer, reverse_ready
 from belt_release import trust_pin, release_key
-from belt_runtime import adapter, export_profile
+from belt_runtime import adapter, export_profile, verify_unassigned_reverse
 from belt_token_bridge import ROSTER, authorize
 
 TTL = 900
@@ -176,15 +176,39 @@ def confirmed_identity(conn, row):
                         (row["id"], row["vless_uuid"])).fetchone()
 
 
+def has_enrollment_table(conn):
+    return conn.execute(
+        "select 1 from sqlite_master where name='belt_mobile_enroll' and type='table'"
+    ).fetchone() is not None
+
+
 def busy(conn, router_id):
-    return (conn.execute("select 1 from belt_agent_trials where router_id=?", (router_id,)).fetchone()
-            or conn.execute("select 1 from router_xray_commands where router_id=? and status in ('queued','delivered','running')",
-                            (router_id,)).fetchone())
+    tasks = conn.execute("select task from belt_agent_trials where router_id=?", (router_id,)).fetchall()
+    if tasks:
+        expired_task = None
+        if has_enrollment_table(conn):
+            record = conn.execute(
+                """select session from belt_mobile_enroll where router=? and expires<=?
+                   and phase not in ('complete','failed','expired','cancelled')""",
+                (router_id, int(time.time())),
+            ).fetchone()
+            if record and record[0]:
+                expired_task = "mobile-" + record[0]
+        # Match the explicit invitation transaction, which reaps expired
+        # records before checking conflicts. Availability checks stay read-only.
+        if any(task[0] != expired_task for task in tasks):
+            return True
+    return conn.execute("select 1 from router_xray_commands where router_id=? and status in ('queued','delivered','running')",
+                        (router_id,)).fetchone() is not None
 
 
 def install_options(conn, row, pending):
     modes = ["fresh"] if row["id"] in pending else ["migration"]
     reasons = {}
+    if "fresh" in modes:
+        reasons.update(migration="карточка ещё не подключалась", recovery="карточка ещё не подключалась")
+    else:
+        reasons["fresh"] = "устройство уже зарегистрировано"
     if "migration" in modes:
         if confirmed_identity(conn, row):
             modes.append("recovery")
@@ -193,7 +217,7 @@ def install_options(conn, row, pending):
     if busy(conn, row["id"]):
         # Keep the active installation visible for progress and revocation.
         active_mode = None
-        if conn.execute("select 1 from sqlite_master where name='belt_mobile_enroll'").fetchone():
+        if has_enrollment_table(conn):
             active = conn.execute(
                 """select e.mode from belt_mobile_enroll e join belt_agent_trials t
                    on t.router_id=e.router and t.task='mobile-' || e.session where e.router=?""",
@@ -218,7 +242,7 @@ def issue(conn, row, mode, release):
         raise ValueError("Восстановление требует Router Orchestrator 5 и исторически подтверждённого индивидуального токена")
     prior = conn.execute("select * from belt_mobile_enroll where router=?", (row["id"],)).fetchone()
     if prior:
-        if prior["session"] and prior["phase"] not in {"complete", "failed", "cancelled"}:
+        if prior["phase"] not in {"complete", "failed", "expired", "cancelled"}:
             raise ValueError("Сначала завершите или отзовите действующее приглашение")
         retire(conn, prior)
     code = secrets.token_hex(32)
@@ -392,19 +416,51 @@ def allocate_card(hub, conn, name, url, router_id=None, request_id=None):
     raise ValueError("Нет свободной пары reverse-портов")
 
 
-def admission(hub, conn, row, mode, state, url):
+def enrollment_state(conn, router_id):
+    if not has_enrollment_table(conn):
+        return None
+    row = conn.execute("select * from belt_mobile_enroll where router=?", (router_id,)).fetchone()
+    if not row:
+        return None
+    phase = row["phase"]
+    if row["expires"] <= int(time.time()) and phase not in {"complete", "failed", "cancelled"}:
+        phase = "expired"
+    return dict(phase=phase, expires=row["expires"], mode=row["mode"],
+                step=row["step"] if "step" in row.keys() else "")
+
+
+def admission(hub, conn, row, mode, state, url, *, checks=None):
+    if checks is None:
+        checks = {}
     if mode not in {"fresh", "migration", "recovery"}:
         raise ValueError("Выберите режим установки")
     if (row["id"] in hub.belt_pending_ids(conn)) != (mode == "fresh"):
         raise ValueError("Состояние карточки не подходит для выбранного режима")
     if busy(conn, row["id"]):
         raise ValueError("Для роутера уже выполняется операция")
+    checks["card"] = "ok"
+    checks["catalog"] = "blocked"
     release, _ = bundle(state)
     if release["sequence"] < 5:
         raise ValueError("Мастеру требуется подписанный каталог Router Orchestrator 5 или новее")
+    checks["catalog"] = "ok"
     if mode == "recovery" and not confirmed_identity(conn, row):
+        checks["card"] = "blocked"
         raise ValueError("Устройство ещё не подтвердило индивидуальный токен")
-    profile = export_profile(adapter("xray.current")["config"], row, url)
+    checks["adapter"] = "blocked"
+    config = adapter("xray.current")["config"]
+    checks["adapter"] = "ok"
+    checks["profile"] = "blocked"
+    if mode == "fresh":
+        try:
+            verify_unassigned_reverse(config, row)
+        except ValueError:
+            pass  # Existing resources must pass full profile verification.
+        else:
+            checks["profile"] = "unprepared"
+            raise ValueError("Для новой карточки нужно применить серверный профиль WSS/TLS")
+    profile = export_profile(config, row, url)
     if mode == "fresh" and (not profile or profile.get("vps_transport") != "ws"):
         raise ValueError("Требуется применённый профиль WSS/TLS")
+    checks["profile"] = "ok"
     return release

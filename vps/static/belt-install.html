@@ -2,89 +2,462 @@
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Установка роутера · Router Orchestrator</title>__STYLE__
 <style>
-.beltTool main{max-width:48rem}.beltTool label{display:block;margin:1rem 0 .3rem}
-.beltTool input,.beltTool select,.beltTool textarea{box-sizing:border-box;width:100%;min-height:44px;font:inherit;font-size:16px}
-.beltTool button{min-height:44px}.beltTool textarea{min-height:6rem;resize:vertical}.beltTool output{overflow-wrap:anywhere}
-.beltTool [hidden]{display:none!important}.beltTool .actions{margin-top:1rem}
+body.beltTool{--hub-font-size:14px;color-scheme:dark;min-height:100vh}
+.beltTool main{max-width:49rem;padding-top:max(12px,env(safe-area-inset-top));padding-bottom:max(24px,env(safe-area-inset-bottom));padding-left:max(12px,env(safe-area-inset-left));padding-right:max(12px,env(safe-area-inset-right))}
+.wizardHeader{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.5rem}
+.wizardHeader small,.beltTool .muted,.wizardSteps{color:var(--muted)}
+.wizardSteps{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;list-style:none;padding:0;margin:0 0 16px}
+.wizardSteps li{--hub-font-size:12px;border-top:3px solid var(--line);padding-top:6px;font-size:.81rem;overflow-wrap:anywhere}
+.wizardSteps [aria-current=step]{border-color:var(--cyan,var(--blue));color:var(--text);font-weight:700}
+.beltTool h1{--hub-font-size:clamp(22px,4vw,30px)}
+.beltTool h2{--hub-font-size:19px;margin:.2em 0 .65em;font-size:1.28rem}
+.beltTool h3{margin:.8em 0 .35em;font-size:1rem}
+.beltTool section,.beltTool p,.beltTool li,.beltTool code,.beltTool pre{min-width:0;overflow-wrap:anywhere}
+.beltTool label{margin:.75rem 0 .35rem}
+.beltTool :is(input,textarea,select){--hub-font-size:16px;width:100%;min-width:0;font:inherit;font-size:16px;box-sizing:border-box}
+.beltTool textarea{padding:10px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--text);resize:vertical;min-height:6rem}
+.beltTool :is(.btn,input,select,textarea,summary){min-height:44px}
+.beltTool button.btn{-webkit-appearance:none;appearance:none;text-align:left;justify-content:center;line-height:1.35}
+.beltTool .btn.primary{border-color:var(--cyan,var(--blue));background:color-mix(in srgb,var(--cyan,var(--blue)) 20%,var(--panel));font-weight:700}
+.beltTool .btn:disabled{opacity:.55;cursor:default}
+.beltTool :focus-visible{outline:2px solid var(--cyan,var(--blue));outline-offset:3px}
+.beltTool summary{cursor:pointer;box-sizing:border-box;padding:12px 0}
+.beltTool details{border-top:1px solid var(--line);margin-top:.7rem}
+.wizardModes{display:grid;gap:8px}.wizardModes .btn{display:grid;justify-content:start;gap:3px;width:100%;padding:12px}
+.wizardModes span,.checklist small{color:var(--muted)}
+.checklist{display:grid;gap:6px;padding:0;list-style:none}
+.checklist li{display:flex;justify-content:space-between;gap:8px;padding:8px 0;border-bottom:1px solid var(--line)}
+.checklist small{text-align:right}
+.beltTool pre{min-height:0;margin:.5rem 0}
+.beltTool [hidden]{display:none!important}.beltTool .actions:last-child{margin-bottom:0}
+@media(max-width:480px){.beltTool .actions>.btn.primary{width:100%}.wizardSteps li{font-size:.75rem}}
 </style></head>
 <body class="beltTool" data-csrf="__CSRF__" data-xray="__XRAY_CSRF__"><main>
-<a class="btn" href="/">← Router Orchestrator</a><h1>Установка роутера</h1>
-<section class="panel"><label for="mode">Режим</label><select id="mode">
-<option value="fresh">Новый роутер</option><option value="migration">Миграция существующего</option><option value="recovery">Восстановление существующего</option></select>
-<p id="help"></p>
-<div id="newCard"><label for="name">Имя нового роутера</label><input id="name" maxlength="80" autocomplete="off"><label for="new-id">Технический ID</label><input id="new-id" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false"><button type="button" id="create">Создать WSS-карточку</button></div>
+<header class="wizardHeader"><a class="btn" href="/">← Router Orchestrator</a><small>Продукт __PRODUCT_VERSION__</small></header>
+<h1>Установка роутера</h1>
+<ol class="wizardSteps" aria-label="Шаги установки">
+<li aria-current="step">1. Сценарий</li><li>2. Карточка</li><li>3. Установка</li><li>4. Результат</li>
+</ol>
+<section class="panel" id="step-1" aria-labelledby="heading-1">
+<h2 id="heading-1" tabindex="-1">Что нужно сделать?</h2>
+<div class="wizardModes">
+<button class="btn" id="fresh" type="button"><strong>Добавить новый роутер</strong><span>Создайте карточку и подключите устройство впервые.</span></button>
+<button class="btn" id="migration" type="button"><strong>Перенести существующий роутер</strong><span>Установите агент, сохранив прежнюю карточку и параметры подключения.</span></button>
+<button class="btn" id="recovery" type="button"><strong>Восстановить подключение</strong><span>Верните исторический роутер по его учётным данным, даже если обратный туннель недоступен.</span></button>
+</div></section>
+<section class="panel" id="step-2" aria-labelledby="heading-2" hidden>
+<h2 id="heading-2" tabindex="-1">Карточка роутера</h2>
+<form id="newCard">
+<label for="name">Название устройства</label><input id="name" maxlength="80" autocomplete="off" required placeholder="Например, Роутер на первом этаже">
+<p class="muted">Новое устройство подключается через защищённый WSS/TLS.</p>
+<details id="advanced-id"><summary>Расширенные настройки</summary>
+<label for="new-id">Технический ID</label><input id="new-id" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="id-hint">
+<p id="id-hint" class="muted">До 64 знаков. Используйте строчные латинские буквы и цифры. Внутри ID допустимы дефис и подчёркивание.</p>
+</details>
+<div class="actions"><button class="btn primary" type="submit" id="create">Создать и продолжить</button></div>
+</form>
+<h3 id="choose-title">Выберите карточку</h3>
 <label for="filter">Поиск по названию или ID</label><input type="search" id="filter" autocomplete="off" autocapitalize="off" spellcheck="false">
-<label for="card">Карточка роутера</label><select id="card"><option value="">Выберите карточку</option></select>
-<p id="choices" role="status"></p><p role="status" id="check"></p><div class="actions"><button id="review">Проверить готовность</button><button id="preview" hidden>Предпросмотр WSS</button><button id="apply" hidden>Применить профиль WSS</button><button id="diagnose">Диагностика каналов</button></div>
-<ul id="checks"></ul></section>
-<section class="panel"><h2>Приглашение</h2><p id="phase" role="status"></p><div class="actions"><button id="issue" disabled>Выдать на 15 минут</button><button id="revoke" disabled>Отозвать</button></div>
-<div id="credentials" hidden><label for="command">Команда для локального SSH</label><textarea id="command" readonly></textarea><button id="copy">Скопировать команду</button>
-<p>Одноразовый код для скрытого ввода на устройстве</p><output id="code"></output></div>
-<p id="timer"></p><p id="error" role="alert"></p></section></main>
+<label for="card">Карточка</label><select id="card" autocomplete="off"><option value="">Выберите карточку</option></select>
+<p id="choices" role="status"></p>
+<details id="unavailable" hidden><summary id="unavailable-title">Недоступные устройства</summary><ul id="unavailable-list"></ul></details>
+<div class="actions"><button class="btn" type="button" id="back-2">Назад</button><button class="btn primary" type="button" id="continue">Продолжить</button></div>
+</section>
+<section class="panel" id="step-3" aria-labelledby="heading-3" hidden>
+<h2 id="heading-3" tabindex="-1">Подготовка и установка</h2><p class="selectedCard muted"></p>
+<p role="status" id="check"></p><ul id="readiness" class="checklist"></ul>
+<p id="hold" class="warn" hidden></p>
+<details id="technical"><summary>Технические подробности</summary>
+<p id="check-detail" class="muted"></p><pre id="profile-preview" hidden></pre>
+<div class="actions"><button class="btn" id="preview" type="button" hidden>Предпросмотр WSS/TLS</button><button class="btn" id="diagnose" type="button">Диагностика каналов</button></div>
+<ul id="checks" class="checklist"></ul></details>
+<div class="actions"><button class="btn" id="review" type="button">Повторить проверку</button><button class="btn primary" id="apply" type="button" hidden>Применить профиль WSS/TLS</button></div>
+<section id="credentials" hidden aria-labelledby="ssh-heading"><h3 id="ssh-heading">Запуск на роутере по локальному SSH</h3>
+<ol><li>Подключите телефон или компьютер к сети роутера.</li><li>В SSH-клиенте откройте локальный адрес роутера и войдите под учётной записью OpenWrt.</li><li>Вставьте команду, затем введите одноразовый код в ответ на запрос установщика. Ввод кода скрыт.</li></ol>
+<label for="command">Команда установки</label><textarea id="command" readonly rows="3" spellcheck="false"></textarea>
+<div class="actions"><button class="btn" id="copy" type="button">Копировать команду</button></div>
+<label for="code">Одноразовый код</label><input id="code" readonly autocomplete="off" spellcheck="false">
+<div class="actions"><button class="btn" id="copy-code" type="button">Копировать код</button></div>
+<p id="copy-status" role="status"></p></section>
+<p id="timer"></p><p id="invitation-note" role="status"></p>
+<div class="actions"><button class="btn" type="button" id="back-3">Назад</button>
+<button class="btn" id="revoke" type="button" hidden>Отозвать приглашение</button>
+<button class="btn primary" id="issue" type="button">Выдать приглашение</button>
+<button class="btn primary" id="result" type="button" hidden>Перейти к результату</button></div>
+</section>
+<section class="panel" id="step-4" aria-labelledby="heading-4" hidden>
+<h2 id="heading-4" tabindex="-1">Проверка результата</h2><p class="selectedCard muted"></p>
+<p id="phase" role="status"></p><p id="worker-step"></p><ul id="status-checks" class="checklist"></ul>
+<div class="actions"><button class="btn" type="button" id="back-4">К установке</button><button class="btn primary" type="button" id="refresh-result">Обновить статус</button></div>
+</section>
+<p id="error" class="error" role="alert"></p>
+<details id="error-details" hidden><summary>Подробности ошибки</summary><p id="error-detail"></p></details>
+</main>
 <script>
 'use strict';
-const el=id=>document.getElementById(id);
-const phases={issued:'Ожидается ввод кода',claimed:'Устройство подтвердило приглашение. Подготовка',trial:'Пробная установка и проверка двух каналов',approved:'Сборка подтверждена. Ожидание нового heartbeat и журналов',complete:'PASS · Установка подтверждена',failed:'HOLD · Установка прервана. Проверьте локальный результат и восстановление',revoked:'Отозвано. Ожидание завершения транзакции',cancelled:'Приглашение отозвано',expired:'Срок приглашения истёк'};
-const steps={preflight:'Проверка устройства',packages:'Подготовка Xray и конфигурации',baseline:'Проверка исходного профиля',install:'Транзакционная установка',verify:'Приёмка на HUB',rollback_pending:'Требуется завершение локального отката'};
-const hints={fresh:'Создайте отдельную карточку или выберите ещё не подключённую. Для WSS потребуются два свободных reverse-порта.',migration:'Используйте прежнюю карточку. Старый агент должен подтвердить индивидуальный heartbeat через HTTPS.',recovery:'Требуются прежняя UCI, индивидуальный токен и оба UUID. После установки HUB проверит heartbeat, LuCI, SSH и новые Global Logs.'};
-let rows=[],generation=0,expires=0,currentPhase='',preview=null,ready=false,busy=false;
-async function api(url,data,xray=false){
-  const options={cache:'no-store',credentials:'same-origin'};
-  if(data){options.method='POST';options.headers={'Content-Type':'application/json',[xray?'X-Xray-Control-CSRF':'X-Router-Update-CSRF']:xray?document.body.dataset.xray:document.body.dataset.csrf};options.body=JSON.stringify(data);}
-  const response=await fetch(url,options), result=await response.json();
-  if(!response.ok||!result.ok)throw Error(result.error||'Ошибка запроса HUB');return result;
+const el = id => document.getElementById(id);
+const phases = {
+  issued:'Ожидаем запуска установщика и ввода кода.',
+  claimed:'Роутер подтвердил приглашение. Проверяется исходная конфигурация.',
+  trial:'Идёт пробная установка. HUB ждёт heartbeat и проверяет оба канала.',
+  approved:'HUB подтвердил сборку и каналы. Ожидается окончательная проверка и получение новых журналов.',
+  complete:'Установка подтверждена сервером.',
+  failed:'Установка прервана. Проверьте результат и восстановление в локальном SSH.',
+  revoked:'Приглашение отозвано. Ожидается завершение транзакции.',
+  cancelled:'Приглашение отозвано.',
+  expired:'Срок приглашения истёк. Проверьте состояние установщика перед новой попыткой.'
+};
+const workerSteps = {
+  preflight:'Проверка устройства', packages:'Подготовка Xray и конфигурации',
+  baseline:'Проверка исходного профиля', install:'Транзакционная установка',
+  verify:'Приёмка на HUB', rollback_pending:'Требуется завершить локальный откат'
+};
+const activePhases = ['issued','claimed','trial','approved'];
+const stateLabel = row => row.awaiting_connection ? 'Ожидает подключения' : row.online ? 'Онлайн' : 'Офлайн';
+const allowedID = /^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$/;
+let rows = [], step = 1, mode = '', generation = 0, enrollment, readiness, preview;
+let editedID = false, createRequest = '', mutating = false, polling = false, checking = false;
+
+async function api(url, data, xray = false) {
+  const options = {cache:'no-store', credentials:'same-origin'};
+  if (data) {
+    options.method = 'POST';
+    options.headers = {'Content-Type':'application/json',
+      [xray ? 'X-Xray-Control-CSRF' : 'X-Router-Update-CSRF']: xray ? document.body.dataset.xray : document.body.dataset.csrf};
+    options.body = JSON.stringify(data);
+  }
+  const response = await fetch(url, options);
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok || !result.ok) throw Error(result.error || (response.status === 403 ?
+    'Обновите страницу и войдите как владелец.' : 'HUB не подтвердил запрос.'));
+  return result;
 }
-const post=(action,body={})=>api('/api/router-updates/'+action,{router_id:el('card').value,mode:el('mode').value,...body});
-function clearCode(){el('code').textContent='';el('command').value='';el('credentials').hidden=true;}
-function buttons(){const id=el('card').value;el('issue').disabled=busy||!ready||!id;el('review').disabled=el('diagnose').disabled=busy||!id;el('revoke').disabled=busy||!['issued','claimed','trial','approved'].includes(currentPhase);el('create').disabled=busy||!el('name').value.trim()||!allowedID.test(el('new-id').value);el('mode').disabled=el('filter').disabled=el('card').disabled=busy;}
-function reset(){generation++;expires=0;ready=false;currentPhase='';preview=null;clearCode();el('phase').textContent=el('timer').textContent=el('error').textContent=el('check').textContent='';el('checks').replaceChildren();el('preview').hidden=el('apply').hidden=true;buttons();}
-const allowedID=/^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$/;
-let editedID=false, createRequest='';
-function suggestID(name){
-  const words=Array.from(name.trim().toLowerCase().normalize('NFKD'), ch=>{
+const post = (action, body) => api('/api/router-updates/' + action, {router_id:el('card').value, mode, ...body});
+const xray = (action, body) => api('/api/router/' + encodeURIComponent(el('card').value) + '/belt-xray/' + action, body, true);
+const phase = () => enrollment?.phase || '';
+const active = () => activePhases.includes(phase());
+
+function error(message = '', detail = '') {
+  el('error').textContent = message;
+  el('error-detail').textContent = detail;
+  el('error-details').hidden = !detail;
+  el('error-details').open = false;
+}
+function clearCode() {
+  el('command').value = el('code').value = '';
+  el('credentials').hidden = true;
+  el('copy-status').textContent = '';
+}
+function sync() {
+  const locked = mutating, selected = Boolean(el('card').value);
+  el('create').disabled = locked || !el('name').value.trim() || !allowedID.test(el('new-id').value);
+  for (const id of ['name','new-id','card','filter','back-2','back-3','back-4']) el(id).disabled = locked;
+  el('continue').disabled = locked || !selected;
+  el('review').disabled = locked || checking;
+  el('diagnose').disabled = locked || !selected;
+  el('preview').hidden = readiness?.checks?.profile !== 'unprepared';
+  el('preview').disabled = locked;
+  el('apply').hidden = !preview || readiness?.hold !== false;
+  el('apply').disabled = locked;
+  el('issue').hidden = active() || ['revoked','complete'].includes(phase());
+  el('issue').disabled = locked || checking || !readiness?.ready;
+  el('revoke').hidden = !active();
+  el('revoke').disabled = locked;
+  el('result').hidden = !enrollment;
+  el('result').disabled = locked;
+  el('refresh-result').disabled = locked || polling;
+}
+function show(next) {
+  step = next;
+  document.querySelectorAll('.wizardSteps li').forEach((item, index) => {
+    el('step-' + (index + 1)).hidden = index + 1 !== step;
+    if (index + 1 === step) item.setAttribute('aria-current', 'step');
+    else item.removeAttribute('aria-current');
+  });
+  const row = rows.find(item => item.id === el('card').value);
+  document.querySelectorAll('.selectedCard').forEach(item => {
+    item.textContent = row ? row.name + ' · ' + row.id : '';
+  });
+  el('heading-' + step).focus();
+}
+function reset() {
+  generation++;
+  checking = false;
+  enrollment = readiness = preview = null;
+  clearCode();
+  el('check').textContent = el('check-detail').textContent = '';
+  el('checks').replaceChildren();
+  el('profile-preview').textContent = '';
+  el('profile-preview').hidden = true;
+  el('technical').open = false;
+  error();
+  renderReadiness();
+  renderState();
+}
+function suggestID(name) {
+  return Array.from(name.trim().toLowerCase().normalize('NFKD'), ch => {
     if (/\p{Mark}/u.test(ch)) return '';
     if (/[a-z0-9]/.test(ch)) return ch;
-    if (/[\p{Letter}\p{Number}]/u.test(ch)) return 'u'+ch.codePointAt(0).toString(16)+'-';
+    if (/[\p{Letter}\p{Number}]/u.test(ch)) return 'u' + ch.codePointAt(0).toString(16) + '-';
     return '-';
-  });
-  return words.join('').replace(/-+/g,'-').slice(0,64).replace(/^-|-$/g,'');
+  }).join('').replace(/-+/g, '-').slice(0, 64).replace(/^-|-$/g, '') || (name.trim() ? 'router' : '');
 }
-function options(id){
-  const mode=el('mode').value, query=el('filter').value.toLocaleLowerCase();
-  const select=el('card'), messages=[];
-  select.replaceChildren(new Option('Выберите карточку',''));
-  for(const row of rows){
-    if(!(row.name+' '+row.id).toLocaleLowerCase().includes(query)) continue;
-    if(row.install_modes.includes(mode)) select.add(new Option(row.name+' · '+row.id,row.id));
-    else if(row.install_reasons?.[mode]) messages.push(row.name+' · '+row.install_reasons[mode]);
+function options(selected = '') {
+  const query = el('filter').value.trim().toLocaleLowerCase();
+  const select = el('card'), unavailable = el('unavailable-list');
+  select.replaceChildren(new Option('Выберите карточку', ''));
+  unavailable.replaceChildren();
+  for (const row of rows) {
+    if (!(row.name + ' ' + row.id).toLocaleLowerCase().includes(query)) continue;
+    if (row.install_modes.includes(mode)) {
+      select.add(new Option(row.name + ' · ' + row.id + ' · ' + stateLabel(row), row.id));
+    } else if (row.install_reasons?.[mode]) {
+      const item = document.createElement('li');
+      item.textContent = row.name + ' · ' + row.id + ' · ' + row.install_reasons[mode];
+      unavailable.append(item);
+    }
   }
-  if(select.options.length===1) messages.unshift(query?'По запросу нет доступных карточек.':{
-    fresh:'Нет карточек, ожидающих первого подключения.',
-    migration:'Нет доступных устройств для миграции.',
-    recovery:'Нет доступных устройств для восстановления.'
-  }[mode]);
-  el('choices').textContent=messages.join(' · ');
-  select.value=id||'';
-  buttons();
+  select.value = selected;
+  el('unavailable').hidden = !unavailable.childElementCount;
+  el('unavailable-title').textContent = 'Недоступные устройства (' + unavailable.childElementCount + ')';
+  el('choices').textContent = select.options.length === 1 ? (query ? 'По запросу нет доступных карточек.' :
+    'Нет карточек, доступных для этого сценария.') : '';
+  sync();
 }
-async function state(){const stamp=generation;if(!el('card').value)return;const data=await post('install-state');if(stamp!==generation)return;const entry=data.enrollment;currentPhase=entry?.phase||'';expires=entry?.expires||0;el('phase').textContent=(phases[currentPhase]||'Действующего приглашения нет')+((steps[entry?.step]&&currentPhase!=='complete')?' · '+steps[entry.step]:'');if(currentPhase!=='issued')clearCode();buttons();tick();}
-function tick(){const secs=Math.max(0,expires-Math.floor(Date.now()/1000));el('timer').textContent=currentPhase==='issued'&&secs?'Осталось '+Math.floor(secs/60)+' мин '+secs%60+' с':'';if(!secs&&currentPhase==='issued')clearCode();}
-async function check(){const data=await post('install-check');ready=data.ready;preview=null;el('apply').hidden=true;el('check').textContent=(data.ready?'Серверный профиль и каталог проверены · Каталог '+data.sequence:data.reason)+(data.hold?' · Production HOLD':'');el('preview').hidden=data.ready||el('mode').value!=='fresh';await state();}
-function action(id,fn){el(id).onclick=async()=>{if(busy)return;generation++;busy=true;buttons();el('error').textContent='';try{await fn();}catch(e){el('error').textContent=e.message;}finally{busy=false;buttons();}};}
-action('review',check);
-action('create',async()=>{if(!createRequest)createRequest=crypto.randomUUID().replace(/-/g,'');const r=await post('install-card',{name:el('name').value,id:el('new-id').value,request_id:createRequest});rows=(await api('/api/router-updates')).routers;el('filter').value='';el('name').value=el('new-id').value='';createRequest='';editedID=false;reset();options(r.id);await check();});
-const xray=(action,body)=>api('/api/router/'+encodeURIComponent(el('card').value)+'/belt-xray/'+action,body,true);
-action('preview',async()=>{preview=await xray('preview',{});el('check').textContent='Проверен новый WSS-профиль. Применение перезапускает серверный Xray.';const d=await post('install-check');el('apply').hidden=d.hold;if(d.hold)el('check').textContent+=' Применение заблокировано Production HOLD.';});
-action('apply',async()=>{if(preview&&confirm('Применить проверенный профиль и перезапустить серверный Xray?')){await xray('apply',{confirm:true,sha256:preview.sha256,candidate_sha256:preview.candidate_sha256});await check();}});
-action('issue',async()=>{clearCode();const data=await post('invite');el('code').textContent=data.code;el('command').value=data.command;el('credentials').hidden=false;await state();});
-action('revoke',async()=>{await post('revoke');clearCode();await state();});
-action('copy',async()=>{try{await navigator.clipboard.writeText(el('command').value);}catch{el('command').focus();el('command').select();if(!document.execCommand('copy'))throw Error('Выделите и скопируйте команду');}});
-action('diagnose',async()=>{const d=await post('install-diagnostics');el('checks').replaceChildren(...Object.entries(d.checks).map(([k,v])=>{const li=document.createElement('li');li.textContent=k+' · '+v;return li;}));});
-el('card').onchange=()=>{reset();state().catch(e=>el('error').textContent=e.message);};
-el('filter').oninput=()=>{const prev=el('card').value;options(prev);if(el('card').value!==prev)reset();};
-el('name').oninput=()=>{createRequest='';if(!editedID)el('new-id').value=suggestID(el('name').value);buttons();};
-el('new-id').oninput=()=>{editedID=!!el('new-id').value;createRequest='';el('error').textContent=allowedID.test(el('new-id').value)?'':'ID должен начинаться и заканчиваться строчной латинской буквой или цифрой. Внутри допустимы дефис и подчёркивание.';buttons();};
-el('mode').onchange=()=>{reset();el('help').textContent=hints[el('mode').value];el('newCard').hidden=el('mode').value!=='fresh';options('');};
-el('mode').onchange();api('/api/router-updates').then(r=>{rows=r.routers;options('');}).catch(e=>el('error').textContent=e.message);
-setInterval(tick,1000);let polling=false;setInterval(async()=>{if(!busy&&!polling&&!document.hidden){polling=true;try{await state();}catch(e){el('error').textContent=e.message;}finally{polling=false;}}},5000);
+async function loadCards(stamp = generation) {
+  const data = await api('/api/router-updates');
+  if (generation !== stamp) return;
+  rows = data.routers;
+  options(el('card').value);
+}
+function list(id, pairs) {
+  el(id).replaceChildren(...pairs.map(([label, status]) => {
+    const item = document.createElement('li'), note = document.createElement('small');
+    item.append(document.createTextNode(label), note);
+    note.textContent = status;
+    return item;
+  }));
+}
+function renderReadiness() {
+  const checks = readiness?.checks || {};
+  const labels = {ok:'Готово', blocked:'Требует внимания', unprepared:'Нужно применить профиль'};
+  el('check').textContent = checking ? 'Проверяем готовность…' : readiness?.ready ?
+    'Можно выдать приглашение.' : checks.profile === 'unprepared' ?
+      'Новая карточка создана. Подготовьте её серверный профиль.' :
+      readiness ? 'Выдача приглашения пока недоступна.' : '';
+  el('check-detail').textContent = readiness?.reason || '';
+  el('hold').hidden = !readiness?.hold;
+  el('hold').textContent = readiness?.hold ? (checks.profile === 'unprepared' ?
+    'Действует HOLD. Владелец должен согласовать снятие ограничения перед применением профиля.' :
+    readiness.ready ? 'Действует HOLD. Установка по готовому профилю доступна без изменения Xray.' :
+      'Действует HOLD. Серверный Xray защищён от изменений.') : '';
+  list('readiness', [['Карточка и доступ','card'],['Подписанный каталог','catalog'],
+    ['Связь с Host Adapter','adapter'],['Серверный профиль','profile']].map(([label, key]) =>
+    [label, labels[checks[key]] || 'Не проверено']));
+  sync();
+}
+function tick() {
+  const remaining = phase() === 'issued' ? Math.max(0, enrollment.expires - Math.floor(Date.now()/1000)) : 0;
+  if (phase() === 'issued' && !remaining) {
+    enrollment = {...enrollment, phase:'expired'};
+    renderState();
+    return;
+  }
+  el('timer').textContent = remaining ? 'Срок действия · ' + Math.floor(remaining/60) + ' мин ' + remaining%60 + ' с' : '';
+}
+function renderState() {
+  const current = phase();
+  const verified = ['approved','complete'].includes(current);
+  const identity = ['claimed','trial','approved','complete'].includes(current);
+  el('phase').textContent = phases[current] || 'Приглашение ещё не выдано.';
+  el('worker-step').textContent = current !== 'complete' && workerSteps[enrollment?.step] || '';
+  if (current !== 'issued') clearCode();
+  el('invitation-note').textContent = current === 'issued' && el('credentials').hidden ?
+    'Приглашение уже выдано. Если код утрачен, отзовите приглашение и выдайте новое.' :
+    current === 'expired' ? phases.expired : '';
+  list('status-checks', [
+    ['Идентичность устройства', identity ? 'Приглашение принято' : 'Нет подтверждения'],
+    ['Новый heartbeat и сборка', verified ? 'Подтверждены' : 'Нет подтверждения'],
+    ['Канал LuCI', verified ? 'Проверен' : 'Нет подтверждения'],
+    ['Канал SSH и доверенный ключ', verified ? 'Проверены' : 'Нет подтверждения'],
+    ['Новые Global Logs', current === 'complete' ? 'Получены' : 'Нет подтверждения']
+  ]);
+  tick();
+  sync();
+}
+async function readState() {
+  const stamp = generation;
+  if (polling || checking || mutating || step < 3 || !el('card').value) return;
+  polling = true;
+  sync();
+  try {
+    const data = await post('install-state');
+    if (stamp !== generation) return;
+    enrollment = data.enrollment;
+    renderState();
+  } catch (e) {
+    if (stamp === generation) error('Не удалось получить состояние установки.', e.message);
+  } finally {
+    polling = false;
+    sync();
+  }
+}
+async function check() {
+  const stamp = ++generation;
+  checking = true;
+  readiness = null;
+  preview = null;
+  el('profile-preview').hidden = true;
+  renderReadiness();
+  try {
+    const data = await post('install-check');
+    if (stamp !== generation) return;
+    readiness = data;
+    enrollment = data.enrollment;
+    renderState();
+  } catch (e) {
+    if (stamp === generation) error('Не удалось проверить готовность.', e.message);
+  } finally {
+    if (stamp === generation) {
+      checking = false;
+      renderReadiness();
+    }
+  }
+}
+function mutation(message, fn) {
+  return async ev => {
+    ev?.preventDefault();
+    if (mutating) return;
+    generation++;
+    mutating = true;
+    checking = false;
+    error();
+    sync();
+    try { await fn(); } catch (e) { error(message, e.message); }
+    finally { mutating = false; sync(); }
+  };
+}
+for (const scenario of ['fresh','migration','recovery']) {
+  el(scenario).onclick = async () => {
+    mode = scenario;
+    reset();
+    el('newCard').hidden = mode !== 'fresh';
+    el('choose-title').textContent = mode === 'fresh' ? 'Или продолжите с существующей карточкой' : 'Выберите устройство';
+    el('filter').value = '';
+    el('unavailable').open = false;
+    options();
+    show(2);
+    const stamp = generation;
+    try { await loadCards(stamp); }
+    catch (e) { if (stamp === generation) error('Не удалось загрузить список роутеров.', e.message); }
+  };
+}
+el('newCard').onsubmit = mutation('Не удалось создать карточку. Проверьте название и уникальность ID.', async () => {
+  if (!createRequest) createRequest = crypto.randomUUID().replace(/-/g, '');
+  const data = await post('install-card', {name:el('name').value, id:el('new-id').value, request_id:createRequest});
+  await loadCards();
+  options(data.id);
+  if (!el('card').value) throw Error('Новая карточка недоступна. Обновите список устройств.');
+  el('name').value = el('new-id').value = createRequest = '';
+  editedID = false;
+  reset();
+  show(3);
+  await check();
+});
+el('continue').onclick = () => { error(); show(3); check(); };
+el('back-2').onclick = () => { reset(); show(1); };
+el('back-3').onclick = async () => {
+  reset();
+  show(2);
+  const stamp = generation;
+  try { await loadCards(stamp); }
+  catch (e) { if (stamp === generation) error('Не удалось обновить список роутеров.', e.message); }
+};
+el('back-4').onclick = () => { show(3); check(); };
+el('result').onclick = () => { show(4); readState(); };
+el('refresh-result').onclick = readState;
+el('review').onclick = () => { error(); check(); };
+el('preview').onclick = mutation('Не удалось подготовить предпросмотр.', async () => {
+  preview = await xray('preview', {});
+  const summary = preview.summary;
+  el('profile-preview').textContent = summary.transport + ' · ' + summary.path +
+    '\nОбратные порты · LuCI ' + summary.luci_port + ', SSH ' + summary.ssh_port +
+    '\nДействующая конфигурация · ' + preview.sha256 +
+    '\nПредлагаемая конфигурация · ' + preview.candidate_sha256 +
+    '\nПрименение перезапускает серверный Xray.';
+  el('profile-preview').hidden = false;
+});
+el('apply').onclick = mutation('Не удалось применить профиль. Повторите проверку готовности.', async () => {
+  if (preview && window.confirm('Применить профиль WSS/TLS и перезапустить серверный Xray?')) {
+    await xray('apply', {confirm:true, sha256:preview.sha256, candidate_sha256:preview.candidate_sha256});
+    await check();
+  }
+});
+el('issue').onclick = mutation('Не удалось выдать приглашение. Проверьте готовность и текущий статус.', async () => {
+  const data = await post('invite');
+  enrollment = {phase:'issued', mode, expires:data.expires};
+  el('command').value = data.command;
+  el('code').value = data.code;
+  el('credentials').hidden = false;
+  renderState();
+});
+el('revoke').onclick = mutation('Не удалось отозвать приглашение.', async () => {
+  await post('revoke');
+  clearCode();
+  await check();
+});
+async function copy(id) {
+  const field = el(id);
+  if (!field.value) return;
+  try { await navigator.clipboard.writeText(field.value); }
+  catch {
+    field.focus();
+    field.select();
+    if (!document.execCommand('copy')) {
+      el('copy-status').textContent = 'Текст выделен. Скопируйте его средствами браузера.';
+      return;
+    }
+  }
+  el('copy-status').textContent = id === 'code' ? 'Код скопирован.' : 'Команда скопирована.';
+}
+el('copy').onclick = () => copy('command');
+el('copy-code').onclick = () => copy('code');
+el('diagnose').onclick = async () => {
+  if (mode === 'fresh' && phase() !== 'complete') {
+    list('checks', [['LuCI и SSH', 'Каналы появятся после установки агента']]);
+    return;
+  }
+  const stamp = generation;
+  el('diagnose').disabled = true;
+  error();
+  try {
+    const data = await post('install-diagnostics');
+    if (stamp === generation) list('checks', Object.entries(data.checks));
+  } catch (e) {
+    if (stamp === generation) error('Не удалось проверить каналы.', e.message);
+  } finally {
+    if (stamp === generation) sync();
+  }
+};
+el('card').onchange = reset;
+el('filter').oninput = () => {
+  const previous = el('card').value;
+  options(previous);
+  if (el('card').value !== previous) reset();
+};
+el('name').oninput = () => {
+  createRequest = '';
+  if (!editedID) el('new-id').value = suggestID(el('name').value);
+  sync();
+};
+el('new-id').oninput = () => {
+  editedID = Boolean(el('new-id').value);
+  if (!editedID) el('new-id').value = suggestID(el('name').value);
+  createRequest = '';
+  el('new-id').setAttribute('aria-invalid', String(!allowedID.test(el('new-id').value)));
+  sync();
+};
+window.addEventListener('pagehide', clearCode);
+setInterval(tick, 1000);
+setInterval(() => { if (!document.hidden) readState(); }, 5000);
 </script></body></html>

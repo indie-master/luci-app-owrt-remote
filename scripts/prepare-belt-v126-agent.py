@@ -154,6 +154,26 @@ def sign(key, path):
                     "-in", str(path), "-out", str(path) + ".sig"], check=True)
 
 
+
+def branded_agent_ui(name, data, product, upstream, sequence):
+    # Apply branding only to the independently signed fork package.
+    if name == "www/cgi-bin/owrt-remote":
+        source = data.decode().replace("OWRT Hub <b>v126</b>", "Router Orchestrator")
+        source = source.replace("OWRT Hub v126", "Router Orchestrator").replace("OWRT Hub", "Router Orchestrator")
+        source = replace(source, "Обновление Router Orchestrator на этом роутере из GitHub.",
+                         "Доступная сборка проверяется по подписанному каталогу HUB.")
+        source = replace(source, '<span>Router ID: $(h "$router_id")</span></div>',
+                         '<span>Router ID: $(h "$router_id")</span></div>'
+                         '<p>Продукт ' + product["product_version"] + ' · агент ' + product["agent_version"]
+                         + ' · последовательность ' + str(sequence) + '</p>'
+                         '<p>Upstream · luci-app-owrt-remote ' + upstream + '</p>')
+        return source.encode()
+    if name == "www/luci-static/resources/view/owrt_remote.js":
+        return replace(data.decode(), "OWRT Hub v126", "Router Orchestrator", count=2).encode()
+    if name == "usr/share/luci/menu.d/luci-app-owrt-remote.json":
+        return replace(data.decode(), '"title": "OWRT Hub"', '"title": "Router Orchestrator"').encode()
+    return data
+
 def build(output, key):
     public = subprocess.check_output(["openssl", "pkey", "-in", str(key), "-pubout"])
     kind = subprocess.check_output(["openssl", "pkey", "-pubin", "-noout", "-text_pub"], input=public)
@@ -196,6 +216,12 @@ def prepare_bundle(stage, sequence=None, revision=None, signing_pin=None):
         files["usr/share/owrt-remote/product-versions.json"] = "0644"
     log_files = ("etc/init.d/owrt-remote-logs", "usr/lib/owrt-remote/logs.sh")
     files.update(dict.fromkeys(log_files, "0755"))
+    product = None
+    if sequence is not None and sequence >= 7:
+        product = json.loads((ROOT / "deploy/router-orchestrator/versions.json").read_bytes())
+        if not all(re.fullmatch(r"[0-9][0-9A-Za-z.-]{0,40}", product[field])
+                   for field in ("product_version", "agent_version")):
+            raise ValueError("Invalid product or agent presentation version")
     for name, mode in files.items():
         if name == "usr/share/owrt-remote/belt-agent-build":
             data = f"{sequence} {revision}\n".encode()
@@ -209,6 +235,8 @@ def prepare_bundle(stage, sequence=None, revision=None, signing_pin=None):
             data = b'#!/bin/sh\nexec sh /usr/lib/owrt-remote/panel-update.sh check\n'
         else:
             data = (ROOT / "files" / name).read_bytes()
+        if product:
+            data = branded_agent_ui(name, data, product, reviewed["upstream_tag"], sequence)
         if name == "usr/sbin/owrt-remote":
             data = agent_source(data.decode()).encode()
         if name == "usr/lib/owrt-remote/control.sh":
