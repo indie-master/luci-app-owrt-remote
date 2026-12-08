@@ -342,7 +342,8 @@ def prepare_bundle(stage, sequence=None, revision=None, signing_pin=None):
 		;;
 	xray-version)
 		binary="$(xray_bin_path)"
-		[ -x "$binary" ] && "$binary" version
+		# Some historical builds print the version before looking at stdin.
+		[ -x "$binary" ] && "$binary" version </dev/null 2>/dev/null | sed -n '1{/^Xray [0-9]/p;}'
 		;;
 	doctor)
 """)
