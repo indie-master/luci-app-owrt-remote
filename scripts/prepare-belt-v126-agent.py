@@ -328,7 +328,17 @@ def prepare_bundle(stage, sequence=None, revision=None, signing_pin=None):
             source = agent_source(data.decode())
             if sequence is not None and sequence >= 9:
                 source = replace(source, "\tdoctor)\n", """	xray-status)
-		if xray_running; then printf 'running\\n'; else printf 'stopped\\n'; fi
+		binary="$(xray_bin_path)"
+		state=stopped
+		for pid in $(xray_pids); do
+			if [ "/proc/$pid/exe" -ef "$binary" ]; then
+				state=running
+				break
+			fi
+			# A matching command line alone does not confirm the process.
+			[ ! -d "/proc/$pid" ] || [ -e "/proc/$pid/exe" ] || state=unknown
+		done
+		printf '%s\\n' "$state"
 		;;
 	xray-version)
 		binary="$(xray_bin_path)"

@@ -125,6 +125,15 @@ case "$1" in xray-status) echo running;; xray-version) echo 'Xray 26.10.21 Custo
         source = cgi.read_text()
         self.assertNotIn("render_donate_page", source)
         self.assertLess(source.index('if ! authorized; then'), source.index('if [ "$action" = overview ]'))
+        agent = (stage / "files/usr/sbin/owrt-remote").read_text()
+        # The normal process selector also sees other command lines that mention
+        # Xray and its profile. The UI must verify the executable before saying running.
+        agent = agent.replace('cmd="${1:-help}"', 'xray_pids() { echo "$$"; }\n'
+                              'xray_bin_path() { echo /nonexistent/fixture-xray; }\n'
+                              'cmd="${1:-help}"')
+        fixture_agent = self.write("bin/fixture-agent", agent)
+        self.assertEqual(subprocess.check_output(self.shell + [fixture_agent, "xray-status"],
+                                                 env=self.env, text=True).strip(), "stopped")
         config = self.root / "etc/config"
         config.mkdir()
         protected = [self.write(f"etc/config/{name}", f"fixture for {name}")
