@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
@@ -219,8 +220,13 @@ def webdriver(url, fixture, safari):
     def api(path, body=None, method=None):
         request = Request(f"http://127.0.0.1:{port}"+path, headers={"Content-Type": "application/json"},
                           data=json.dumps(body).encode() if body is not None else None, method=method)
-        with urlopen(request, timeout=50) as response:
-            return json.load(response)["value"]
+        try:
+            with urlopen(request, timeout=80) as response:
+                return json.load(response)["value"]
+        except HTTPError as exc:
+            body = json.load(exc).get("value", {})
+            raise RuntimeError(f"WebDriver {path.rsplit('/',1)[-1]} {exc.code}: "
+                               f"{body.get('error', '')} {body.get('message', '')[:400]}") from None
     session = None
     try:
         for _ in range(60):
@@ -229,7 +235,15 @@ def webdriver(url, fixture, safari):
                     break
             except OSError:
                 time.sleep(.25)
-        session = "/session/" + api("/session", {"capabilities": {"alwaysMatch": capabilities}})["sessionId"]
+        for attempt in range(2 if safari else 1):
+            try:
+                session = "/session/" + api("/session", {"capabilities": {"alwaysMatch": capabilities}})["sessionId"]
+                break
+            except RuntimeError as error:
+                if not safari or attempt or "session 500:" not in str(error):
+                    raise
+                print("Safari runner did not open the first automation session. Retrying once.", flush=True)
+                time.sleep(3)
         for width in WIDTHS:
             fixture.enrollments.clear()
             fixture.routers = list(ROUTERS)

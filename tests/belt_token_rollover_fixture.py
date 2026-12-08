@@ -255,9 +255,20 @@ def verify_detached_update(directory, port, identity, known):
         trust.mkdir(parents=True)
         shutil.copy(FIXTURE / "test-public.pem", trust / "belt-agent-public-key.pem")
         ash = "/fixture/bin/ash"
-        def action(number, verb):
+        def action(number, verb, target=device):
             stage = directory / f"seq{number}"
-            return f"OWRT_V126_TEST_ROOT={device} {ash} {stage}/install.sh {verb} {stage}"
+            return f"OWRT_V126_TEST_ROOT={target} {ash} {stage}/install.sh {verb} {stage}"
+
+        def accept_direct_upgrade(label, expected):
+            # Each physical router has one rollback checkpoint per target
+            # build. Branch the fixture before any sequence 7 trial.
+            target = directory / label
+            shutil.copytree(device, target, symlinks=True)
+            direct_build = target / build.relative_to(device)
+            subprocess.run(remote + [action(7, "install", target)], check=True, stdout=subprocess.DEVNULL)
+            assert direct_build.read_text().startswith("7 ")
+            subprocess.run(remote + [action(7, "rollback", target)], check=True, stdout=subprocess.DEVNULL)
+            assert direct_build.read_bytes() == expected
         for number in (2, 3, 4, 5, 6, 7):
             shutil.copytree(FIXTURE / f"seq{number}", directory / f"seq{number}")
         subprocess.run(remote + [action(2, "install")], check=True, stdout=subprocess.DEVNULL)
@@ -269,6 +280,7 @@ def verify_detached_update(directory, port, identity, known):
         subprocess.run(remote + [action(4, "install")], check=True, stdout=subprocess.DEVNULL)
         installed = build.read_bytes()
         assert installed.startswith(b"4 ")
+        accept_direct_upgrade("direct-from-four", installed)
         gate = directory / "continue"
         launcher = app.router_update_launch_script("belt5-reverse", f"while [ ! -e {gate} ]; do sleep 1; done; " + action(5, "install"))
         # The fixture base image uses dash. The router runs BusyBox ash.
@@ -284,6 +296,7 @@ def verify_detached_update(directory, port, identity, known):
             time.sleep(1)
         assert result.read_text().strip() == "0" and build.read_text().startswith("5 ")
         fifth = build.read_bytes()
+        accept_direct_upgrade("direct-from-five", fifth)
         subprocess.run(remote + [action(6, "install")], check=True, stdout=subprocess.DEVNULL)
         assert build.read_text().startswith("6 ")
         subprocess.run(remote + [action(7, "install")], check=True, stdout=subprocess.DEVNULL)
@@ -292,15 +305,7 @@ def verify_detached_update(directory, port, identity, known):
         assert build.read_text().startswith("6 ")
         subprocess.run(remote + [action(6, "rollback")], check=True, stdout=subprocess.DEVNULL)
         assert build.read_bytes() == fifth
-        subprocess.run(remote + [action(7, "install")], check=True, stdout=subprocess.DEVNULL)
-        assert build.read_text().startswith("7 ")
-        subprocess.run(remote + [action(7, "rollback")], check=True, stdout=subprocess.DEVNULL)
-        assert build.read_bytes() == fifth
         subprocess.run(remote + [action(5, "rollback")], check=True, stdout=subprocess.DEVNULL)
-        assert build.read_bytes() == installed
-        subprocess.run(remote + [action(7, "install")], check=True, stdout=subprocess.DEVNULL)
-        assert build.read_text().startswith("7 ")
-        subprocess.run(remote + [action(7, "rollback")], check=True, stdout=subprocess.DEVNULL)
         assert build.read_bytes() == installed
         subprocess.run(remote + [action(4, "rollback")], check=True, stdout=subprocess.DEVNULL)
         assert build.read_bytes() == previous
