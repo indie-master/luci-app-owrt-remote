@@ -10,8 +10,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
     OWRT_REMOTE_RESTART_XRAY_ON_WAN_RECONNECT=0 OWRT_REMOTE_DOCKER_REVISION=$HUB_GIT_SHA
 WORKDIR /opt/owrt-remote
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      openssh-client openssl ca-certificates procps iproute2 curl python3.12 python3.12-venv \
+      openssh-client openssl ca-certificates procps iproute2 curl python3.12 python3.12-venv libc6 libc-bin \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' openssh-client)" ge 1:9.6p1-3ubuntu13.18 \
+    && for package in libc6 libc-bin; do dpkg --compare-versions "$(dpkg-query -W -f='${Version}' "$package")" ge 2.39-0ubuntu8.13 || exit 1; done \
     && python3.12 -m venv /opt/owrt-venv \
     && rm -rf /var/lib/apt/lists/*
 COPY docker/hub/requirements.lock /tmp/requirements.lock

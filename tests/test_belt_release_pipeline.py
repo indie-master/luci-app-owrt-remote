@@ -448,11 +448,12 @@ class SecurityGateTests(unittest.TestCase):
                                   "ImageConfig": {"architecture": "amd64", "config": {
                                       "Labels": {"org.opencontainers.image.revision": revision}}}},
                       "Results": [os_target, python_target]}
-            (root / "runtime.txt").write_text(f"image-id {image_id}\nopenssh-client\t1:9.6p1-3ubuntu13.18\n")
+            (root / "runtime.txt").write_text(f"image-id {image_id}\nopenssh-client\t1:9.6p1-3ubuntu13.18\n"
+                                              "libc6\t2.39-0ubuntu8.13\nlibc-bin\t2.39-0ubuntu8.13\n")
             path = root / "trivy.json"
             path.write_text(json.dumps(report))
             pipeline.security_gate(root)
-            for severity, advisory in (("CRITICAL", "other"), ("LOW", "CVE-2026-60002")):
+            for severity, advisory in (("CRITICAL", "other"), ("LOW", "CVE-2026-60002"), ("HIGH", "CVE-2026-136270")):
                 os_target["Vulnerabilities"] = [{"VulnerabilityID": advisory, "PkgName": "openssh-client", "Severity": severity}]
                 path.write_text(json.dumps(report))
                 with self.assertRaisesRegex(ValueError, "Release blocked"):

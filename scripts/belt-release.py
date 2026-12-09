@@ -235,13 +235,18 @@ def security_gate(artifact, architecture="amd64"):
     runtime = (artifact / "runtime.txt").read_text()
     if re.findall(r"(?m)^image-id (sha256:[a-f0-9]{64})$", runtime) != [image_id]:
         raise ValueError("Runtime inventory differs from the reviewed candidate")
-    version, = re.findall(r"(?m)^openssh-client[ \t]+([0-9][0-9A-Za-z.+:~\-]*)$", runtime)
-    subprocess.run(["dpkg", "--compare-versions", version, "ge", "1:9.6p1-3ubuntu13.18"], check=True)
+    minimum_packages = {"openssh-client": "1:9.6p1-3ubuntu13.18",
+                        "libc6": "2.39-0ubuntu8.13", "libc-bin": "2.39-0ubuntu8.13"}
+    for package, minimum in minimum_packages.items():
+        name = re.escape(package)
+        version, = re.findall(rf"(?m)^{name}[ \t]+([0-9][0-9A-Za-z.+:~\-]*)$", runtime)
+        subprocess.run(["dpkg", "--compare-versions", version, "ge", minimum], check=True)
+    blocked_cves = {"CVE-2026-60002", "CVE-2026-136270"}
     findings = [(item["VulnerabilityID"], item["PkgName"]) for result in report["Results"]
                 for item in (result.get("Vulnerabilities") or [])
-                if item["Severity"] == "CRITICAL" or item["VulnerabilityID"] == "CVE-2026-60002"]
+                if item["Severity"] == "CRITICAL" or item["VulnerabilityID"] in blocked_cves]
     if findings:
-        raise ValueError(f"Release blocked by critical vulnerabilities or CVE-2026-60002: {findings}")
+        raise ValueError(f"Release blocked by critical vulnerabilities or tracked security advisories: {findings}")
     sbom = json.loads((artifact / "sbom.cdx.json").read_text())
     if sbom.get("bomFormat") != "CycloneDX" or not sbom.get("components"):
         raise ValueError("Candidate CycloneDX SBOM missing package components")
