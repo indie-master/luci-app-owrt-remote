@@ -7,7 +7,11 @@ import re
 import subprocess
 import tempfile
 
-FORK = "indie-master/luci-app-owrt-remote"
+REPOSITORY_ID = 1410112636
+REPOSITORIES = ("indie-master/luci-app-owrt-remote", "indie-master/router-orchestrator")
+FORK = os.environ.get("RO_RELEASE_REPOSITORY", os.environ.get("GITHUB_REPOSITORY", REPOSITORIES[0]))
+if FORK not in REPOSITORIES:
+    raise ValueError("Unexpected Router Orchestrator repository")
 PIN_TEMPLATE = "@RO_TRUST_SHA256@"
 
 

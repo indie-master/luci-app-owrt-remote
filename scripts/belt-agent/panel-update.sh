@@ -6,6 +6,7 @@ umask 077
 root=${OWRT_PANEL_ROOT:-}
 key="$root/etc/owrt-remote/belt-agent-public-key.pem"
 cache="$root/tmp/owrt-remote-belt-catalog"
+attempt="$cache.failed"
 installed=0
 build="$(cat "$root/usr/share/owrt-remote/belt-agent-build" 2>/dev/null || true)"
 sequence=${build%% *}
@@ -69,6 +70,7 @@ if [ -f "$cache" ] && [ ! -L "$cache" ] && verify "$cache"; then
     old_hash=$catalog_hash
 fi
 if [ "$1" = check ]; then
+    : >"$scratch/failed" && mv -f "$scratch/failed" "$attempt"
     hub="$(uci -q get owrtremote.main.hub_url || true)"
     case "$hub" in
         https://*)
@@ -76,7 +78,7 @@ if [ "$1" = check ]; then
                 --max-filesize 24576 -o "$scratch/envelope" "${hub%/}/api/belt-release/catalog" &&
                 verify "$scratch/envelope" &&
                 { [ "$available" -gt "$cached" ] || { [ "$available" = "$cached" ] && [ "$catalog_hash" = "$old_hash" ]; }; }; then
-                mv -f "$scratch/envelope" "$cache"
+                mv -f "$scratch/envelope" "$cache" && rm -f "$attempt"
             fi ;;
     esac
 fi
@@ -89,7 +91,9 @@ compatible() {
     jsonfilter -i "$scratch/catalog" -e '@.compatibility.openwrt[*]' | grep -Fxq "${release%.*}"
 }
 
-if [ -L "$cache" ] || ! verify "$cache"; then
+if [ -f "$attempt" ]; then
+    reply failed '' 'Не удалось проверить актуальный каталог HUB.'
+elif [ -L "$cache" ] || ! verify "$cache"; then
     reply idle '' 'Проверенный каталог Router Orchestrator пока недоступен.'
 elif [ "$available" -gt "$installed" ]; then
     if compatible; then
@@ -98,7 +102,7 @@ elif [ "$available" -gt "$installed" ]; then
         reply idle '' 'Проверенный каталог не подтверждает совместимость этой платформы.'
     fi
 elif [ "$available" -eq "$installed" ]; then
-    reply current "Router Orchestrator $available ($available_tag)" 'Установлена последняя проверенная сборка Router Orchestrator.'
+    reply current "Router Orchestrator $available ($available_tag)" 'Установлена последняя версия.'
 else
     reply local_newer '' 'Установленная сборка новее доставленного каталога Router Orchestrator.'
 fi

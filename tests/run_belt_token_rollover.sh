@@ -58,11 +58,13 @@ eighth="$scratch/sequence-eight"
 git -C "$root" worktree add --detach "$eighth" bd0dd7ebb06f39fdd953d16d0904d34d8ad08830
 ninth="$scratch/sequence-nine"
 git -C "$root" worktree add --detach "$ninth" 519d58c534b0ef2f4fcde5e23aeb6f16db33cb27
-python3 - "$previous" "$deployed" "$installed" "$fifth" "$sixth" "$seventh" "$eighth" "$ninth" "$root" "$fixture" "$scratch/test-key" <<'PYTHON'
+tenth="$scratch/sequence-ten"
+git -C "$root" worktree add --detach "$tenth" d7e5c7fab017faa6535e4fe9c199b93f4fd83412
+python3 - "$previous" "$deployed" "$installed" "$fifth" "$sixth" "$seventh" "$eighth" "$ninth" "$tenth" "$root" "$fixture" "$scratch/test-key" <<'PYTHON'
 import runpy, subprocess, sys
 from pathlib import Path
-previous, deployed, installed, fifth, sixth, seventh, eighth, ninth, current, fixture, key = map(Path, sys.argv[1:])
-for tree, number in ((previous, 2), (deployed, 3), (installed, 4), (fifth, 5), (sixth, 6), (seventh, 7), (eighth, 8), (ninth, 9), (current, 10)):
+previous, deployed, installed, fifth, sixth, seventh, eighth, ninth, tenth, current, fixture, key = map(Path, sys.argv[1:])
+for tree, number in ((previous, 2), (deployed, 3), (installed, 4), (fifth, 5), (sixth, 6), (seventh, 7), (eighth, 8), (ninth, 9), (tenth, 10), (current, 11)):
     builder = runpy.run_path(str(tree / "scripts/prepare-belt-v126-agent.py"))
     stage = fixture / f"seq{number}"
     revision = subprocess.check_output(["git", "-C", tree, "rev-parse", "HEAD"], text=True).strip()
@@ -85,6 +87,7 @@ git -C "$root" worktree remove "$sixth"
 git -C "$root" worktree remove "$seventh"
 git -C "$root" worktree remove "$eighth"
 git -C "$root" worktree remove "$ninth"
+git -C "$root" worktree remove "$tenth"
 ln -s busybox "$fixture/bin/ash"
 install -m 755 "$uci" "$fixture/bin/uci"
 install -m 755 "$busybox" "$fixture/bin/busybox"

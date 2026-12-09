@@ -19402,6 +19402,7 @@ class RouterUpdateManager:
     @staticmethod
     def _safe(text, password):
         text = str(text or '')
+        text = re.sub(r"(?m)^(?:BELT_|V126_ROUTER_)", "RO_", text)
         if password:
             text = text.replace(password, '[пароль скрыт]')
         text = redact_command_result_bytes(text.encode('utf-8', 'replace')).decode('utf-8', 'replace')

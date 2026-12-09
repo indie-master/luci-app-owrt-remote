@@ -4,17 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Router Orchestrator · Документация</title>
-  <style>
-    :root{color-scheme:light dark;font:100%/1.6 system-ui,sans-serif}
-    body{margin:0 auto;max-width:52rem;padding:1.5rem;overflow-wrap:anywhere}
-    nav ul{display:flex;flex-wrap:wrap;gap:.45rem 1rem;padding:0;list-style:none}
-    section{margin:2rem 0} pre{overflow:auto;padding:1rem;border:1px solid GrayText;border-radius:.5rem}
-    button{min-height:44px;padding:.5rem .85rem;font:inherit;cursor:pointer}
-    :focus-visible{outline:2px solid LinkText;outline-offset:3px}
-  </style>
+  <link rel="stylesheet" href="site.css">
 </head>
 <body>
-<header><h1>Router Orchestrator</h1><p>Управление роутерами OpenWrt через Docker HUB.</p></header>
+<header class="hero"><img src="logo.svg" alt=""><h1>Router Orchestrator</h1>
+<p>Self-hosted OpenWrt Management Platform</p>
+<p><a href="#start">Быстрый старт</a> · <a href="demo.html">HUB и Agent Demo</a> · <a href="#gallery">Скриншоты</a></p></header>
 <nav aria-label="Разделы"><ul>
   <li><a href="#start">Начало работы</a></li><li><a href="#hub">HUB</a></li>
   <li><a href="#agent">Агент</a></li><li><a href="#updates">Обновление</a></li>
@@ -23,10 +18,21 @@
 <main>
 <section id="start"><h2>Начало работы</h2>
   <p>Подготовьте Docker HUB с HTTPS. Откройте мастер установки роутера, создайте карточку и проверьте предложенный профиль. Сохраните резервную копию устройства и подключитесь к нему по локальному SSH с проверенным host key.</p>
+  <label for="scenario">Сценарий установки</label>
+  <select id="scenario"><option value="hub">Подготовка VPS</option><option value="agent">Новый роутер</option><option value="updates">Обновление или восстановление</option></select>
+  <a id="scenario-link" href="#hub">Открыть инструкцию</a>
+  <div class="grid"><article class="card"><h3>Управление парком</h3><p>Heartbeat, ресурсы, журналы и состояние устройств.</p></article>
+  <article class="card"><h3>Подключение</h3><p>Роутер устанавливает исходящее соединение к HUB. LuCI и SSH доступны по обратным каналам.</p></article>
+  <article class="card"><h3>Обновление</h3><p>Подписанные пакеты, проверка после установки и откат при ошибке.</p></article></div>
   <p>Проверенная матрица агента — OpenWrt 23.05 и 24.10, ABI aarch64_cortex-a53 и mipsel_24kc. Для новой карточки используется WSS/TLS.</p>
 </section>
 <section id="hub"><h2>Подготовка HUB</h2>
   <p>Подготовьте Compose, HTTPS, серверный Xray и Host Adapter. До загрузки образа проверьте исходный ZIP CI и подписанный каталог. Последовательность команд приведена в инструкции установки.</p>
+  <details><summary>Чистый VPS и существующий nginx</summary>
+  <p>Выделите каталог state, подготовьте Host Adapter, проверьте свободные порты и уникальное имя Compose. Настройте DNS и сертификат. Проверьте конфигурацию nginx и маршрутизацию HTTPS для своей инсталляции.</p>
+  <pre><code>docker compose config --quiet
+docker compose up -d --no-deps hub</code></pre>
+  <p>Проверьте loopback health и внешний HTTPS. Перед заменой HUB проверьте резервную копию и сохраните путь к checkpoint.</p></details>
   <p><a href="INSTALLATION.md#чистый-сервер">Развёртывание HUB</a> · <a href="TRUST.md">Проверка доверия</a></p>
 </section>
 <section id="agent"><h2>Установка агента</h2>
@@ -58,8 +64,31 @@ ro help</code></pre>
   <p>Раздельно проверяйте ключ дистрибутива и ключ собственной установки HUB. Сохраните HOLD и применяйте изменения серверного Xray только после разрешения оператора. <a href="TRUST.md">Модель доверия</a></p>
   <p>Проект основан на luci-app-owrt-remote v126-r10. <a href="https://github.com/indie-master/luci-app-owrt-remote/blob/feature/upstream-v126-r10-docker/LICENSE">Лицензия MIT и атрибуция</a></p>
 </section>
+<section id="gallery"><h2>Скриншоты испытательного стенда</h2>
+  <div class="grid"><figure class="card"><a href="gallery/dashboard-default-1440.png"><img loading="lazy" src="gallery/dashboard-default-1440.png" alt="Дашборд HUB"></a><figcaption>Дашборд HUB</figcaption></figure>
+<figure class="card"><a href="gallery/fleet-demo.png"><img loading="lazy" src="gallery/fleet-demo.png" alt="Fleet Updater в демонстрации"></a><figcaption>Fleet Updater · демо</figcaption></figure>
+<figure class="card"><a href="gallery/logs-demo.png"><img loading="lazy" src="gallery/logs-demo.png" alt="Global Logs в демонстрации"></a><figcaption>Global Logs · демо</figcaption></figure>
+<figure class="card"><a href="gallery/dashboard-default-390.png"><img loading="lazy" src="gallery/dashboard-default-390.png" alt="Мобильный HUB"></a><figcaption>Мобильный HUB</figcaption></figure>
+<figure class="card"><a href="gallery/wizard-default-1440.png"><img loading="lazy" src="gallery/wizard-default-1440.png" alt="Мастер установки"></a><figcaption>Мастер установки</figcaption></figure>
+<figure class="card"><a href="gallery/cgi-after-1440.png"><img loading="lazy" src="gallery/cgi-after-1440.png" alt="Панель агента"></a><figcaption>Панель агента</figcaption></figure>
+<figure class="card"><a href="gallery/cgi-after-390.png"><img loading="lazy" src="gallery/cgi-after-390.png" alt="Мобильная панель агента"></a><figcaption>Мобильная панель агента</figcaption></figure>
+<figure class="card"><a href="gallery/luci-native-after-1440.png"><img loading="lazy" src="gallery/luci-native-after-1440.png" alt="Нативный LuCI"></a><figcaption>Нативный LuCI</figcaption></figure>
+<figure class="card"><a href="gallery/luci-native-after-390.png"><img loading="lazy" src="gallery/luci-native-after-390.png" alt="Мобильный LuCI"></a><figcaption>Мобильный LuCI</figcaption></figure></div>
+</section>
 </main>
 <script>
+  const scenario = document.getElementById('scenario');
+  scenario.addEventListener('change', () => document.getElementById('scenario-link').href = '#' + scenario.value);
+  const links = [...document.querySelectorAll('nav a')];
+  if ('IntersectionObserver' in window) {
+    const observer = new IntersectionObserver(items => {
+      for (const item of items) if (item.isIntersecting) {
+        links.forEach(link => link.removeAttribute('aria-current'));
+        links.find(link => link.hash === '#' + item.target.id)?.setAttribute('aria-current', 'location');
+      }
+    }, {rootMargin:'-10% 0px -65%'});
+    document.querySelectorAll('main section').forEach(section => observer.observe(section));
+  }
   if (navigator.clipboard) document.querySelectorAll('pre').forEach(pre => {
     const button = document.createElement('button');
     button.type = 'button';

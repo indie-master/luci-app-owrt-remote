@@ -124,7 +124,7 @@ pilot_preflight() {
     [ -z "$missing" ] || die "missing commands ($manager):$missing"
     [ "$manager" != unknown ] || die 'OpenWrt package manager not found'
     pilot_platform
-    awk '/^MemAvailable:/ && $2 >= 16384 {ok=1} END {exit !ok}' /proc/meminfo || die 'less than 16 MiB available RAM'
+    sh "$stage/files/usr/sbin/owrt-remote" ro-transaction-capacity || die 'RO_RESOURCES: transaction preflight'
     offline_core=0
     if [ "${repair:-0}" = 1 ]; then
         local state
@@ -165,8 +165,11 @@ pilot_preflight() {
     safe "$xray_config"
     [ -s "$xray_config" ] && [ -x "$xray_bin" ] || die 'installed Xray or active JSON missing'
     [ "${offline_core:-0}" = 1 ] || sh "$stage/files/usr/sbin/owrt-remote" belt-boot-plan || die 'exact Xray boot recovery preflight failed'
-    "$xray_bin" version 2>&1 |
-        sed -nE 's/^Xray[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+)([[:space:]].*)?$/BELT_XRAY_VERSION=\1/p' | sed -n '1p'
+    # Informational only: capture once and prevent custom builds reading stdin.
+    pilot_xray_version="$("$xray_bin" version </dev/null 2>/dev/null |
+        sed -n '1{/^Xray [0-9]/p;}')"
+    printf '%s\n' "$pilot_xray_version" |
+        sed -nE 's/^Xray[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+)([[:space:]].*)?$/BELT_XRAY_VERSION=\1/p'
     pilot_profile "$host" "$port"
     uci_sha="$(digest /etc/config/owrtremote)"
     xray_sha="$(digest "$xray_bin")"
@@ -341,7 +344,7 @@ pilot_backup() {
     cp -p /etc/config/owrtremote "$backup/owrtremote"
     cp -p "$xray_config" "$backup/client.json"
     printf '%s\n' "$xray_config" >"$backup/client.path"
-    "$xray_bin" version >"$backup/xray-version"
+    printf '%s\n' "${pilot_xray_version:-unknown}" >"$backup/xray-version"
     printf '%s\n' "$xray_sha" >"$backup/xray-binary.sha256"
     if [ -n "$files" ]; then tar -C / -cf "$backup/global-logs.tar" $files; fi
     (cd "$backup" && sha256sum protected log-new log-running S98owrt-remote-logs K11owrt-remote-logs owrtremote client.json client.path xray-version xray-binary.sha256 > runtime.sha256 &&

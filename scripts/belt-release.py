@@ -19,7 +19,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "docker/hub"))
 sys.path.insert(0, str(ROOT / "tools"))
-from belt_release import ASSETS, COMPATIBILITY, FORK, trust_pin, file_info, fingerprint, parse, verify
+from belt_release import ASSETS, COMPATIBILITY, FORK, REPOSITORIES, REPOSITORY_ID, trust_pin, file_info, fingerprint, parse, verify
 
 spec = importlib.util.spec_from_file_location("builder", ROOT / "scripts/prepare-belt-v126-agent.py")
 builder = importlib.util.module_from_spec(spec)
@@ -118,7 +118,8 @@ def reviewed_run(run, revision):
         raise ValueError("Require exact workflow run ID and Git SHA")
     info = github(f"runs/{run}")
     jobs = github(f"runs/{run}/jobs?filter=latest&per_page=100")
-    if (info["head_sha"] != revision or info["head_repository"]["full_name"] != FORK
+    if (info["head_sha"] != revision or info["head_repository"]["full_name"] not in REPOSITORIES
+            or info["head_repository"]["id"] != REPOSITORY_ID
             or info["head_branch"] != "feature/upstream-v126-r10-docker"
             or info["path"] != ".github/workflows/belt-docker-hub.yml" or info["conclusion"] != "success"
             or {job["name"] for job in jobs["jobs"] if job["conclusion"] == "success"} != JOBS

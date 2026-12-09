@@ -21,7 +21,7 @@ exec 8</root
 flock -xn 8 || ro_fail RO_TRANSACTION 'Установка уже выполняется'
 [ ! -e /etc/config/owrtremote ] && [ ! -L "$root" ] && [ ! -L "$stage" ] ||
     ro_fail RO_STATE 'Настроенный агент обновляйте через HUB'
-base=https://github.com/indie-master/luci-app-owrt-remote/releases/download/router-orchestrator-public-$sequence
+base=https://github.com/@RO_PUBLIC_REPOSITORY@/releases/download/router-orchestrator-public-$sequence
 fetch() {
     curl -q --proto '=https' --proto-redir '=https' --location --fail --silent --show-error \
         --connect-timeout 5 --max-time 60 --max-filesize "$3" -o "$2" "$base/$1"

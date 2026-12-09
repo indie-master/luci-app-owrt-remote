@@ -75,7 +75,7 @@ return view.extend({
 			E('h3', {}, heading), content
 		]);
 		const overview = rows ? E('div', {
-			'style':'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));gap:.75em'
+			'class':'ro-status-grid'
 		}, [
 			card(localized(_('Agent service'), 'Служба агента'), statusLabel(rows.agent), serviceTone(rows.agent)),
 			card('Xray', statusLabel(rows.xray), serviceTone(rows.xray)),
@@ -91,6 +91,7 @@ return view.extend({
 			: localized(_('Local access key is missing. Use the router installation wizard in HUB to complete setup.'),
 				'Локальный ключ доступа отсутствует. Завершите настройку в мастере установки HUB.'));
 		return E('div', {'class':'cbi-map'}, [
+			E('style', {}, '.ro-status-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr));gap:.75em}@media(min-width:1200px){.ro-status-grid{grid-template-columns:repeat(5,minmax(0,1fr))}}'),
 			E('h2', {}, 'Router Orchestrator'),
 			section(localized(_('Status'), 'Состояние'), overview),
 			rows ? section(localized(_('Versions'), 'Версии'), E('div', {'class':'table'}, [
@@ -99,7 +100,12 @@ return view.extend({
 				description(localized(_('Installed build sequence'), 'Подписанная сборка'), rows.sequence),
 				description(localized(_('Xray version'), 'Версия Xray'), rows.xray_version),
 				description(localized(_('Verified update sequence'), 'Проверенный каталог'),
-					rows.available_sequence || localized(_('No verified update information'), 'Нет подтверждённых данных'))
+					({
+						current: localized(_('Latest version installed'), 'Установлена последняя версия'),
+						available: localized(_('Update available'), 'Доступно обновление') + ' · ' + rows.available_sequence,
+						failed: localized(_('Catalog check failed'), 'Ошибка проверки каталога'),
+						local_newer: localized(_('Installed build is newer'), 'Установленная сборка новее каталога')
+					})[rows.update_status] || localized(_('Catalog not checked'), 'Каталог ещё не проверен'))
 			])) : null,
 			data.url ? section(localized(_('Management'), 'Управление'), E('p', {}, E('a', {
 				'class':'btn cbi-button cbi-button-apply', 'href':data.url, 'rel':'noreferrer'

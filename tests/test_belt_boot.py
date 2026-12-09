@@ -2,6 +2,7 @@
 import hashlib
 import os
 from pathlib import Path
+import resource
 import runpy
 import shlex
 import shutil
@@ -115,6 +116,37 @@ install_xray_tmp_locked() {{ exit 95; }}
         self.call("belt_boot_ready restore", ok=False)
         self.assertFalse(self.bin.exists())
         self.assertEqual(self.snap, {p: p.read_bytes() for p in self.snap})
+
+    def test_verified_cache_under_real_address_space_limit(self):
+        self.call("belt_boot_prepare seal")
+        gib = next(self.store.glob("*.gz"))
+        original = self.pin.read_text()
+        # Real per-process allocation cap inherited by ash, gzip and sha256sum.
+        # The reported headroom is a separate fixture for the admission policy,
+        # since /proc/meminfo does not account for a process address-space cap.
+        cap = 32 * 1024**2
+        policy = """
+awk() {
+    case "$*" in */proc/meminfo) echo 32768 ;; *) command awk "$@" ;; esac
+}
+"""
+        need = (self.bin.stat().st_size + 1023) // 1024 + 4096
+        with tempfile.TemporaryFile() as logs:
+            cmd = "belt_boot_prepare check && belt_boot_prepare seal && belt_boot_prepare verify"
+            def limit():
+                resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
+            result = subprocess.run([BUSY, "ash", "-c", self.base + policy + "\n" + cmd],
+                                    env=self.env, stdout=logs, stderr=logs, preexec_fn=limit, timeout=100)
+            logs.seek(0)
+            self.assertEqual(result.returncode, 0, logs.read().decode())
+        self.assertEqual(self.pin.read_text(), original)
+        self.assertTrue(gib.is_file())
+        if need > 32768:
+            self.cold()
+            self.base += policy
+            failed = self.call("belt_boot_ready restore", ok=False)
+            self.assertIn(f"32768/{need}", failed.stderr)
+            self.assertFalse(self.bin.exists())
 
     def test_flash_binary_and_low_resources(self):
         permanent = self.flash / "xray"

@@ -261,15 +261,15 @@ def verify_detached_update(directory, port, identity, known):
 
         def accept_direct_upgrade(label, expected):
             # Each physical router has one rollback checkpoint per target
-            # build. Branch the fixture before any sequence 10 trial.
+            # build. Branch the fixture before any sequence 11 trial.
             target = directory / label
             shutil.copytree(device, target, symlinks=True)
             direct_build = target / build.relative_to(device)
-            subprocess.run(remote + [action(10, "install", target)], check=True, stdout=subprocess.DEVNULL)
-            assert direct_build.read_text().startswith("10 ")
-            subprocess.run(remote + [action(10, "rollback", target)], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(remote + [action(11, "install", target)], check=True, stdout=subprocess.DEVNULL)
+            assert direct_build.read_text().startswith("11 ")
+            subprocess.run(remote + [action(11, "rollback", target)], check=True, stdout=subprocess.DEVNULL)
             assert direct_build.read_bytes() == expected
-        for number in (2, 3, 4, 5, 6, 7, 8, 9, 10):
+        for number in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11):
             shutil.copytree(FIXTURE / f"seq{number}", directory / f"seq{number}")
         subprocess.run(remote + [action(2, "install")], check=True, stdout=subprocess.DEVNULL)
         build = device / "usr/share/owrt-remote/belt-agent-build"

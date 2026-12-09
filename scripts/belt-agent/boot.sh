@@ -55,12 +55,22 @@ belt_boot_identity() {
         [ -z "$extra" ] && belt_boot_path "$path"
 }
 
+belt_boot_resources() {
+    local phase="$1" ram="$2" temp="$3" flash="$4" store="$5" mem free_tmp free_flash
+    mem="$(awk '/^MemAvailable:/ {print $2; exit}' /proc/meminfo)"
+    free_tmp="$(df -Pk /tmp | awk 'END {print $4}')"
+    free_flash="$(df -Pk "$store" | awk 'END {print $4}')"
+    if awk -v m="$mem" -v t="$free_tmp" -v f="$free_flash" -v r="$ram" -v s="$temp" -v d="$flash" \
+        'BEGIN {exit !(m ~ /^[0-9]+$/ && t ~ /^[0-9]+$/ && f ~ /^[0-9]+$/ && m>=r && t>=s && f>=d)}'; then
+        return 0
+    fi
+    belt_boot_error "RO_RESOURCES [$phase] KiB RAM ${mem:-?}/$ram, tmpfs ${free_tmp:-?}/$temp, Flash ${free_flash:-?}/$flash (available/required). Free resources and retry without removing the verified Xray cache."
+}
+
 belt_boot_capacity() {
     local kib
     kib=$(( ($1 + 1023) / 1024 + 4096 ))
-    awk -v need="$kib" '/^MemAvailable:/ && $2 >= need {ok=1} END {exit !ok}' /proc/meminfo &&
-        df -Pk /tmp | awk -v need="$kib" 'END {exit !($4 >= need)}' ||
-        belt_boot_error 'insufficient RAM or tmpfs space for cold restore'
+    belt_boot_resources "${2:-restore}" "$kib" "$kib" 0 /etc
 }
 
 belt_boot_cache_valid() {
@@ -97,7 +107,7 @@ belt_boot_prepare() (
         belt_boot_identity && [ "$sha $size $path" = "$original" ] ||
             { belt_boot_error 'installed binary differs from the enrolled boot identity'; return 1; }
     fi
-    if [ "$action" != fresh ] && [ "$action" != fresh-check ]; then
+    if [ "$action" != fresh ] && [ "$action" != fresh-check ] && [ "$action" != recovery ]; then
         pid="$(ubus call service list '{"name":"owrt-remote"}' | jsonfilter -e '@["owrt-remote"].instances.xray.pid')"
         case "$pid" in ''|0|*[!0-9]*) belt_boot_error 'running procd Xray PID unavailable'; return 1 ;; esac
         [ "$(xray_digest "/proc/$pid/exe")" = "$sha" ] &&
@@ -108,7 +118,9 @@ belt_boot_prepare() (
     fi
     case "$path" in /tmp/*)
         [ ! -L "$path" ] && [ "$(readlink -f "${path%/*}")" = "${path%/*}" ] || return 1
-        belt_boot_capacity "$size" || return 1
+        # Only Fresh needs capacity for a second executable here. Ordinary
+        # verification reads the existing bytes and streams the cache to SHA256.
+        case "$action" in fresh|fresh-check) belt_boot_capacity "$size" "$action" || return 1 ;; esac
         store="$(belt_cache_store)" || { belt_boot_error 'no verified persistent cache filesystem'; return 1; }
         cache="$store/belt-xray.$sha.gz"
         found=0
@@ -119,12 +131,15 @@ belt_boot_prepare() (
         if [ "$found" = 0 ]; then
             [ "$strict" = 0 ] || { belt_boot_error 'exact boot cache missing or corrupt'; return 1; }
             copy=planned
+            # Keep the original cold-restore budget when enrolling a new
+            # persistent copy instead of relying on an already verified cache.
+            belt_boot_capacity "$size" cache-enrollment || return 1
             compressed="$(gzip -c "$path" | wc -c)"
             parent="$store"
             while [ ! -d "$parent" ]; do parent="${parent%/*}"; done
             [ "$compressed" -gt 0 ] && [ "$compressed" -le 16777216 ] &&
-                df -Pk "$parent" | awk -v need="$(( (compressed+1023)/1024 + 2048 ))" 'END {exit !($4 >= need)}' ||
-                { belt_boot_error 'insufficient Flash for compressed exact boot copy'; return 1; }
+                belt_boot_resources cache-enrollment 0 0 "$(( (compressed+1023)/1024 + 2048 ))" "$parent" ||
+                { belt_boot_error 'cannot stage the compressed exact boot copy'; return 1; }
             if [ "$action" != check ] && [ "$action" != fresh-check ]; then
                 xray_bootstrap_lock || return 1
                 trap 'xray_bootstrap_unlock' EXIT
@@ -233,5 +248,5 @@ belt_recovery_core() (
         fi
         [ "$(xray_digest "$path")" = "$sha" ] || { belt_boot_error 'historical executable identity is unknown'; return 1; }
     fi
-    [ "$(xray_bin_path)" = "$path" ] && belt_boot_prepare fresh "$sha"
+    [ "$(xray_bin_path)" = "$path" ] && belt_boot_prepare recovery "$sha"
 )

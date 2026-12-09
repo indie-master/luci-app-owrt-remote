@@ -267,6 +267,10 @@ esac
         cache()
         self.write("usr/share/owrt-remote/belt-agent-build", "11 " + "b" * 40 + "\n")
         self.assertEqual(offer()["status"], "local_newer")
+        self.write("usr/share/owrt-remote/belt-agent-build", "10 " + "b" * 40 + "\n")
+        self.assertEqual(offer()["status"], "current")
+        self.write("tmp/owrt-remote-belt-catalog.failed", "")
+        self.assertEqual(offer()["status"], "failed")
 
     def test_built_panel_and_default_removal_preserve_configuration(self):
         stage = self.root / "stage"

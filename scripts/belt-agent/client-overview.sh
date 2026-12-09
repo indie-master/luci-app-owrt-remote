@@ -41,15 +41,18 @@ client_overview_json() {
 	client_overview
 	# These fields are fixed enums or bounded version strings. Never echo UCI,
 	# paths, diagnostics, or credentials into the status response.
-	local value offer=''
-	if [ -s /tmp/owrt-remote-belt-catalog ]; then
-		offer="$(sh "$PANEL_UPDATER" cached 2>/dev/null | jsonfilter -e '@.available_sequence' 2>/dev/null)"
+	local value offer='' update_status=idle result
+	if [ -s /tmp/owrt-remote-belt-catalog ] || [ -e /tmp/owrt-remote-belt-catalog.failed ]; then
+		result="$(sh "$PANEL_UPDATER" cached 2>/dev/null)"
+		offer="$(printf '%s' "$result" | jsonfilter -e '@.available_sequence' 2>/dev/null)"
+		update_status="$(printf '%s' "$result" | jsonfilter -e '@.status' 2>/dev/null)"
+		case "$update_status" in current|available|idle|failed|local_newer) ;; *) update_status=failed ;; esac
 	fi
 	for value in "$product_version" "$agent_version" "$xray_version" "$offer"; do
 		case "$value" in *[!0-9A-Za-z.+-]*) http_json; printf '{"ok":false}\n'; return ;; esac
 		[ "${#value}" -le 41 ] || { http_json; printf '{"ok":false}\n'; return; }
 	done
 	http_json
-	printf '{"ok":true,"product":"%s","agent_version":"%s","upstream":"%s","sequence":"%s","xray_version":"%s","agent":"%s","xray":"%s","hub":"%s","available_sequence":"%s"}\n' \
-		"$product_version" "$agent_version" "$upstream_version" "$build_sequence" "$xray_version" "$agent_state" "$xray_state" "$hub_state" "$offer"
+	printf '{"ok":true,"product":"%s","agent_version":"%s","upstream":"%s","sequence":"%s","xray_version":"%s","agent":"%s","xray":"%s","hub":"%s","update_status":"%s","available_sequence":"%s"}\n' \
+		"$product_version" "$agent_version" "$upstream_version" "$build_sequence" "$xray_version" "$agent_state" "$xray_state" "$hub_state" "$update_status" "$offer"
 }

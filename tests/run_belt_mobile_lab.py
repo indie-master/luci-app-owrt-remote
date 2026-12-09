@@ -234,7 +234,7 @@ def lab(image, interrupted=False, migration=False, recovery=False, distribution=
 #!/bin/ash
 for final; do :; done
 case "$final" in
-  https://github.com/indie-master/luci-app-owrt-remote/releases/download/router-orchestrator-public-*/*)
+  https://github.com/indie-master/luci-app-owrt-remote/releases/download/router-orchestrator-public-*/*|https://github.com/indie-master/router-orchestrator/releases/download/router-orchestrator-public-*/*)
     while [ "$#" -gt 1 ]; do
         if [ "$1" = -o ]; then dest="$2"; shift; fi
         shift

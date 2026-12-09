@@ -72,6 +72,7 @@ case "$cmd" in
     belt-fresh-check) belt_boot_prepare fresh-check "$1" ;;
     belt-boot-fresh) belt_boot_prepare fresh "$1" ;;
     belt-boot-plan) belt_boot_prepare check ;;
+    ro-transaction-capacity) belt_boot_resources transaction 16384 0 0 /etc ;;
     belt-boot-check) belt_boot_prepare verify ;;
     belt-boot-seal) belt_boot_prepare seal ;;
     belt-boot-restore) belt_boot_ready restore ;;
@@ -227,7 +228,7 @@ def client_panel(source, *, reverse_overview=False):
         overview = replace(overview, "\n}\n\nclient_overview_json", "\n\tclient_reverse_overview\n}\n\nclient_overview_json")
         overview = replace(overview, '"available_sequence":"%s"}', '"available_sequence":"%s",'
                            '"heartbeat_at":"%s","reverse_checked_at":"%s","reverse_luci":"%s","reverse_ssh":"%s"}')
-        overview = replace(overview, '"$hub_state" "$offer"', '"$hub_state" "$offer" '
+        overview = replace(overview, '"$hub_state" "$update_status" "$offer"', '"$hub_state" "$update_status" "$offer" '
                            '"$heartbeat_stamp" "$reverse_stamp" "$reverse_luci" "$reverse_ssh"')
     source = source[:start] + overview + "\n" + source[end:]
     source = replace(source, "\tdonate) render_donate_page; exit 0 ;;\n", "")
@@ -524,7 +525,11 @@ def prepare_bundle(stage, sequence=None, revision=None, signing_pin=None):
     if sequence is not None and sequence >= 10:
         loader = stage / "public-install.sh"
         content = replace((ASSETS / loader.name).read_text(), '# RO_PREFLIGHT', installer_preflight_source())
-        loader.write_text(content.replace("@SEQUENCE@", str(sequence)).replace("@REVISION@", revision))
+        repository = json.loads((ROOT / "deploy/router-orchestrator/repository.json").read_text())["release_repository"]
+        if not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+", repository):
+            raise ValueError("Invalid public release repository")
+        loader.write_text(content.replace("@RO_PUBLIC_REPOSITORY@", repository)
+                          .replace("@SEQUENCE@", str(sequence)).replace("@REVISION@", revision))
         subprocess.run(["sh", "-n", str(loader)], check=True)
         assets.append(loader)
     outer = stage / "local.manifest"
@@ -567,6 +572,8 @@ def pilot_helpers():
 def install_source(sequence=None, version=126):
     source = (ROOT / "scripts/router-v126-local.sh").read_text()
     source = replace(source, "/panel-update-public-key.pem", "/belt-agent-public-key.pem")
+    if sequence is not None and sequence >= 11:
+        source = replace(source, "V126_ROUTER_FAILED:", "RO_INSTALL:")
     source = replace(source, "local-v126-r", "belt-v126-r")
     source = replace(source, 'rm -f "$lock/pid";rmdir', 'rm -f "$lock/pid" "$lock/approve" "$lock/heartbeat.json" "$lock/belt-awaiting" "$lock/belt-trial" "$lock/belt-cancel";rmdir')
     source = replace(source, '        restore || { echo "Recovery incomplete; backup=$backup" >&2; }',
