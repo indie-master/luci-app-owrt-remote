@@ -85,7 +85,8 @@ class UpdatesTests(unittest.TestCase):
                     self.assertEqual(item['state'], expected)
                     self.assertEqual(prepare.call_args.kwargs, {'keep_stage': False})
                     if expected == 'error':
-                        self.assertIn(mismatch, item['message'])
+                        self.assertIn('RO_FAILED: vps-ssh-interconn: streamSettings.sockopt.mark mismatch', item['message'])
+                        self.assertNotIn('V126_ROUTER_FAILED', item['message'])
                     else:
                         self.assertIn('Xray · 26.11.9', item['output'])
 
