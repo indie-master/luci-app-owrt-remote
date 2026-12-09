@@ -1,5 +1,6 @@
 """Router Orchestrator-specific operations for the existing RouterUpdateManager queue."""
 import base64
+from collections import OrderedDict
 from functools import lru_cache
 import hashlib
 import http.client
@@ -9,6 +10,7 @@ import shlex
 import socket
 import subprocess
 import time
+import threading
 import tarfile
 
 from belt_release import trust_pin, release_key, parse, verify, verify_asset
@@ -240,6 +242,56 @@ def reverse_ready(row):
     deadline = time.monotonic() + 7
     return (_probe(lambda timeout: _luci(luci, timeout), deadline) == "OK"
             and _probe(lambda timeout: _banner(ssh, timeout, {}), deadline) == "OK")
+
+
+class ReverseObservations:
+    """Bounded, in-memory observations requested by the existing heartbeat."""
+
+    interval = 30
+    limit = 512
+    workers = 4
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.samples = OrderedDict()
+        self.pending = set()
+
+    def observe(self, row):
+        try:
+            luci, ssh = _loopback_ports(row)
+        except (KeyError, TypeError, ValueError):
+            return None
+        key = (row["id"], row["vless_uuid"], row["ssh_vless_uuid"], luci, ssh)
+        with self.lock:
+            sample = self.samples.get(key)
+            age = int(time.monotonic() - sample[0]) if sample else 0
+            if (not sample or age >= self.interval) and key not in self.pending and len(self.pending) < self.workers:
+                self.pending.add(key)
+                try:
+                    threading.Thread(target=self._refresh, args=(key, luci, ssh), daemon=True).start()
+                except RuntimeError:
+                    self.pending.discard(key)
+            if sample:
+                self.samples.move_to_end(key)
+                return {**sample[1], "age": age}
+        return None
+
+    def _refresh(self, key, luci, ssh):
+        try:
+            # Give each protocol its own budget. A LuCI timeout cannot skip SSH.
+            luci_result = _probe(lambda t: _luci(luci, t), time.monotonic() + 2)
+            ssh_result = _probe(lambda t: _banner(ssh, t, {}), time.monotonic() + 2)
+            sample = {"checked_at": int(time.time()),
+                      "luci": "available" if luci_result == "OK" else "failed",
+                      "ssh": "available" if ssh_result == "OK" else "failed"}
+            with self.lock:
+                self.samples[key] = (time.monotonic(), sample)
+                self.samples.move_to_end(key)
+                if len(self.samples) > self.limit:
+                    self.samples.popitem(last=False)
+        finally:
+            with self.lock:
+                self.pending.discard(key)
 
 
 def channel_diagnostics(row, state):

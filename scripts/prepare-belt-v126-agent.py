@@ -114,6 +114,23 @@ case "$cmd" in
     return source
 
 
+def client_heartbeat_source(source):
+    source = replace(source, 'send_heartbeat() {',
+                     (ASSETS / "client-heartbeat.sh").read_text() + "\nsend_heartbeat() {")
+    source = replace(source, '  "belt_agent_build":', '  "reverse_observations": true,\n  "belt_agent_build":')
+    source = replace(source, '"$dir/metrics" "$dir/last"; rmdir',
+                     '"$dir/metrics" "$dir/last" "$dir/overview"; rmdir')
+    source = replace(source, 'rc=0; reason=ok; elapsed_ms=$elapsed',
+                     'rc=0; reason=$reason; elapsed_ms=$elapsed')
+    source = replace(source, '\t\t\t\t# Stable OK messages',
+                     '\t\t\t\treason=ok\n'
+                     '\t\t\t\tif [ "$(jsonfilter -i "$response" -e "@.heartbeat_ignored" 2>/dev/null)" = true ]; then reason=ignored; fi\n'
+                     '\t\t\t\t# Stable OK messages')
+    return replace(source, '\t\t\t\tcat "$response"\n',
+                   '\t\t\t\tclient_heartbeat_record "$response" "$dir" "$endpoint" "$hub_url" "$tmp" || true\n'
+                   '\t\t\t\tcat "$response"\n')
+
+
 def control_source(source):
     # The stock host-control probe requires timeout, which the Netis image
     # does not ship. Run the existing HTTPS heartbeat with its own deadline.
@@ -188,10 +205,19 @@ def client_update_asset(source):
   });""", "")
 
 
-def client_panel(source):
+def client_panel(source, *, reverse_overview=False):
     start = source.index("render_donate_page() {")
     end = source.index("render_page() {", start)
-    source = source[:start] + (ASSETS / "client-overview.sh").read_text() + "\n" + source[end:]
+    overview = (ASSETS / "client-overview.sh").read_text()
+    if reverse_overview:
+        helpers = (ASSETS / "client-heartbeat.sh").read_text().split("client_heartbeat_record()", 1)[0]
+        overview = helpers + (ASSETS / "client-reverse-overview.sh").read_text() + overview
+        overview = replace(overview, "\n}\n\nclient_overview_json", "\n\tclient_reverse_overview\n}\n\nclient_overview_json")
+        overview = replace(overview, '"available_sequence":"%s"}', '"available_sequence":"%s",'
+                           '"heartbeat_at":"%s","reverse_checked_at":"%s","reverse_luci":"%s","reverse_ssh":"%s"}')
+        overview = replace(overview, '"$hub_state" "$offer"', '"$hub_state" "$offer" '
+                           '"$heartbeat_stamp" "$reverse_stamp" "$reverse_luci" "$reverse_ssh"')
+    source = source[:start] + overview + "\n" + source[end:]
     source = replace(source, "\tdonate) render_donate_page; exit 0 ;;\n", "")
     start = source.index('    <div class="routerNavCaption">Сообщество</div>')
     end = source.index("  </nav>", start)
@@ -232,6 +258,25 @@ def client_panel(source):
 	esac
 	metric "Каналы LuCI и SSH" "Проверяются в HUB"
 """.rstrip())
+    if reverse_overview:
+        source = replace(source, 'case "$xray_state" in stopped) xray_state="Остановлен" ;;',
+                         'case "$xray_state" in stopped) xray_state="Остановлен"; xray_tone="bad" ;;')
+        source = replace(source, '\t\txray_tone="warn"\n\tfi', '\t\t: "${xray_tone:=warn}"\n\tfi')
+        source = source.replace('metric "Служба агента" "Остановлена" warn', 'metric "Служба агента" "Остановлена" bad')
+        source = replace(source, '\tmetric "Каналы LuCI и SSH" "Проверяются в HUB"',
+                         '\tclient_reverse_metric "LuCI (обратный канал)" "$reverse_luci"\n'
+                         '\tclient_reverse_metric "SSH (обратный канал)" "$reverse_ssh"')
+        source = replace(source, 'metric "Heartbeat" "Последний подтверждён HUB" ;;',
+                         'metric "Heartbeat" "${heartbeat_stamp:-Нет подтверждения}" good ;;')
+        source = replace(source, 'case "$hub_state" in\n', 'case "$hub_state" in\n'
+                         '\t\tstale) metric "Heartbeat" "Устарел · ${heartbeat_stamp:-—}" bad ;;\n')
+        source = source.replace('"HUB отклонил учётные данные" warn', '"HUB отклонил учётные данные" bad')
+        source = source.replace('"Последняя попытка: HUB недоступен" warn', '"Последняя попытка: HUB недоступен" bad')
+        source = source.replace('"Последняя попытка: ошибка TLS" warn', '"Последняя попытка: ошибка TLS" bad')
+        source = source.replace('"Последняя попытка не удалась" warn', '"Последняя попытка не удалась" bad')
+        source = replace(source, '\tesac\n\tclient_reverse_metric',
+                         '\tesac\n\tif [ "$hub_state" != acknowledged ] && [ -n "$heartbeat_stamp" ]; then\n'
+                         '\t\tmetric "Последнее подтверждение HUB" "$heartbeat_stamp"\n\tfi\n\tclient_reverse_metric')
     source = source.replace("Xray туннель", "Процесс Xray").replace("Xray настройки", "Настройки Xray")
     source = source.replace("Обновление панели", "Обновление агента").replace("Проверить обновление панели", "Проверить обновление агента")
     source = source.replace("Запустить Remote", "Запустить агент").replace("Остановить Remote", "Остановить агент").replace("Перезапустить Remote", "Перезапустить агент")
@@ -252,6 +297,10 @@ def client_panel(source):
 </style>
 </head>
 <body class="routerShell">""")
+    if reverse_overview:
+        source = replace(source, '.routerShell .clientAdvanced>summary',
+                         '.routerShell .metric.unknown strong{color:var(--muted)}\n'
+                         '.routerShell .clientAdvanced>summary')
     return source
 
 
@@ -321,11 +370,14 @@ def prepare_bundle(stage, sequence=None, revision=None, signing_pin=None):
             data = branded_agent_ui(name, data, product, reviewed["upstream_tag"], sequence)
         if sequence is not None and sequence >= 9:
             if name == "www/luci-static/resources/view/owrt_remote.js":
-                data = (ASSETS / "luci-overview.js").read_bytes()
+                view = "luci-reverse-overview.js" if sequence >= 10 else "luci-overview.js"
+                data = (ASSETS / view).read_bytes()
             elif name == "www/cgi-bin/owrt-remote":
-                data = client_panel(data.decode()).encode()
+                data = client_panel(data.decode(), reverse_overview=sequence >= 10).encode()
         if name == "usr/sbin/owrt-remote":
             source = agent_source(data.decode())
+            if sequence is not None and sequence >= 10:
+                source = client_heartbeat_source(source)
             if sequence is not None and sequence >= 9:
                 source = replace(source, "\tdoctor)\n", """	xray-status)
 		binary="$(xray_bin_path)"

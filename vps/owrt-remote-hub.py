@@ -20715,6 +20715,9 @@ class App:
         self.router_availability = RouterAvailabilityHistory()
         self.vps_resources = VpsResourceMonitor()
         self.router_updates = RouterUpdateManager(self)
+        if DOCKER_RUNTIME:
+            from belt_fleet_update import ReverseObservations
+            self.reverse_observations = ReverseObservations()
         self.hub_update = HubUpdateManager()
         self.router_admin_lock = threading.RLock()
         self.file_manager = hub_file_manager_module().Manager(self.db_path.parent / "file-manager")
@@ -24843,6 +24846,7 @@ exit 127
                 with self.app.conn() as conn:
                     scoped = True
                     reverse_probe = None
+                    observe_reverse = None
                     if bridge:
                         from belt_token_bridge import confirm
                         credential_row, scoped = self.authorize_belt_agent(conn, payload)
@@ -24862,6 +24866,9 @@ exit 127
                     else:
                         current = get_router(conn, router['id'])
                         router.update(row_to_router(current))
+                        if (DOCKER_RUNTIME and scoped and payload.get("reverse_observations") is True
+                                and not router.get("deleted_at")):
+                            observe_reverse = dict(current)
                         if DOCKER_RUNTIME and bridge and scoped and payload.get("event") == "host-control-check":
                             command = conn.execute("""select parameters from router_xray_commands
                                 where router_id=? and action='set-host' and status in ('delivered','running')""",
@@ -24869,6 +24876,10 @@ exit 127
                             if command and all(payload.get(key) == value for key, value in json.loads(command[0]).items()):
                                 reverse_probe = dict(current)
                 probe_result = {}
+                if observe_reverse is not None:
+                    observation = self.app.reverse_observations.observe(observe_reverse)
+                    if observation is not None:
+                        probe_result["reverse_observations"] = observation
                 if reverse_probe is not None:
                     from belt_fleet_update import reverse_ready
                     probe_result["belt_reverse_ready"] = reverse_ready(reverse_probe)
