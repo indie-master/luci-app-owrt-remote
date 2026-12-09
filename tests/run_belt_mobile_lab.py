@@ -28,7 +28,7 @@ def run(*args, **kw):
     return subprocess.check_output(args, **kw).decode().strip()
 
 
-def prep(root, private_dir):
+def prep(root, private_dir, distribution=False):
     release = runpy.run_path(str(ROOT / "scripts/belt-release.py"))
     b = release["builder"]
     run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", root / "client")
@@ -83,6 +83,25 @@ def prep(root, private_dir):
         path.write_text("\n".join(lines) + "\n")
         b.sign(key, path)
     b.sign(key, stage / "mobile.sh")
+    if distribution:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        public_stage = root / "public-stage"
+        b.prepare_bundle(public_stage, SEQ, REV)
+        version = public_stage / "public-install.sh"
+        old = version.read_bytes()
+        new = old.replace(b"aarch64_cortex-a53|mipsel_24kc)", b"aarch64_cortex-a53|mipsel_24kc|x86_64)")
+        assert old != new
+        version.write_bytes(new)
+        manifest = public_stage / "local.manifest"
+        manifest.write_text(manifest.read_text().replace(hashlib.sha256(old).hexdigest(),
+                                                         hashlib.sha256(new).hexdigest()))
+        signer = Ed25519PrivateKey.generate()
+        public_pin = hashlib.sha256(signer.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)).hexdigest()
+        public_dir = root / "distribution"
+        public_dir.mkdir()
+        release["public_distribution"](public_stage, {"sequence": SEQ, "revision": REV}, signer, public_pin, public_dir)
+        (public_dir / "pin").write_text(public_pin)
     release_dir = state / "belt-release"
     release_dir.mkdir()
     package = release_dir / "belt-agent.tar.gz"
@@ -107,12 +126,12 @@ def prep(root, private_dir):
     shutil.copy2(os.environ["BELT_AGENT_TEST_XRAY"], root / "xray")
 
 
-def lab(image, interrupted=False, migration=False, recovery=False):
+def lab(image, interrupted=False, migration=False, recovery=False, distribution=False):
     migration = migration or recovery
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="belt-mobile-lab.")))
         private_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ro-offline-signer.")))
-        prep(root, private_dir)
+        prep(root, private_dir, distribution)
         if migration:
             old = "8975bf62f7dde46980c5bfea1642e6238d916ded"
             for name in ("usr/sbin/owrt-remote", "etc/init.d/owrt-remote"):
@@ -209,6 +228,36 @@ def lab(image, interrupted=False, migration=False, recovery=False):
                 time.sleep(1)
             protected = "for f in /etc/config/network /etc/config/firewall /etc/config/podkop; do if [ -f $f ]; then sha256sum $f; else echo absent-$f; fi; done"
             original = router_cmd(protected)
+            if distribution:
+                router_cmd('''mv /usr/bin/curl /usr/bin/curl-real
+                    cat >/usr/bin/curl <<'SH'
+#!/bin/ash
+for final; do :; done
+case "$final" in
+  https://github.com/indie-master/luci-app-owrt-remote/releases/download/router-orchestrator-public-*/*)
+    while [ "$#" -gt 1 ]; do
+        if [ "$1" = -o ]; then dest="$2"; shift; fi
+        shift
+    done
+    exec cp "/lab/distribution/${final##*/}" "$dest" ;;
+  *) exec /usr/bin/curl-real "$@" ;;
+esac
+SH
+                    chmod 755 /usr/bin/curl
+                    ! sh /lab/distribution/public-install.sh "$(printf '%064d' 0)"
+                    test ! -e /usr/bin/ro
+                    pin=$(cat /lab/distribution/pin)
+                    sh /lab/distribution/public-install.sh "$pin"
+                    sh /lab/distribution/public-install.sh "$pin"
+                    test ! -e /etc/config/owrtremote
+                    test ! -e /tmp/owrt-xray/xray
+                    test ! -e /etc/owrt-remote/belt-agent-public-key.pem
+                    test ! -e /etc/owrt-remote/belt-pending-stage
+                    ro status | grep -q 'Агент не настроен'
+                    mv /usr/bin/curl-real /usr/bin/curl
+                ''')
+                assert original == router_cmd(protected)
+                print("PASS signed public bootstrap, unconfigured installation and repeat", flush=True)
             if migration:
                 router_cmd("owrt-remote heartbeat >/dev/null && test ! -e /usr/share/owrt-remote/panel-version && test ! -e /etc/init.d/owrt-remote-logs")
                 old_core = router_cmd("sha256sum /tmp/owrt-xray/xray /etc/xray/owrt-remote-client.json")
@@ -347,4 +396,5 @@ def lab(image, interrupted=False, migration=False, recovery=False):
 
 
 if __name__ == "__main__":
-    lab(sys.argv[1], "--interrupt" in sys.argv[2:], "--migrate" in sys.argv[2:], "--recover" in sys.argv[2:])
+    lab(sys.argv[1], "--interrupt" in sys.argv[2:], "--migrate" in sys.argv[2:],
+        "--recover" in sys.argv[2:], "--distribution" in sys.argv[2:])

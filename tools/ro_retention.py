@@ -10,12 +10,13 @@ import re
 import stat
 import shutil
 import subprocess
+import tarfile
 import time
 
 CHECKPOINT = re.compile(r"v126-checkpoint\.[a-zA-Z0-9_-]+\Z")
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 IMAGE = re.compile(r"sha256:[0-9a-f]{64}\Z")
-ARCHIVES = {"previous-image.tar", "rollback-image.tar", "state.tar"}
+ARCHIVES = {"previous-image.tar", "rollback-image.tar", "bridge-image.tar", "state.tar"}
 
 
 def docker(*args):
@@ -96,6 +97,27 @@ def expired_stages(root, cutoff):
     return files, sorted(directories)
 
 
+def archived_image_id(path):
+    """Identify a Docker save without loading it or trusting its tags."""
+    try:
+        with tarfile.open(path, "r:") as archive:
+            def read(name):
+                matches = [item for item in archive.getmembers() if item.name == name]
+                if len(matches) != 1 or not matches[0].isfile() or not 1 <= matches[0].size <= 1024**2:
+                    raise ValueError("Invalid image archive member")
+                with archive.extractfile(matches[0]) as stream:
+                    return stream.read()
+            item, = json.loads(read("manifest.json"))
+            name = item["Config"]
+            if re.fullmatch(r"(?:blobs/sha256/[a-f0-9]{64}|[a-f0-9]{64}[.]json)", name):
+                digest = hashlib.sha256(read(name)).hexdigest()
+                if digest in name:
+                    return "sha256:" + digest
+    except (OSError, KeyError, TypeError, ValueError, tarfile.TarError):
+        pass
+    return None
+
+
 def plan(root, keep, days):
     if keep < 1 or days < 1 or root != root.resolve() or not managed(root, directory=True):
         raise ValueError("Invalid installation root or retention limits")
@@ -114,12 +136,13 @@ def plan(root, keep, days):
         phase = (p / "phase").read_text().strip()
         if phase not in {"committed", "rolled-back", "rolled-back-previous"}:
             raise ValueError("Unfinished operation protects all rollback resources")
-        saved.append(((p / "upgrade.json").stat().st_mtime, p, images))
+        saved.append(((p / "upgrade.json").stat().st_mtime, p, images, record))
     files, directories = expired_stages(root, cutoff)
     directories = [entry for entry in directories if not mounted(root / entry[0], mounts)]
     protected = set(active)
+    archived = set()
     saved.sort(reverse=True)
-    for i, (mtime, p, images) in enumerate(saved):
+    for i, (mtime, p, images, record) in enumerate(saved):
         if i < keep or mtime >= cutoff or active & images:
             protected.update(images)
             continue
@@ -135,6 +158,12 @@ def plan(root, keep, days):
             if not managed(file) or checksum(file) != digest:
                 raise ValueError("Checkpoint archive identity changed")
             files.append((str(file.relative_to(root)), file.stat().st_size, digest))
+            expected = {"previous-image.tar": "previous", "bridge-image.tar": "rollback",
+                        "rollback-image.tar": "rollback"}.get(name)
+            if expected:
+                image_id = archived_image_id(file)
+                if image_id and image_id == record[expected]:
+                    archived.add(image_id)
     # Local, content-addressed downloads and interrupted imports produced by
     # retain_download. Never visit application state or arbitrary temp paths.
     cache = root / "release-downloads"
@@ -152,8 +181,8 @@ def plan(root, keep, days):
                 if file.suffix == ".zip" and digest != file.stem:
                     raise ValueError("Download digest changed")
                 files.append((str(file.relative_to(root)), file.stat().st_size, digest))
-    # Only images explicitly marked by this product and associated with an
-    # inspected old checkpoint are eligible. Docker enforces container references.
+    # Labels and byte-verified checkpoint archives establish project ownership.
+    # Docker also enforces container references at deletion time.
     known = set().union(*(row[2] for row in saved))
     eligible = set(
         docker(
@@ -165,6 +194,9 @@ def plan(root, keep, days):
             "label=org.opencontainers.image.title=Router Orchestrator HUB",
         ).split()
     )
+    if archived - protected:
+        loaded = set(docker("image", "ls", "--no-trunc", "--quiet").split())
+        eligible.update(archived & loaded)
     images = []
     for image_id in sorted((eligible & known) - protected):
         (item,) = json.loads(docker("image", "inspect", image_id))

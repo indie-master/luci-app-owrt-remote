@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Router Orchestrator · Документация</title>
+  <style>
+    :root{color-scheme:light dark;font:100%/1.6 system-ui,sans-serif}
+    body{margin:0 auto;max-width:52rem;padding:1.5rem;overflow-wrap:anywhere}
+    nav ul{display:flex;flex-wrap:wrap;gap:.45rem 1rem;padding:0;list-style:none}
+    section{margin:2rem 0} pre{overflow:auto;padding:1rem;border:1px solid GrayText;border-radius:.5rem}
+    button{min-height:44px;padding:.5rem .85rem;font:inherit;cursor:pointer}
+    :focus-visible{outline:2px solid LinkText;outline-offset:3px}
+  </style>
+</head>
+<body>
+<header><h1>Router Orchestrator</h1><p>Управление роутерами OpenWrt через Docker HUB.</p></header>
+<nav aria-label="Разделы"><ul>
+  <li><a href="#start">Начало работы</a></li><li><a href="#hub">HUB</a></li>
+  <li><a href="#agent">Агент</a></li><li><a href="#updates">Обновление</a></li>
+  <li><a href="#cli">CLI</a></li><li><a href="#errors">Диагностика</a></li><li><a href="#trust">Доверие</a></li>
+</ul></nav>
+<main>
+<section id="start"><h2>Начало работы</h2>
+  <p>Подготовьте Docker HUB с HTTPS. Откройте мастер установки роутера, создайте карточку и проверьте предложенный профиль. Сохраните резервную копию устройства и подключитесь к нему по локальному SSH с проверенным host key.</p>
+  <p>Проверенная матрица агента — OpenWrt 23.05 и 24.10, ABI aarch64_cortex-a53 и mipsel_24kc. Для новой карточки используется WSS/TLS.</p>
+</section>
+<section id="hub"><h2>Подготовка HUB</h2>
+  <p>Подготовьте Compose, HTTPS, серверный Xray и Host Adapter. До загрузки образа проверьте исходный ZIP CI и подписанный каталог. Последовательность команд приведена в инструкции установки.</p>
+  <p><a href="INSTALLATION.md#чистый-сервер">Развёртывание HUB</a> · <a href="TRUST.md">Проверка доверия</a></p>
+</section>
+<section id="agent"><h2>Установка агента</h2>
+  <h3>Из мастера HUB</h3>
+  <ol><li>Проверьте карточку, серверный профиль и состояние защиты Xray.</li><li>Скопируйте команду мастера и выполните её на роутере. Одноразовый код введите по запросу.</li><li>Дождитесь подтверждения heartbeat, LuCI и SSH в HUB.</li></ol>
+  <h3>Из GitHub</h3>
+  <p>Этот способ станет доступен после отдельной публикации подписанного дистрибутива и независимого подтверждения отпечатка его ключа и SHA256 загрузчика. Подготовка агента не требует карточки. После установки подключите его по приглашению Owner.</p>
+  <p><a href="INSTALLATION.md#публичный-дистрибутив-агента">Проверяемая команда и подготовка дистрибутива</a></p>
+</section>
+<section id="updates"><h2>Обновление и восстановление</h2>
+  <p>Для подключённого агента используйте Fleet Updater или новое приглашение Owner. Прерванную транзакцию проверяет штатный механизм восстановления. Для повторной привязки используйте карточку, которую HUB подтвердил по действующей идентичности.</p>
+  <p><a href="INSTALLATION.md#существующая-инсталляция">Обновление и откат HUB</a></p>
+</section>
+<section id="cli"><h2>Команды роутера</h2>
+  <pre><code>ro status
+ro doctor
+ro logs
+ro help</code></pre>
+  <p><code>ro connect HTTPS SHA256 ID</code> выполняет проверенную команду приглашения. <code>ro update</code> сверяет каталог, а при передаче реквизитов приглашения запускает то же штатное обновление. <code>ro start</code>, <code>ro stop</code> и <code>ro restart</code> управляют службой. Остановка и перезапуск могут оборвать удалённый доступ.</p>
+</section>
+<section id="errors"><h2>Распространённые ошибки</h2>
+  <dl><dt>RO_PLATFORM / RO_ABI</dt><dd>Проверьте версию прошивки и ABI из <code>ro doctor</code>.</dd>
+  <dt>RO_RAM / RO_DISK</dt><dd>Сравните доступный ресурс с минимумом в сообщении установщика.</dd>
+  <dt>RO_FEEDS / RO_FETCH</dt><dd>Проверьте время, DNS и доступность подписанных репозиториев и HUB.</dd>
+  <dt>RO_TRUST / RO_IDENTITY</dt><dd>Сверьте отпечаток ключа или получите новое приглашение Owner. Для уже подключённого устройства проверьте сохранённую карточку.</dd>
+  <dt>RO_TRANSACTION</dt><dd>Проверьте состояние восстановления и журнал <code>/root/.belt-mobile/worker.log</code>.</dd></dl>
+</section>
+<section id="trust"><h2>Безопасность и лицензия</h2>
+  <p>Раздельно проверяйте ключ дистрибутива и ключ собственной установки HUB. Сохраните HOLD и применяйте изменения серверного Xray только после разрешения оператора. <a href="TRUST.md">Модель доверия</a></p>
+  <p>Проект основан на luci-app-owrt-remote v126-r10. <a href="https://github.com/indie-master/luci-app-owrt-remote/blob/feature/upstream-v126-r10-docker/LICENSE">Лицензия MIT и атрибуция</a></p>
+</section>
+</main>
+<script>
+  if (navigator.clipboard) document.querySelectorAll('pre').forEach(pre => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = 'Скопировать команды';
+    button.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(pre.textContent.trim());
+        button.textContent = 'Скопировано';
+      } catch {
+        button.textContent = 'Выделите команды для копирования';
+      }
+    });
+    pre.after(button);
+  });
+</script>
+</body>
+</html>

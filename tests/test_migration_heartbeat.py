@@ -1,11 +1,19 @@
 """Actual agent shell: migration liveness and competing restart suppression."""
+import subprocess
 import unittest
 from tests import test_host_policy as base
 
 
 @unittest.skipUnless(base.SH,'POSIX shell required')
 class MigrationHeartbeatTests(unittest.TestCase):
-    setUp=base.RouterShellTests.setUp
+    def setUp(self):
+        base.RouterShellTests.setUp(self)
+        # These assertions concern the v125 watchdog and its working-profile
+        # protocol. The v126 signed installer uses a different transaction.
+        source = subprocess.check_output(
+            ["git", "show", "fd2afe1105c64d4d53b1d00dabe7b42575cc5dff:files/usr/sbin/owrt-remote"], cwd=base.ROOT, text=True)
+        self.agent = source.split('cmd="${1:-help}"')[0]
+
     config=base.RouterShellTests.config
     run_shell=base.RouterShellTests.run_shell
 

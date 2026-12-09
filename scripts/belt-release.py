@@ -303,6 +303,60 @@ def bind_signing_key(agent, pin):
         manifest.write_bytes(b"".join(output))
 
 
+def sign_agent(agent, sequence, signer, pin):
+    bind_signing_key(agent, pin)
+    manifests = ["local.manifest", "router-update.manifest"]
+    if sequence >= 4:
+        manifests.append("mobile.sh")
+    for name in manifests:
+        raw = (agent / name).read_bytes()
+        signature = signer.sign(raw)
+        signer.public_key().verify(signature, raw)
+        (agent / (name + ".sig")).write_bytes(signature)
+
+
+def public_distribution(agent, metadata, signer, pin, output):
+    from cryptography.hazmat.primitives import serialization
+    sequence = metadata["sequence"]
+    if sequence < 10:
+        raise ValueError("This candidate has no public installer")
+    public = output / "ro-distribution.pem"
+    public.write_bytes(signer.public_key().public_bytes(serialization.Encoding.PEM,
+                                                       serialization.PublicFormat.SubjectPublicKeyInfo))
+    if fingerprint(public) != pin:
+        raise ValueError("Key differs from the independently pinned distribution key")
+    sign_agent(agent, sequence, signer, pin)
+    archive(agent, output / "ro-agent.tar.gz")
+    manifest = output / "ro-distribution.manifest"
+    raw = f"{sequence} {metadata['revision']}\n{file_info(output / 'ro-agent.tar.gz')['sha256']}\n".encode()
+    manifest.write_bytes(raw)
+    signature = signer.sign(raw)
+    signer.public_key().verify(signature, raw)
+    (output / "ro-distribution.manifest.sig").write_bytes(signature)
+    shutil.copyfile(agent / "public-install.sh", output / "public-install.sh")
+
+
+def sign_public_candidate(run, revision, key, pin, destination, local_zip=None, artifact_id=None):
+    if destination.resolve() != destination or ROOT in destination.parents:
+        raise ValueError("Select an offline output directory outside the checkout")
+    from ro_trust import key as read_offline_key
+    if not re.fullmatch(r"[a-f0-9]{64}", pin):
+        raise ValueError("Provide the independent public distribution fingerprint")
+    with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
+        root = Path(temp)
+        artifact, data = verify_candidate(run, revision, root, local_zip, artifact_id)
+        if os.environ.get("RO_TRUST_DIR") or os.environ.get("RO_TRUST_SHA256"):
+            if pin == trust_pin(data["sequence"]):
+                raise ValueError("HUB installation key cannot sign the public distribution")
+        output = root / "public"
+        output.mkdir()
+        public_distribution(artifact / "agent", data, read_offline_key(key, private=True), pin, output)
+        if destination.exists():
+            raise FileExistsError(destination)
+        output.rename(destination)
+        print("Loader SHA256", file_info(destination / "public-install.sh")["sha256"])
+
+
 def sign_candidate(run, revision, key, destination, local_zip=None, artifact_id=None):
     if destination.resolve() != destination or ROOT in destination.parents:
         raise ValueError("Select an offline output directory outside the checkout")
@@ -325,15 +379,7 @@ def sign_candidate(run, revision, key, destination, local_zip=None, artifact_id=
         # Only the reviewed templates are specialised on the offline signer.
         # The two manifests include digests of the specialised files.
         agent = artifact / "agent"
-        bind_signing_key(agent,pin)
-        manifests = ["local.manifest", "router-update.manifest"]
-        if data["sequence"] >= 4:
-            manifests.append("mobile.sh")
-        for name in manifests:
-            raw = (agent / name).read_bytes()
-            signature = signer.sign(raw)
-            public_key.verify(signature, raw)
-            (agent / (name + ".sig")).write_bytes(signature)
+        sign_agent(agent, data["sequence"], signer, pin)
         archive(agent, output / "belt-agent.tar.gz")
         hub.rename(output / hub.name)
         shutil.copyfile(ROOT / "deploy/belt/host-requirements.json", output / "host-requirements.json")
@@ -361,25 +407,32 @@ if __name__ == "__main__":
     gate.add_argument("--architecture", choices=("amd64","arm64"), default="amd64")
     sign = commands.add_parser("sign")
     sign.add_argument("--key", type=Path, required=True)
+    public = commands.add_parser("sign-public")
+    public.add_argument("--key", type=Path, required=True)
+    public.add_argument("--distribution-pin", required=True)
     check = commands.add_parser("verify-candidate")
     check.add_argument("--cache-root", type=Path, help="Keep the verified original CI ZIP for retention")
-    for command in (sign, check):
+    for command in (sign, public, check):
         command.add_argument("--ci-zip", type=Path, help="Original ZIP downloaded from GitHub Actions")
         command.add_argument("--artifact-id", type=int)
         command.add_argument("--run", required=True)
         command.add_argument("--revision", required=True)
-    for command in (pack, sign, check):
+    for command in (pack, sign, public, check):
         command.add_argument("--output", type=Path, required=True)
     args = cli.parse_args()
     if args.action == "stage":
         stage(args.output.absolute(), args.image)
     elif args.action == "security-gate":
         security_gate(args.candidate, args.architecture)
-    elif args.action == "sign":
+    elif args.action in {"sign", "sign-public"}:
         from ro_trust import SigningKeyError
 
         try:
-            sign_candidate(args.run, args.revision, args.key.absolute(), args.output.absolute(), args.ci_zip, args.artifact_id)
+            if args.action == "sign-public":
+                sign_public_candidate(args.run, args.revision, args.key.absolute(), args.distribution_pin,
+                                      args.output.absolute(), args.ci_zip, args.artifact_id)
+            else:
+                sign_candidate(args.run, args.revision, args.key.absolute(), args.output.absolute(), args.ci_zip, args.artifact_id)
         except SigningKeyError as exc:
             cli.exit(1, f"{exc}\n")
         except KeyboardInterrupt:

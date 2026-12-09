@@ -114,6 +114,18 @@ case "$cmd" in
     return source
 
 
+def transaction_agent_source(source):
+    source = replace(source, 'heartbeat_self_heal() {',
+                     (ASSETS / "transaction.sh").read_text() + "\nheartbeat_self_heal() {\n"
+                     "\tbelt_transaction_active && return 0")
+    previous = '[ ! -d /tmp/owrt-remote-panel-update/lock ] && [ ! -e /etc/owrt-remote/belt-pending-stage ] || return 0'
+    source = replace(source, previous, 'belt_transaction_active && return 0', count=2)
+    source = replace(source, 'tachyon_reconcile_xray || log', 'belt_transaction_active || tachyon_reconcile_xray || log')
+    source = replace(source, '[ -d /tmp/owrt-remote-panel-update/lock ] || [ -e /etc/owrt-remote/belt-pending-stage ] || xray_control_dispatch',
+                     'belt_transaction_active || xray_control_dispatch')
+    return source
+
+
 def client_heartbeat_source(source):
     source = replace(source, 'send_heartbeat() {',
                      (ASSETS / "client-heartbeat.sh").read_text() + "\nsend_heartbeat() {")
@@ -323,6 +335,34 @@ def build(output, key):
         stage.rename(output)
 
 
+def installer_preflight_source():
+    return (ASSETS / "installer-preflight.sh").read_text() + "\n" + (ASSETS / "transaction.sh").read_text()
+
+
+def mobile_preflight_source(source):
+    begin = source.index('release="$(sed')
+    end = source.index('pending=/etc/owrt-remote/belt-pending-stage', begin)
+    source = source[:begin] + (
+        "ro_platform\nbelt_legacy_transaction_active && ro_fail RO_TRANSACTION "
+        "'Завершите прежнюю транзакцию миграции'\n") + source[end:]
+    source = replace(source, 'elif [ ! -e /etc/config/owrtremote ] && [ ! -e /usr/sbin/owrt-remote ] && [ ! -e /etc/init.d/owrt-remote ]; then',
+                     'elif [ ! -e /etc/config/owrtremote ] && { [ -s /root/.ro-distribution/bundle/complete ] || '
+                     '{ [ ! -e /usr/sbin/owrt-remote ] && [ ! -e /etc/init.d/owrt-remote ]; }; }; then')
+    source = replace(source, """else
+    die 'Неполная установка. Выберите восстановление существующей карточки в HUB.'
+fi""",
+                     """elif [ -s /etc/config/owrtremote ] && [ ! -L /etc/config/owrtremote ]; then
+    mode=recovery
+else
+    ro_fail RO_IDENTITY 'Нет подтверждаемой конфигурации для восстановления'
+fi""")
+    begin = source.index("printf 'OpenWrt %s", source.index('installed="$(cat'))
+    end = source.index('# Lock a stable root-owned directory', begin)
+    source = source[:begin] + 'ro_info RO_MODE "$mode"\nro_dependencies "$tmp"\n' + source[end:]
+    source = replace(source, 'SEQ=@SEQUENCE@', installer_preflight_source() + "\nSEQ=@SEQUENCE@")
+    return source
+
+
 def prepare_bundle(stage, sequence=None, revision=None, signing_pin=None):
     if signing_pin is not None and not re.fullmatch(r"[a-f0-9]{64}", signing_pin):
         raise ValueError("Invalid installation signing key pin")
@@ -340,6 +380,9 @@ def prepare_bundle(stage, sequence=None, revision=None, signing_pin=None):
     stage.mkdir(mode=0o700)
     manifest = ["OWRT_ROUTER_UPDATE 1", f"version {version}", f"release {release}"]
     files = dict(inventory())
+    if sequence is not None and sequence >= 10:
+        files["usr/bin/ro"] = "0755"
+
     if sequence is not None:
         files["usr/share/owrt-remote/belt-agent-build"] = "0644"
     if sequence is not None and sequence >= 6:
@@ -354,7 +397,9 @@ def prepare_bundle(stage, sequence=None, revision=None, signing_pin=None):
             raise ValueError("Invalid product or agent presentation version")
     transform_update_ui = client_update_asset if sequence is not None and sequence >= 9 else update_ui
     for name, mode in files.items():
-        if name == "usr/share/owrt-remote/belt-agent-build":
+        if name == "usr/bin/ro":
+            data = (ASSETS / "ro.sh").read_bytes()
+        elif name == "usr/share/owrt-remote/belt-agent-build":
             data = f"{sequence} {revision}\n".encode()
         elif name == "usr/share/owrt-remote/product-versions.json":
             data = (ROOT / "deploy/router-orchestrator/versions.json").read_bytes()
@@ -377,7 +422,7 @@ def prepare_bundle(stage, sequence=None, revision=None, signing_pin=None):
         if name == "usr/sbin/owrt-remote":
             source = agent_source(data.decode())
             if sequence is not None and sequence >= 10:
-                source = client_heartbeat_source(source)
+                source = transaction_agent_source(client_heartbeat_source(source))
             if sequence is not None and sequence >= 9:
                 source = replace(source, "\tdoctor)\n", """	xray-status)
 		binary="$(xray_bin_path)"
@@ -450,16 +495,38 @@ def prepare_bundle(stage, sequence=None, revision=None, signing_pin=None):
     assets = [install, inventory_file]
     if sequence is not None:
         recovery = stage / "recovery.sh"
-        recovery.write_bytes((ASSETS / recovery.name).read_bytes().replace(b"@RO_TRUST_SHA256@", pin.encode()))
+        recovery_source = (ASSETS / recovery.name).read_text()
+        if sequence >= 10:
+            recovery_source = replace(recovery_source,
+                'if [ "$stage" = /root/.belt-mobile/bundle ] && [ "$(cat /root/.belt-mobile/mode)" = fresh ]; then',
+                'if [ "$stage" = /root/.ro-distribution/bundle ] || { [ "$stage" = /root/.belt-mobile/bundle ] && '
+                '[ "$(cat /root/.belt-mobile/mode)" = fresh ]; }; then')
+        recovery.write_text(recovery_source.replace("@RO_TRUST_SHA256@", pin))
         subprocess.run(["sh", "-n", str(recovery)], check=True)
         assets.append(recovery)
     if sequence is not None and sequence >= 4:
         for name in ("mobile.sh", "mobile-worker.sh", "token.sh"):
             src = ROOT / "tools/set_belt_agent_token.sh" if name == "token.sh" else ASSETS / name
             dest = stage / name
-            dest.write_text(src.read_text().replace("@SEQUENCE@", str(sequence)).replace("@REVISION@", revision).replace("@RO_TRUST_SHA256@", pin))
+            content = src.read_text()
+            if sequence >= 10 and name == "mobile.sh":
+                content = mobile_preflight_source(content)
+            if sequence >= 10 and name == "mobile-worker.sh":
+                content = replace(content, 'report() {\n',
+                                  'report() {\n    printf \'INFO [RO_INSTALL] %s\\n\' "$2"\n')
+                content = replace(content, '        result "HOLD. Этап: $step.',
+                                  '        printf \'FAIL [RO_INSTALL_%s] %s\\n\' "$stage_code" "$step" >&2\n'
+                                  '        result "FAIL [RO_INSTALL_$stage_code]. Этап: $step.')
+
+            dest.write_text(content.replace("@SEQUENCE@", str(sequence)).replace("@REVISION@", revision).replace("@RO_TRUST_SHA256@", pin))
             subprocess.run(["sh", "-n", str(dest)], check=True)
             assets.append(dest)
+    if sequence is not None and sequence >= 10:
+        loader = stage / "public-install.sh"
+        content = replace((ASSETS / loader.name).read_text(), '# RO_PREFLIGHT', installer_preflight_source())
+        loader.write_text(content.replace("@SEQUENCE@", str(sequence)).replace("@REVISION@", revision))
+        subprocess.run(["sh", "-n", str(loader)], check=True)
+        assets.append(loader)
     outer = stage / "local.manifest"
     outer.write_text("OWRT_LOCAL_ROUTER_V126 1\n" + "".join(
         f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
@@ -646,13 +713,92 @@ fi""")
         source = mobile_install_source(source)
     if sequence is not None and sequence >= 5:
         source = recovery_install_source(source)
+    if sequence is not None and sequence >= 10:
+        source = replace(source, '"$helper" "$$" "$stage" "$started" </dev/null >/dev/null 2>&1 &',
+                         '"$helper" "$$" "$stage" "$started" </dev/null >/dev/null 2>&1 8>&- 9>&- &')
+        source = replace(source, 'if [ -f "$backup/pending" ];then',
+                         (ASSETS / "transaction.sh").read_text() +
+                         "\n" + 'if [ -f "$backup/pending" ];then')
+        source = replace(source, '        if [ -d "$backup" ];then previous_matches',
+                         '        [ -n "$ROOT" ] || ! belt_legacy_transaction_active || '
+                         'die "old transaction is incomplete; recovery files preserved"\n'
+                         '        if [ -d "$backup" ];then previous_matches')
     if version != 126:
         source = replace(source, "'version 126'", f"'version {version}'")
         source = replace(source, "'expected version 126'", f"'expected version {version}'")
         source = replace(source, '[ "$version" -lt 126 ] || { [ "$version" = 126 ]',
                          f'[ "$version" -lt {version} ] || {{ [ "$version" = {version} ]')
-    return replace(source, "        matches || die 'installed files differ'",
+    source = replace(source, "        matches || die 'installed files differ'",
                    '        [ -n "$ROOT" ] || { pilot_confirm; pilot_activate_logs; pilot_verify_snapshot; }\n        matches || die \'installed files differ\'')
+    return distribution_install_source(source) if sequence is not None and sequence >= 10 else source
+
+
+def distribution_install_source(source):
+    source = replace(source, 'key="$ROOT/etc/owrt-remote/belt-agent-public-key.pem"',
+                     '''distribution=0
+if [ -z "$ROOT" ] && [ "$stage" = /root/.ro-distribution/bundle ]; then distribution=1; fi
+key="$ROOT/etc/owrt-remote/belt-agent-public-key.pem"''')
+    source = replace(source, '''if [ "$stage" = /root/.belt-mobile/bundle ] && [ -z "$ROOT" ] &&
+        [ "$(cat /root/.belt-mobile/mode)" = fresh ]; then''',
+                     '''if [ "$distribution" = 1 ] || { [ "$stage" = /root/.belt-mobile/bundle ] && [ -z "$ROOT" ] &&
+        [ "$(cat /root/.belt-mobile/mode)" = fresh ]; }; then''')
+    source = replace(source, 'safe "$backup"\n', '''if [ "$distribution" = 1 ]; then backup="$backup-distribution"; fi
+safe "$backup"
+''')
+    source = replace(source, '# Shared by the signed agent',
+                     (ASSETS / "distribution.sh").read_text() + '\n# Shared by the signed agent')
+    source = replace(source, '            if [ "$fresh" = 1 ]; then fresh_preflight; else pilot_preflight; fi',
+                     '''            if [ "$distribution" = 1 ]; then distribution_preflight
+            elif [ "$fresh" = 1 ]; then fresh_preflight; else pilot_preflight; fi''')
+    source = replace(source, '            if [ "$fresh" = 1 ]; then\n                safe /etc/owrt-remote',
+                     '            if [ "$fresh" = 1 ] || [ "$distribution" = 1 ]; then\n                safe /etc/owrt-remote')
+    source = replace(source, 'else [ -n "$ROOT" ] || pilot_backup; fi',
+                     'else [ -n "$ROOT" ] || [ "$distribution" = 1 ] || pilot_backup; fi')
+    source = replace(source, 'else [ -n "$ROOT" ] || pilot_stop_logs; fi',
+                     'else [ -n "$ROOT" ] || [ "$distribution" = 1 ] || pilot_stop_logs; fi')
+    source = replace(source, '''    else [ -n "$ROOT" ] || { sh "$stage/files/usr/sbin/owrt-remote" belt-boot-restore && pilot_restore; } || return 1; fi''',
+                     '''    else [ -n "$ROOT" ] || [ "$distribution" = 1 ] ||
+        { sh "$stage/files/usr/sbin/owrt-remote" belt-boot-restore && pilot_restore; } || return 1; fi''')
+    source = replace(source, '[ -n "$ROOT" ] || [ "$fresh" = 1 ] || pilot_restore_logs',
+                     '[ -n "$ROOT" ] || [ "$fresh" = 1 ] || [ "$distribution" = 1 ] || pilot_restore_logs')
+    source = replace(source, '[ "$fresh" = 1 ] || sh "$stage/files/usr/sbin/owrt-remote" belt-boot-restore',
+                     '[ "$fresh" = 1 ] || [ "$distribution" = 1 ] || sh "$stage/files/usr/sbin/owrt-remote" belt-boot-restore')
+    source = replace(source, '        [ -n "$ROOT" ] || { pilot_confirm; pilot_activate_logs; pilot_verify_snapshot; }',
+                     '''        [ -n "$ROOT" ] || [ "$distribution" = 1 ] || { pilot_confirm; pilot_activate_logs; pilot_verify_snapshot; }''')
+    source = replace(source, 'if [ -z "$ROOT" ] && { [ "$(cat "$backup/log-new")" = 1 ]',
+                     'if [ -z "$ROOT" ] && [ "$distribution" = 0 ] && { [ "$(cat "$backup/log-new")" = 1 ]')
+    source = replace(source, '    if [ "${fresh:-0}" = 1 ] && [ -f "$backup/fresh-restored" ]; then',
+                     '    if [ "$distribution" = 1 ] || { [ "${fresh:-0}" = 1 ] && '
+                     '[ -f "$backup/fresh-restored" ]; }; then')
+    begin = source.index("        printf '%s %s", source.index("could not journal the verified trial"))
+    end = source.index('\n        : >"$backup/complete"', begin)
+    marker = source[begin:end]
+    source = source[:begin] + '''        if [ "$distribution" = 1 ]; then
+            printf '%s\n' "$manifest_hash" >"$stage/complete.new"
+            mv "$stage/complete.new" "$stage/complete"
+        else
+''' + marker + '\n        fi' + source[end:]
+    source = replace(source, '        echo V126_ROUTER_ROLLED_BACK',
+                     '        [ "$distribution" = 0 ] || rm -f "$stage/complete"\n'
+                     '        echo V126_ROUTER_ROLLED_BACK')
+    source = replace(source, '        if [ "$repair" = 0 ] && matches; then',
+                     '''        if [ "$repair" = 0 ] && matches; then
+            if [ "$distribution" = 1 ]; then
+                [ ! -e /etc/config/owrtremote ] || die 'RO_DISTRIBUTION: already connected; use Fleet Updater'
+                printf '%s\n' "$manifest_hash" >"$stage/complete.new"
+                mv "$stage/complete.new" "$stage/complete"
+                echo V126_ROUTER_ALREADY_INSTALLED
+                exit 0
+            fi''')
+    source = replace(source, '''    for path in $paths; do
+        [ ! -e "/$path" ] && [ ! -L "/$path" ] || die "existing component /$path"
+    done''',
+                     '''    if ! distribution_matches; then
+        for path in $paths; do
+            [ ! -e "/$path" ] && [ ! -L "/$path" ] || die "existing component /$path"
+        done
+    fi''')
+    return source
 
 
 def mobile_install_source(source):
