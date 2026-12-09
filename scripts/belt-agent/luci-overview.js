@@ -2,25 +2,31 @@
 'require view';
 'require fs';
 
-const unavailable = _('Not available');
+// Follow the selected LuCI page language without installing another runtime package.
+function localized(text, russian) {
+	const lang = typeof document === 'undefined' ? '' : document.documentElement.lang;
+	return /^ru(?:[-_]|$)/i.test(lang || '') ? russian : text;
+}
+
+const unavailable = localized(_('Not available'), 'Недоступно');
 
 function statusLabel(state) {
 	switch (state) {
-		case 'running': return _('Running');
-		case 'stopped': return _('Stopped');
-		default: return _('Not confirmed');
+		case 'running': return localized(_('Running'), 'Работает');
+		case 'stopped': return localized(_('Stopped'), 'Остановлен');
+		default: return localized(_('Not confirmed'), 'Не подтверждено');
 	}
 }
 
 function heartbeatLabel(state) {
 	switch (state) {
-		case 'unconfigured': return _('HUB address is not configured');
-		case 'acknowledged': return _('Last heartbeat accepted by HUB');
-		case 'authorization': return _('HUB rejected the router credentials');
-		case 'network': return _('Last heartbeat could not reach HUB');
-		case 'tls': return _('Last heartbeat failed the TLS check');
-		case 'failed': return _('Last heartbeat failed');
-		default: return _('No confirmed heartbeat yet');
+		case 'unconfigured': return localized(_('HUB address is not configured'), 'Адрес HUB не настроен');
+		case 'acknowledged': return localized(_('Last heartbeat accepted by HUB'), 'Последний heartbeat принят HUB');
+		case 'authorization': return localized(_('HUB rejected the router credentials'), 'HUB отклонил учётные данные');
+		case 'network': return localized(_('Last heartbeat could not reach HUB'), 'Последний heartbeat не достиг HUB');
+		case 'tls': return localized(_('Last heartbeat failed the TLS check'), 'Ошибка проверки TLS');
+		case 'failed': return localized(_('Last heartbeat failed'), 'Последний heartbeat завершился ошибкой');
+		default: return localized(_('No confirmed heartbeat yet'), 'Подтверждённого heartbeat пока нет');
 	}
 }
 
@@ -48,30 +54,51 @@ return view.extend({
 			E('div', {'class':'td', 'style':'white-space:normal;overflow-wrap:anywhere'}, label),
 			E('div', {'class':'td', 'style':'white-space:normal;overflow-wrap:anywhere'}, text || unavailable)
 		]);
-		const overview = rows ? E('div', {'class':'table'}, [
-			description(_('Agent service'), statusLabel(rows.agent)),
-			description('Xray', statusLabel(rows.xray)),
-			description(_('Heartbeat'), heartbeatLabel(rows.hub)),
-			description(_('LuCI and SSH reverse channels'), _('Check in HUB'))
+		const card = (label, value, state) => E('div', {
+			'style':'border:1px solid rgba(128,128,128,.35);border-radius:4px;padding:.8em;min-width:0;overflow-wrap:anywhere'
+		}, [
+			E('div', {'style':'margin-bottom:.4em'}, label),
+			E('strong', {'class':state === 'running' || state === 'acknowledged' ? 'label success' :
+				state === 'stopped' ? 'label warning' : ''}, value)
+		]);
+		const section = (heading, content) => E('div', {'class':'cbi-section'}, [
+			E('h3', {}, heading), content
+		]);
+		const overview = rows ? E('div', {
+			'style':'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));gap:.75em'
+		}, [
+			card(localized(_('Agent service'), 'Служба агента'), statusLabel(rows.agent), rows.agent),
+			card('Xray', statusLabel(rows.xray), rows.xray),
+			card(_('Heartbeat'), heartbeatLabel(rows.hub), rows.hub),
+			card(localized(_('LuCI and SSH reverse channels'), 'Обратные каналы LuCI и SSH'),
+				localized(_('Check in HUB'), 'Проверяются в HUB'))
 		]) : E('p', {'class':'alert-message warning'}, data.url
-			? _('Could not read the agent status. Open the local agent panel for details.')
-			: _('Local access key is missing. Use the router installation wizard in HUB to complete setup.'));
+			? localized(_('Could not read the agent status. Open the local agent panel for details.'),
+				'Не удалось прочитать состояние агента. Подробности доступны в локальной панели.')
+			: localized(_('Local access key is missing. Use the router installation wizard in HUB to complete setup.'),
+				'Локальный ключ доступа отсутствует. Завершите настройку в мастере установки HUB.'));
 		return E('div', {'class':'cbi-map'}, [
 			E('h2', {}, 'Router Orchestrator'),
-			E('div', {'class':'cbi-section'}, overview),
-			rows ? E('div', {'class':'cbi-section'}, E('div', {'class':'table'}, [
-				description(_('Product version'), rows.product),
-				description(_('Installed agent version'), rows.agent_version),
-				description(_('Installed build sequence'), rows.sequence),
-				description(_('Verified update sequence'), rows.available_sequence),
-				description(_('Upstream version'), rows.upstream),
-				description(_('Xray version'), rows.xray_version)
+			section(localized(_('Status'), 'Состояние'), overview),
+			rows ? section(localized(_('Versions'), 'Версии'), E('div', {'class':'table'}, [
+				description(localized(_('Product version'), 'Версия продукта'), rows.product),
+				description(localized(_('Installed agent version'), 'Версия агента'), rows.agent_version),
+				description(localized(_('Installed build sequence'), 'Подписанная сборка'), rows.sequence),
+				description(localized(_('Xray version'), 'Версия Xray'), rows.xray_version),
+				description(localized(_('Verified update sequence'), 'Проверенный каталог'),
+					rows.available_sequence || localized(_('No verified update information'), 'Нет подтверждённых данных'))
 			])) : null,
-			data.url ? E('p', {}, E('a', {'class':'btn cbi-button cbi-button-apply', 'href':data.url, 'rel':'noreferrer'},
-				_('Open agent panel and check for updates'))) : null,
-			E('p', {}, _('Install using the router wizard in HUB. Update the agent using Fleet Updater. Xray is managed separately.')),
-			E('p', {}, E('a', {'href':'https://github.com/kzolotarev95/luci-app-owrt-remote', 'rel':'noreferrer'},
-				'Upstream · luci-app-owrt-remote'))
+			data.url ? section(localized(_('Management'), 'Управление'), E('p', {}, E('a', {
+				'class':'btn cbi-button cbi-button-apply', 'href':data.url, 'rel':'noreferrer'
+			}, localized(_('Open agent panel and check for updates'), 'Открыть панель агента и проверить обновления')))) : null,
+			E('p', {}, localized(_('Install using the router wizard in HUB. Update the agent using Fleet Updater. Xray is managed separately.'),
+				'Установка через мастер HUB, обновление агента через Fleet Updater. Xray управляется отдельно.')),
+			E('details', {'class':'cbi-section'}, [
+				E('summary', {}, localized(_('About'), 'О программе')),
+				rows ? E('p', {}, [localized(_('Upstream version'), 'Версия исходного проекта'), ': ', rows.upstream || unavailable]) : null,
+				E('p', {}, E('a', {'href':'https://github.com/kzolotarev95/luci-app-owrt-remote', 'rel':'noreferrer'},
+					'Upstream · luci-app-owrt-remote'))
+			].filter(Boolean))
 		].filter(Boolean));
 	},
 
