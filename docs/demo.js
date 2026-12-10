@@ -8,7 +8,7 @@ const sections = [
     ['Обзор парка', 'Карточка роутера', 'Карта подключений', 'Мастер установки', 'Fleet Updater', 'Global Logs', 'Настройки'],
     ['Состояние', 'Настройки подключения', 'Служба', 'Обновление']
 ];
-let active = 0, serving = true, checked = false, step = 0, updated = false, selected = true;
+let active = 0, serving = true, checked = false, step = 0, updated = false, selected = true, installed = false, lastUpdateOK = false;
 const devices = [
     { name: 'Лабораторный роутер', id: 'lab-router', model: 'OpenWrt · ARM64', ram: '112 / 256 МиБ', cpu: '8%', version: '10' },
     { name: 'Гостевой роутер', id: 'guest-router', model: 'OpenWrt · MIPS LE', ram: '73 / 128 МиБ', cpu: '4%', version: '11' },
@@ -42,13 +42,13 @@ function kv(entries) {
 function render() {
     const hub = surface.selectedIndex === 0;
     const failed = scenario.selectedIndex === 1;
-    const disconnected = scenario.selectedIndex === 2;
+    const disconnected = scenario.selectedIndex === 2 || !serving;
     const bad = failed || disconnected;
     const nav = sections[surface.selectedIndex];
     const ssh = disconnected ? 'Не проверено' : failed ? 'Недоступен' : 'Доступен';
     const luci = disconnected ? 'Не проверено' : 'Доступен';
     const tone = disconnected ? 'demo-muted' : failed ? 'bad' : 'ok';
-    const version = updated && !bad ? '11' : '10';
+    const version = installed ? '11' : '10';
     tabs.replaceChildren(...nav.map((label,i)=>{
         const b=el('button','demo-nav'+(active===i?' active':''),label); b.type='button';
         b.setAttribute('aria-current',active===i?'page':'false');
@@ -98,22 +98,22 @@ function render() {
     }else if(hub && active===4){
         const label=el('label','demo-check');
         const cb=el('input');cb.type='checkbox';cb.checked=selected;cb.onchange=()=>{selected=cb.checked;render();};append(label,cb,el('span','','Лабораторный роутер · сборка '+version));
-        const start=button(updated?'Повторить сценарий':'Имитировать обновление',()=>updated=true,'primary');start.disabled=!selected;
-        add(section('Подписанный каталог 11',label,el('p','demo-muted','Обновление выполняется только в памяти браузера.'),start,updated?card('Результат',bad?'Проверка не пройдена. Выполнен откат.':'Обновление подтверждено.',bad?'bad':'ok'):el('p','demo-muted','Ожидает запуска')));
+        const start=button(updated?'Повторить сценарий':'Имитировать обновление',()=>{updated=true;lastUpdateOK=!bad;if(lastUpdateOK)installed=true;},'primary');start.disabled=!selected;
+        add(section('Подписанный каталог 11',label,el('p','demo-muted','Обновление выполняется только в памяти браузера.'),start,updated?card('Результат',lastUpdateOK?'Обновление подтверждено.':'Проверка не пройдена. Выполнен откат.',lastUpdateOK?'ok':'bad'):el('p','demo-muted','Ожидает запуска')));
     }else if(hub && active===5){
         add(section('Журнал событий',card('10:15:03 UTC · INFO','Heartbeat принят','ok'),card('10:15:08 UTC · '+(bad?'WARN':'INFO'),bad?'Не получено подтверждение обратного канала':'Оба обратных канала подтверждены',bad?'bad':'ok'),card('10:15:15 UTC · INFO','Проверка подписанного каталога')));
     }else if(hub && active===6){
         add(section('Серверный профиль',kv([['Адрес','https://hub.example'],['Транспорт','WSS/TLS'],['Защита Xray','HOLD включён'],['Режим','Только демонстрация']])));
     }else if(!hub && active===0){
-        add(section('Состояние',statusGrid(),grid(card('Автозапуск','Включён','ok'),card('HUB URL','https://hub.example'))),section('Версии и сведения об установке',kv([['Продукт','0.1.0-preview.6'],['Агент','0.1.3'],['Подписанная сборка','11'],['Upstream','v126-r10']])),section('Маршрут подключения',grid(card('Этот роутер','lab-router'),card('Xray → VPS','WSS/TLS · 443'),card('Heartbeat → HUB','Интервал 30 секунд'))));
+        add(section('Состояние',statusGrid(),grid(card('Автозапуск','Включён','ok'),card('HUB URL','https://hub.example'))),section('Версии и сведения об установке',kv([['Продукт',installed?'0.1.0-preview.6':'0.1.0-preview.5'],['Агент',installed?'0.1.3':'0.1.2'],['Подписанная сборка',version],['Upstream','v126-r10']])),section('Маршрут подключения',grid(card('Этот роутер','lab-router'),card('Xray → VPS','WSS/TLS · 443'),card('Heartbeat → HUB','Интервал 30 секунд'))));
     }else if(!hub && active===1){
         add(section('Настройки роутера',kv([['Router ID','lab-router'],['Название','Лабораторный роутер'],['HUB','https://hub.example'],['Транспорт','WSS/TLS'],['Heartbeat','30 секунд']]),el('p','demo-muted','Параметры демонстрационные. Реальные ключи и пароли не используются.')));
     }else if(!hub && active===2){
         add(section('Управление службой',card('Агент',serving?'Работает':'Остановлен',serving?'ok':'bad'),append(el('div','demo-actions'),button('Запустить',()=>serving=true,'primary'),button('Перезапустить',()=>serving=true),button('Остановить',()=>serving=false,'danger'))));
     }else{
-        add(section('Проверка каталога',card('Подписанная сборка','11'),card('Каталог',!checked?'Ещё не проверен':bad?'Ошибка проверки':'Установлена последняя версия',!checked?'demo-muted':bad?'bad':'ok'),button('Имитировать проверку',()=>checked=true,'primary')));
+        add(section('Проверка каталога',card('Подписанная сборка',version),card('Каталог',!checked?'Ещё не проверен':bad?'Ошибка проверки':installed?'Установлена последняя версия':'Доступна сборка 11',!checked?'demo-muted':bad?'bad':'ok'),button('Имитировать проверку',()=>checked=true,'primary')));
     }
 }
 surface.onchange=()=>{active=0;render();};
-scenario.onchange=()=>{updated=false;checked=false;render();};
+scenario.onchange=()=>{updated=false;checked=false;installed=false;lastUpdateOK=false;serving=true;render();};
 render();
