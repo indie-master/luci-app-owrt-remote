@@ -1,10 +1,11 @@
 <!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; form-action 'none'; base-uri 'none'">
-<title>Демонстрация Router Orchestrator</title><link rel="stylesheet" href="site.css"><script src="demo.js" defer></script></head>
-<body><header class="hero"><img src="logo.svg" alt=""><h1>Router Orchestrator</h1><p>Демонстрационный режим · синтетические данные</p><p><a href="index.html">Документация</a></p></header>
-<main><noscript>Для переключения синтетических сценариев включите JavaScript.</noscript>
-<section><label for="surface">Интерфейс</label> <select id="surface"><option>HUB</option><option>Агент</option></select>
-<label for="scenario">Состояние</label> <select id="scenario"><option>Норма</option><option>Обрыв SSH</option><option>Недоступен HUB</option></select></section>
-<nav aria-label="Демонстрационные разделы"><div class="tabs" id="tabs"></div></nav>
-<section id="content" aria-live="polite"></section></main></body></html>
+<title>Router Orchestrator · Демо</title><link rel="stylesheet" href="site.css"><script src="demo.js" defer></script></head>
+<body class="demo-body"><a class="skip" href="#content">К содержанию</a>
+<div class="demo-top"><a class="demo-brand" href="index.html"><img src="logo.svg" alt="" width="34" height="34"><strong>Router Orchestrator</strong></a><span class="demo-pill">DEMO · локальные данные</span><a href="index.html">Документация</a></div>
+<div class="demo-controls"><label>Интерфейс <select id="surface"><option>HUB</option><option>Агент</option></select></label><label>Сценарий <select id="scenario"><option>Норма</option><option>Ошибка SSH</option><option>Потеря HUB</option></select></label></div>
+<div class="demo-shell"><aside class="demo-side"><p class="demo-muted">РАБОЧЕЕ ПРОСТРАНСТВО</p><nav aria-label="Разделы демо" id="tabs"></nav><div class="demo-side-footer"><strong>Router Orchestrator</strong><p>0.1.0-preview.6 · сборка 11</p><p>Все операции симулируются. Сетевые подключения отключены.</p></div></aside>
+<main id="content" class="demo-main" tabindex="-1" aria-live="polite"></main></div>
+<noscript>Для интерактивного демо нужен JavaScript. <a href="index.html#gallery">Открыть галерею реальных снимков стенда</a>.</noscript>
+<footer class="demo-footer"><a href="index.html#gallery">Снимки испытательного стенда</a> · Демонстрация интерфейсов, не работающая инсталляция.</footer></body></html>
