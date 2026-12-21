@@ -418,7 +418,11 @@ pilot_confirm() {
     count=0
     rm -f "$lock/approve"
     : >"$lock/belt-awaiting"
-    printf '%s\n' 'Проверьте LuCI и SSH через HUB, затем подтвердите по локальному SSH.'
+    if [ "${stage:-}" = /root/.belt-mobile/bundle ]; then
+        printf '%s\n' 'HUB автоматически проверяет heartbeat, LuCI и SSH.'
+    else
+        printf '%s\n' 'Проверьте LuCI и SSH через HUB, затем подтвердите по локальному SSH.'
+    fi
     while [ "$count" -lt "$limit" ] && [ ! -f "$lock/approve" ] && [ ! -f "$lock/belt-cancel" ]; do
         if [ "${stage:-}" = /root/.belt-mobile/bundle ]; then
             local hub phase
@@ -446,6 +450,7 @@ pilot_confirm() {
 
 pilot_arm_recovery() {
     local helper link marker boot parked
+    ro_session_select || die 'cannot detach recovery watchdog'
     helper=/etc/init.d/owrt-remote-belt-recover
     link=/etc/rc.d/S96owrt-remote-belt-recover
     marker=/etc/owrt-remote/belt-pending-stage
@@ -475,7 +480,7 @@ pilot_arm_recovery() {
     local started
     started="$(awk '{print $22}' "/proc/$$/stat")"
     [ -n "$started" ] || die 'installer process identity unavailable'
-    setsid sh -c '. "$1"; watch_installer "$2" "$3" "$4"' sh "$helper" "$$" "$stage" "$started" </dev/null >/dev/null 2>&1 &
+    ro_session_exec -c '. "$1"; watch_installer "$2" "$3" "$4"' sh "$helper" "$$" "$stage" "$started" </dev/null >/dev/null 2>&1 &
     sync
     if [ -L "$boot" ]; then mv "$boot" "$parked"; fi
     sync

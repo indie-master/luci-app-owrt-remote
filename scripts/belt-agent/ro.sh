@@ -2,6 +2,7 @@
 set -eu
 set +x
 umask 077
+# RO_SESSION
 agent=/usr/sbin/owrt-remote
 service=/etc/init.d/owrt-remote
 help() {
@@ -88,9 +89,14 @@ case "$command" in
         sed -n '/^DISTRIB_RELEASE=/p; /^DISTRIB_ARCH=/p' /etc/openwrt_release 2>/dev/null || true
         df -Pk /root /tmp
         awk '/^MemAvailable:/{print}' /proc/meminfo
-        for tool in uci ubus jsonfilter openssl curl sha256sum flock setsid usign; do
+        for tool in uci ubus jsonfilter openssl curl sha256sum flock usign; do
             command -v "$tool" >/dev/null || printf 'WARN [RO_PACKAGES] Нет %s\n' "$tool"
         done
+        if ro_session_select; then
+            printf 'OK [RO_SESSION] %s\n' "$ro_backend"
+        else
+            printf 'WARN [RO_SESSION] Недоступен фоновый запуск\n'
+        fi
         date -u
         hub="$(uci -q get owrtremote.main.hub_url || true)"
         case "$hub" in

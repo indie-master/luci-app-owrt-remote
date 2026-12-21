@@ -88,8 +88,8 @@ return view.extend({
 		]) : E('p', {'class':'alert-message warning'}, data.url
 			? localized(_('Could not read the agent status. Open the local agent panel for details.'),
 				'Не удалось прочитать состояние агента. Подробности доступны в локальной панели.')
-			: localized(_('Local access key is missing. Use the router installation wizard in HUB to complete setup.'),
-				'Локальный ключ доступа отсутствует. Завершите настройку в мастере установки HUB.'));
+			: localized(_('Cannot read the local panel key. Check web.key and LuCI access permissions.'),
+				'LuCI не удалось прочитать ключ панели. Проверьте web.key и права доступа LuCI.'));
 		return E('div', {'class':'cbi-map'}, [
 			E('style', {}, '.ro-status-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr));gap:.75em}@media(min-width:1200px){.ro-status-grid{grid-template-columns:repeat(5,minmax(0,1fr))}}'),
 			E('h2', {}, 'Router Orchestrator'),

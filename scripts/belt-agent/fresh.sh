@@ -35,9 +35,38 @@ fresh_preflight() {
     printf 'BELT_PROFILE=%s ws tls\n' "$json_sha"
 }
 
+# The LuCI panel has its own device-local credential, distinct from HUB auth.
+fresh_panel_key() {
+    local panel_key=/etc/owrt-remote/web.key tmp="$backup/web-key.tmp"
+    safe "$panel_key"
+    if [ -e "$panel_key" ]; then
+        [ -f "$panel_key" ] && [ -s "$panel_key" ] && [ "$(stat -c '%u:%a' "$panel_key")" = 0:600 ] ||
+            die 'unsafe or empty local panel key'
+        return 0
+    fi
+    safe "$tmp"
+    [ ! -e "$tmp" ] || die 'pending panel key'
+    (umask 077; set -C; openssl rand -hex 16 >"$tmp") &&
+        grep -Eq '^[0-9a-f]{32}$' "$tmp" || die 'cannot generate local panel key'
+    digest "$tmp" >"$backup/web-key.sha256" || die 'cannot record local panel key ownership'
+    sync
+    ln "$tmp" "$panel_key" && rm -f "$tmp" || die 'cannot publish local panel key'
+}
+
+fresh_restore_panel_key() {
+    local panel_key=/etc/owrt-remote/web.key
+    safe "$panel_key"
+    if [ -f "$backup/web-key.sha256" ] && [ -e "$panel_key" ]; then
+        [ -f "$panel_key" ] && [ "$(digest "$panel_key")" = "$(cat "$backup/web-key.sha256")" ] || return 1
+        rm -f "$panel_key" || return 1
+    fi
+    rm -f "$backup/web-key.tmp" "$backup/web-key.sha256"
+}
+
 fresh_apply() {
     local path
     for path in $(fresh_paths); do safe "$path"; [ ! -e "$path" ] || die 'fresh target changed'; done
+    fresh_panel_key
     mkdir -p /etc/xray /tmp/owrt-xray
     xray_bin=/tmp/owrt-xray/xray
     xray_config=/etc/xray/owrt-remote-client.json
@@ -72,6 +101,7 @@ fresh_restore() {
         fi
         rm -f "$2.belt-new" || return 1
     done
+    fresh_restore_panel_key || return 1
     expected="$(cat "$stage/fresh-core.sha256")" || return 1
     case "$expected" in ''|*[!0-9a-f]*) return 1 ;; esac
     [ "${#expected}" = 64 ] || return 1

@@ -23,9 +23,14 @@ ro_platform() {
 
 ro_dependencies() {
     local work="$1" deps='' pair conf plan
-    for pair in openssl:openssl-util curl:curl flock:flock setsid:setsid jsonfilter:jsonfilter; do
+    for pair in openssl:openssl-util curl:curl flock:flock jsonfilter:jsonfilter; do
         command -v "${pair%:*}" >/dev/null || deps="$deps ${pair#*:}"
     done
+    if ! ro_session_select; then
+        [ -x /usr/bin/lua ] || deps="$deps lua"
+        [ -r /usr/lib/lua/nixio.so ] || deps="$deps luci-lib-nixio"
+        [ -n "$deps" ] || ro_fail RO_SESSION 'Невозможно создать сессию с сохранением блокировок'
+    fi
     [ -n "$deps" ] || { ro_ok RO_PACKAGES 'Команды уже установлены'; return; }
     command -v opkg >/dev/null || ro_fail RO_PACKAGES 'Нужен штатный opkg'
     awk '$1=="option" && $2=="check_signature" {
@@ -46,7 +51,14 @@ ro_dependencies() {
     ro_info RO_PACKAGES "Недостающие пакеты:$deps"
     plan="$work/package-plan"
     opkg update >"$plan" 2>&1 || ro_fail RO_FEEDS 'Обновление индексов не удалось. Проверьте DNS, время и доступ к репозиториям OpenWrt'
-    opkg --noaction install $deps >"$plan" 2>&1 || ro_fail RO_PACKAGE_PLAN 'Не удалось рассчитать установку и зависимости'
+    if ! opkg --noaction install $deps >"$plan" 2>&1; then
+        for pair in $deps; do
+            if grep -Fq "Unknown package '$pair'" "$plan"; then
+                ro_fail RO_PACKAGE_PLAN "В подписанных индексах нет пакета $pair ($ro_release, $ro_abi)"
+            fi
+        done
+        ro_fail RO_PACKAGE_PLAN "Не удалось рассчитать зависимости:$deps"
+    fi
     if grep -Eiq 'upgrading|downgrading|removing|reinstalling|replacing|collected errors|conflicts' "$plan"; then
         ro_fail RO_PACKAGE_PLAN 'План меняет установленные пакеты или содержит конфликт'
     fi
@@ -54,7 +66,8 @@ ro_dependencies() {
     awk '/^Installing / {print "INFO [RO_PACKAGE_PLAN] " $2 " " $3; changes++}
         END{if(!changes) exit 1}' "$plan" || ro_fail RO_PACKAGE_PLAN 'Отсутствующие команды не входят в рассчитанный план'
     opkg install $deps >"$plan" 2>&1 || ro_fail RO_PACKAGES 'Установка не завершена. Проверьте opkg и свободное место перед повтором'
-    for pair in openssl curl flock setsid jsonfilter; do
+    ro_session_select || ro_fail RO_SESSION 'Не удалось проверить запуск фонового установщика и отката'
+    for pair in openssl curl flock jsonfilter; do
         command -v "$pair" >/dev/null || ro_fail RO_PACKAGES "После установки отсутствует $pair"
     done
     ro_ok RO_PACKAGES 'Недостающие пакеты установлены'
