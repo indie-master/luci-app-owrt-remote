@@ -166,6 +166,22 @@ exit "$rc"
             self.assertEqual(proc.returncode, code)
             self.assertIn(state, proc.stdout + proc.stderr)
 
+    def test_post_acceptance_catalog_is_advisory_and_redacted(self):
+        worker = (ASSETS / "mobile-worker.sh").read_text()
+        self.assertLess(worker.index('if post finish'), worker.index('$(catalog_summary)'))
+        source = worker[worker.index("catalog_summary() {"):worker.index("post() {")]
+        for status, expected in (("current", "актуальна"), ("available", "обновление"),
+                                 ("unexpected-details", "WARN"), ("", "WARN")):
+            script = """set -eu
+sh() { echo private >&2; [ "$2" = check ] || exit 1; echo "$STATE"; }
+jsonfilter() { cat; }
+""" + source + 'catalog_summary\n'
+            proc = subprocess.run(self.shell, input=script, text=True, capture_output=True,
+                                  env={**os.environ, "STATE": status}, timeout=5, check=True)
+            self.assertIn(expected, proc.stdout)
+            self.assertNotIn("unexpected-details", proc.stdout)
+            self.assertEqual(proc.stderr, "")
+
     def test_retention_accepts_only_archive_bound_historical_image(self):
         archive = self.root / "bridge-image.tar"
         config = b'{"os":"linux","architecture":"amd64"}'
