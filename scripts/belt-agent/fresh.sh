@@ -40,7 +40,8 @@ fresh_panel_key() {
     local panel_key=/etc/owrt-remote/web.key tmp="$backup/web-key.tmp"
     safe "$panel_key"
     if [ -e "$panel_key" ]; then
-        [ -f "$panel_key" ] && [ -s "$panel_key" ] && [ "$(stat -c '%u:%a' "$panel_key")" = 0:600 ] ||
+        [ -f "$panel_key" ] && [ -s "$panel_key" ] && \
+            LC_ALL=C ls -ldn "$panel_key" | awk '$1=="-rw-------" && $3=="0" {ok=1} END{exit !ok}' ||
             die 'unsafe or empty local panel key'
         return 0
     fi

@@ -137,7 +137,12 @@ fresh_panel_key() {""" + hooks.replace("/etc/owrt-remote/web.key", "$FIXTURE/web
         key.write_text("existing")
         key.chmod(0o600)
         # A non-root test account stands in for device root.
-        script = script.replace("= 0:600", f"= {os.getuid()}:600")
+        script = script.replace('$3=="0"', f'$3=="{os.getuid()}"')
+        self.assertNotIn("stat -c", script)
+        key.chmod(0o644)
+        self.assertNotEqual(run("fresh_panel_key").returncode, 0)
+        self.assertEqual(key.read_text(), "existing")
+        key.chmod(0o600)
         self.assertEqual(run("fresh_panel_key; fresh_restore_panel_key").returncode, 0)
         self.assertEqual(key.read_text(), "existing")
         key.unlink()
