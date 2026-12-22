@@ -72,7 +72,7 @@ if [ -e /etc/owrt-remote/belt-pending-stage ]; then
     sh "$stage/install.sh" recover "$stage" || ro_fail RO_ROLLBACK 'Требуется локальная проверка восстановления'
 fi
 ro_info RO_INSTALL 'Установка проверенных файлов агента'
-setsid sh "$stage/install.sh" install "$stage" >"$root/worker.log" 2>&1 </dev/null 8>&8 &
+ro_session_exec "$stage/install.sh" install "$stage" >"$root/worker.log" 2>&1 </dev/null 8>&8 &
 worker=$!
 trap 'printf "%s\n" "INFO [RO_INSTALL] Операция продолжится. Журнал: /root/.ro-distribution/worker.log"; exit 1' HUP INT TERM
 wait "$worker" || ro_fail RO_INSTALL 'Установка не подтверждена. Журнал: /root/.ro-distribution/worker.log'

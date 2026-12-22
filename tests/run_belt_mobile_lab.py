@@ -276,7 +276,7 @@ SH
             if migration:
                 run("docker", "exec", helper, "env", "OWRT_REMOTE_STATE_DIR=/tmp/state",
                     "python", "/src/tests/belt_mobile_lab_hub.py", "offline")
-            cmd = "unset https_proxy http_proxy HTTPS_PROXY HTTP_PROXY; " + run("docker", "exec", helper, "cat", "/tmp/command")
+            cmd = "export RO_INSTALL_DETACH=1; unset https_proxy http_proxy HTTPS_PROXY HTTP_PROXY; " + run("docker", "exec", helper, "cat", "/tmp/command")
             code = run("docker", "exec", helper, "cat", "/tmp/invitation")
             master, slave = pty.openpty()
             try:
@@ -323,7 +323,7 @@ SH
                     assert saved_uci == router_cmd("sha256sum /etc/config/owrtremote")
                     assert old_core == router_cmd("sha256sum /tmp/owrt-xray/xray /etc/xray/owrt-remote-client.json")
                 else:
-                    router_cmd("test ! -e /etc/config/owrtremote && test ! -e /tmp/owrt-xray/xray && test ! -e /etc/owrt-remote/belt-agent-public-key.pem")
+                    router_cmd("test ! -e /etc/config/owrtremote && test ! -e /etc/owrt-remote/web.key && test ! -e /tmp/owrt-xray/xray && test ! -e /etc/owrt-remote/belt-agent-public-key.pem")
                 assert original == router_cmd(protected)
                 print("PASS", "offline Recovery" if recovery else "Fresh", "power loss; early boot restored previous files and protected configuration", flush=True)
                 return
@@ -336,6 +336,8 @@ SH
                 time.sleep(2)
             else:
                 raise RuntimeError("no post-install acceptance")
+            if not migration:
+                router_cmd("""test -s /etc/owrt-remote/web.key && test "$(stat -c '%a' /etc/owrt-remote/web.key)" = 600""")
             assert "PASS" in router_cmd(cmd)
             raw = router_cmd("sha256sum /tmp/owrt-xray/xray /etc/config/owrtremote /etc/xray/owrt-remote-client.json")
             if migration:

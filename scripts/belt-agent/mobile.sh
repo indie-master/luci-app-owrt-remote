@@ -4,6 +4,7 @@ set -eu
 set +x
 umask 077
 die() { printf '%s\n' "$*" >&2; exit 1; }
+# RO_PROGRESS
 SEQ=@SEQUENCE@
 REV=@REVISION@
 hub=$1
@@ -158,8 +159,9 @@ if [ "$same" = 1 ] && [ "$ticket" = "$resume_ticket" ] && [ "$installed" = "$SEQ
     if [ -f "$root/complete" ]; then cat "$root/result"; exit 0; fi
     if [ -s "$root/request" ] && [ -f "/etc/owrt-remote/belt-fork-$SEQ-backup/complete" ]; then
         [ "$(cat "$root/hub")" = "$hub" ] || die 'Адрес HUB изменился'
-        setsid sh "$stage/mobile-worker.sh" finish </dev/null >"$root/worker.log" 2>&1 8>&8 9>&9 &
-        echo 'Возобновлена проверка установленной сборки'
+        printf '%s\n' 'Возобновлена проверка установленной сборки' >"$root/result"
+        ro_session_exec "$stage/mobile-worker.sh" finish </dev/null >"$root/worker.log" 2>&1 8>&8 9>&9 &
+        ro_follow_install "$!"
         exit 0
     fi
 fi
@@ -295,5 +297,5 @@ fi
 printf '%s\n' "$mode" >"$root/mode"
 sync
 printf '%s\n' 'Проверка и пробная установка. Статус: cat /root/.belt-mobile/result' >"$root/result"
-setsid sh "$stage/mobile-worker.sh" </dev/null >"$root/worker.log" 2>&1 8>&8 9>&9 &
-cat "$root/result"
+ro_session_exec "$stage/mobile-worker.sh" </dev/null >"$root/worker.log" 2>&1 8>&8 9>&9 &
+ro_follow_install "$!"

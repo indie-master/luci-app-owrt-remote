@@ -58,7 +58,7 @@ class InstallerTests(unittest.TestCase):
     def test_preflight_validates_feeds_and_refuses_destructive_package_plan(self):
         conf = self.root / "opkg.conf"
         conf.write_text("option check_signature\nsrc/gz core https://downloads.openwrt.org/releases/24.10.5/packages/mipsel_24kc/base\n")
-        source = (ASSETS / "installer-preflight.sh").read_text().replace("/etc/opkg", str(self.root / "opkg"))
+        source = (ASSETS / "session.sh").read_text() + (ASSETS / "installer-preflight.sh").read_text().replace("/etc/opkg", str(self.root / "opkg"))
         script = source + """
 ro_release=24.10.5; ro_abi=mipsel_24kc; ro_target=ramips/mt7621
 command() {
@@ -97,6 +97,90 @@ ro_dependencies "$FIXTURE"
         failed, events = run("good")
         self.assertIn("RO_FEEDS", failed.stderr)
         self.assertEqual(events, [])
+
+    def test_broken_busybox_applet_uses_verified_session_backend(self):
+        # Exercise argv and inherited descriptors, even with a false-positive command -v.
+        script = (ASSETS / "session.sh").read_text().replace("/bin/busybox", "/missing/busybox")
+        native = self.root / "setsid"
+        native.write_text("#!/bin/sh\necho 'setsid: applet not found' >&2\nexit 127\n")
+        native.chmod(0o700)
+        helper = self.root / "lua"
+        script = script.replace("/usr/bin/lua", str(helper))
+        probe = 'set -eu\n' + script + '\nro_session_select || exit 3; echo "$ro_backend"\n'
+        env = {**os.environ, "PATH": f"{self.root}:{os.environ['PATH']}"}
+        def run():
+            return subprocess.run(self.shell, input=probe, text=True, env=env, capture_output=True, timeout=5)
+        self.assertEqual(run().returncode, 3)
+        helper.write_text("#!/bin/sh\nshift\nexec /bin/sh \"$@\"\n")
+        helper.chmod(0o700)
+        self.assertEqual(run().returncode, 3)  # No actual session isolation.
+        helper.write_text("#!/bin/sh\nshift\nexec python3 -c 'import os,sys; os.setsid(); os.execv(\"/bin/sh\", [\"sh\", *sys.argv[1:]])' \"$@\"\n")
+        self.assertEqual(run().stdout.strip(), "nixio")
+
+    def test_fresh_panel_key_rollback_preserves_existing_credentials(self):
+        hooks = (ASSETS / "fresh.sh").read_text().split("fresh_panel_key() {", 1)[1].split("fresh_apply() {")[0]
+        script = """set -eu
+safe() { [ ! -L "$1" ] || exit 1; }
+die() { exit 1; }
+digest() { sha256sum "$1" | cut -d' ' -f1; }
+backup=$FIXTURE
+fresh_panel_key() {""" + hooks.replace("/etc/owrt-remote/web.key", "$FIXTURE/web.key")
+        key = self.root / "web.key"
+        def run(action):
+            return subprocess.run(self.shell, input=script + action, text=True, capture_output=True,
+                                  env={**os.environ, "FIXTURE": str(self.root)}, timeout=10)
+        self.assertEqual(run("fresh_panel_key").returncode, 0)
+        self.assertRegex(key.read_text().strip(), r"^[a-f0-9]{32}$")
+        self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(run("fresh_restore_panel_key").returncode, 0)
+        self.assertFalse(key.exists())
+        key.write_text("existing")
+        key.chmod(0o600)
+        # A non-root test account stands in for device root.
+        script = script.replace("= 0:600", f"= {os.getuid()}:600")
+        self.assertEqual(run("fresh_panel_key; fresh_restore_panel_key").returncode, 0)
+        self.assertEqual(key.read_text(), "existing")
+        key.unlink()
+        key.symlink_to(self.root / "missing")
+        self.assertNotEqual(run("fresh_panel_key").returncode, 0)
+
+    def test_mobile_observer_reports_only_terminal_result_and_keeps_worker_alive(self):
+        observer = (ASSETS / "install-progress.sh").read_text().replace('[ ! -t 1 ]', 'false')
+        script = """set -eu
+root=$FIXTURE; tmp=$root/scratch; mkdir -p "$tmp"
+exec 8</dev/null 9</dev/null
+""" + observer + """
+printf '%s\\n' "$STATE" >"$root/result"
+sleep 5 &
+child=$!
+rc=0
+ro_follow_install "$child" || rc=$?
+kill -0 "$child" || exit 11
+kill "$child"
+exit "$rc"
+"""
+        for state, code in [("PASS. confirmed", 0), ("FAIL bad", 1), ("HOLD. verify", 1)]:
+            proc = subprocess.run(self.shell, input=script, text=True, capture_output=True, timeout=8,
+                                  env={**os.environ, "FIXTURE": str(self.root), "STATE": state,
+                                       "RO_INSTALL_DETACH": "0"})
+            self.assertEqual(proc.returncode, code)
+            self.assertIn(state, proc.stdout + proc.stderr)
+
+    def test_post_acceptance_catalog_is_advisory_and_redacted(self):
+        worker = (ASSETS / "mobile-worker.sh").read_text()
+        self.assertLess(worker.index('if post finish'), worker.index('$(catalog_summary)'))
+        source = worker[worker.index("catalog_summary() {"):worker.index("post() {")]
+        for status, expected in (("current", "актуальна"), ("available", "обновление"),
+                                 ("unexpected-details", "WARN"), ("", "WARN")):
+            script = """set -eu
+sh() { echo private >&2; [ "$2" = check ] || exit 1; echo "$STATE"; }
+jsonfilter() { cat; }
+""" + source + 'catalog_summary\n'
+            proc = subprocess.run(self.shell, input=script, text=True, capture_output=True,
+                                  env={**os.environ, "STATE": status}, timeout=5, check=True)
+            self.assertIn(expected, proc.stdout)
+            self.assertNotIn("unexpected-details", proc.stdout)
+            self.assertEqual(proc.stderr, "")
 
     def test_retention_accepts_only_archive_bound_historical_image(self):
         archive = self.root / "bridge-image.tar"

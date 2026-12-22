@@ -8,6 +8,18 @@ cd "$stage"
 hub="$(cat "$root/hub")"
 mode="$(cat "$root/mode")"
 result() { printf '%s\n' "$1" >"$root/result.new" && mv "$root/result.new" "$root/result"; }
+# The HUB has already accepted the installation. Failure to refresh metadata
+# must never start a rollback or expose the catalog response in the log.
+catalog_summary() {
+    local state
+    if state="$(sh /usr/lib/owrt-remote/panel-update.sh check 2>/dev/null | jsonfilter -e '@.status' 2>/dev/null)"; then
+        case "$state" in
+            current) echo 'Каталог проверен, сборка актуальна.'; return 0 ;;
+            available) echo 'Каталог проверен, доступно обновление.'; return 0 ;;
+        esac
+    fi
+    echo 'WARN [RO_CATALOG] Проверку каталога можно повторить через ro update.'
+}
 post() {
     curl -q --proto '=https' --fail --silent --show-error --connect-timeout 4 --max-time 16 --max-filesize 32768 \
         -H 'Content-Type: application/json' --data-binary @"$2" -o "$root/reply" "$hub/api/belt-mobile/$1"
@@ -87,7 +99,9 @@ while [ "$i" -lt 15 ]; do
     /usr/sbin/owrt-remote heartbeat >/dev/null 2>&1 || true
     /usr/sbin/owrt-remote logs-sync >/dev/null 2>&1 || true
     if post finish "$root/request" && [ "$(jsonfilter -i "$root/reply" -e '@.phase')" = complete ]; then
-        result 'PASS. HUB подтвердил работающую сборку после установки, индивидуальный heartbeat, LuCI и SSH.'
+        summary="$(catalog_summary)"
+        printf '%s\n' "$summary"
+        result "PASS. HUB подтвердил работающую сборку после установки, индивидуальный heartbeat, LuCI и SSH. $summary"
         : >"$root/complete"
         rm -f "$root/offer" "$root/session" "$root/begin" "$root/request" "$root/reply" "$root/progress"
         exit 0

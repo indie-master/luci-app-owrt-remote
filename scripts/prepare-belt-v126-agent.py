@@ -337,7 +337,7 @@ def build(output, key):
 
 
 def installer_preflight_source():
-    return (ASSETS / "installer-preflight.sh").read_text() + "\n" + (ASSETS / "transaction.sh").read_text()
+    return (ASSETS / "session.sh").read_text() + (ASSETS / "installer-preflight.sh").read_text() + "\n" + (ASSETS / "transaction.sh").read_text()
 
 
 def mobile_preflight_source(source):
@@ -399,7 +399,8 @@ def prepare_bundle(stage, sequence=None, revision=None, signing_pin=None):
     transform_update_ui = client_update_asset if sequence is not None and sequence >= 9 else update_ui
     for name, mode in files.items():
         if name == "usr/bin/ro":
-            data = (ASSETS / "ro.sh").read_bytes()
+            data = replace((ASSETS / "ro.sh").read_text(), "# RO_SESSION",
+                           (ASSETS / "session.sh").read_text()).encode()
         elif name == "usr/share/owrt-remote/belt-agent-build":
             data = f"{sequence} {revision}\n".encode()
         elif name == "usr/share/owrt-remote/product-versions.json":
@@ -510,8 +511,13 @@ def prepare_bundle(stage, sequence=None, revision=None, signing_pin=None):
             src = ROOT / "tools/set_belt_agent_token.sh" if name == "token.sh" else ASSETS / name
             dest = stage / name
             content = src.read_text()
-            if sequence >= 10 and name == "mobile.sh":
-                content = mobile_preflight_source(content)
+            if name == "mobile.sh":
+                if sequence >= 10:
+                    content = mobile_preflight_source(content)
+                else:
+                    content = replace(content, "SEQ=@SEQUENCE@", (ASSETS / "session.sh").read_text() + "SEQ=@SEQUENCE@")
+                    content = replace(content, "exec 8</root", "ro_session_select || die 'setsid unavailable'\nexec 8</root")
+                content = replace(content, "# RO_PROGRESS", (ASSETS / "install-progress.sh").read_text())
             if sequence >= 10 and name == "mobile-worker.sh":
                 content = replace(content, 'report() {\n',
                                   'report() {\n    printf \'INFO [RO_INSTALL] %s\\n\' "$2"\n')
@@ -590,7 +596,7 @@ def install_source(sequence=None, version=126):
     was_running="$(cat "$backup/running")" || return 1
     case "$was_running" in 0|1) ;; *) return 1 ;; esac
 """)
-    hooks = pilot_helpers() + (ASSETS / "fresh.sh").read_text() + (ASSETS / "pilot.sh").read_text()
+    hooks = (ASSETS / "session.sh").read_text() + pilot_helpers() + (ASSETS / "fresh.sh").read_text() + (ASSETS / "pilot.sh").read_text()
     source = replace(source, 'if [ -f "$backup/pending" ];then', hooks + '''
 if [ -f "$backup/pending" ];then
     [ "$action" != check ] || die 'pending agent update requires recovery'
