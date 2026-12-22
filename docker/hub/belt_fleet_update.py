@@ -6,6 +6,7 @@ import hashlib
 import http.client
 import io
 import json
+from pathlib import Path
 import shlex
 import socket
 import subprocess
@@ -17,7 +18,18 @@ from belt_release import trust_pin, release_key, parse, verify, verify_asset
 
 COMMAND = "belt-signed"
 STAGE_LIMIT = 2 * 1024**2
-ROUTER_TOOLS = "uci ubus jsonfilter openssl curl sha256sum readlink tar base64 setsid df awk"
+ROUTER_TOOLS = "uci ubus jsonfilter openssl curl sha256sum readlink tar base64 df awk"
+
+
+def session_source():
+    here = Path(__file__).resolve().parent
+    path = here / "session.sh"
+    if not path.exists():
+        path = here.parents[1] / "scripts/belt-agent/session.sh"
+    source = path.read_text(encoding="utf-8")
+    if "ro_session_select() {" not in source or "ro_session_exec() {" not in source:
+        raise ValueError("Invalid Fleet session helper")
+    return source
 
 
 @lru_cache(maxsize=8)
@@ -123,6 +135,8 @@ umask 077
 for tool in {ROUTER_TOOLS}; do
     command -v "$tool" >/dev/null || {{ echo "Required tool missing: $tool"; exit 1; }}
 done
+{session_source()}
+ro_session_select || {{ echo "Required session backend missing"; exit 1; }}
 key=/etc/owrt-remote/belt-agent-public-key.pem
 [ -f "$key" ] && [ ! -L "$key" ] || {{ echo 'Router Orchestrator public key needs trusted enrollment'; exit 1; }}
 {identity_guard(row)}
@@ -152,7 +166,9 @@ def audit_script(row, *, sequence=None):
     pin = trust_pin(sequence) if sequence is not None else ""
     identity = hashlib.sha256("\0".join(str(row[key]) for key in ("id", "vless_uuid", "ssh_vless_uuid")).encode()).hexdigest()
     return rf"""
+{session_source()}
 printf 'tools='
+ro_session_select || printf 'setsid '
 for tool in {ROUTER_TOOLS}; do
     command -v "$tool" >/dev/null || printf '%s ' "$tool"
 done
