@@ -780,6 +780,39 @@ class UpdatesTests(unittest.TestCase):
 
 
 class RouterTaskTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses Linux process groups")
+    def test_signed_fleet_launch_with_missing_setsid_applet(self):
+        from belt_fleet_update import session_source
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            helper = root / 'lua'
+            broken = root / 'setsid'
+            broken.write_text('#!/bin/sh\nexit 127\n')
+            broken.chmod(0o700)
+            source = session_source().replace('/bin/busybox', '/missing/busybox').replace('/usr/bin/lua', str(helper))
+            script = hub.router_update_launch_script('123', 'echo isolated', 5, session_source=source)
+            script = script.replace('/tmp/owrt-remote-update-', folder + '/')
+            env = {**os.environ, 'PATH': folder + ':' + os.environ['PATH']}
+
+            def launch():
+                return subprocess.run(['sh'], input=script, text=True, env=env, capture_output=True,
+                                      check=True, timeout=10).stdout
+
+            self.assertIn('OWRT_UPDATE_STATE=not_started', launch())
+            job = root / '123'
+            self.assertFalse(job.exists())
+            # bash supports the same pipefail command as the target BusyBox ash.
+            helper.write_text("#!/bin/sh\nshift\nexec python3 -c 'import os,sys; os.setsid(); os.execv(\"/bin/bash\", [\"bash\", *sys.argv[1:]])' \"$@\"\n")
+            helper.chmod(0o700)
+            self.assertIn('OWRT_UPDATE_STARTED=1', launch())
+            for _ in range(160):
+                if (job / 'result').exists():
+                    break
+                time.sleep(0.05)
+            self.assertEqual((job / 'result').read_text().strip(), '0')
+            self.assertEqual((job / 'output').read_text().strip(), 'isolated')
+
     @unittest.skipUnless(os.name == 'nt', 'fixture uses bundled Windows POSIX shell')
     def test_detached_reboot_receipt_single_execution_and_busybox_syntax(self):
         # Fake reboot only: this test never reboots any host or contacts routers.

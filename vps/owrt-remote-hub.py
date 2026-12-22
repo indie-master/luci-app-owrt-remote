@@ -18943,10 +18943,20 @@ printf 'OWRT_UPDATE_READY=1\n'
 '''
 
 
-def router_update_launch_script(task_id, command, timeout=180):
+def router_update_launch_script(task_id, command, timeout=180, *, session_source=None):
     """Stage a detached router-side task; never execute the owner's command on VPS."""
     # POSIX printf is an ash builtin even when BusyBox has no base64 applet.
     encoded = ''.join('\\0%03o' % byte for byte in command.encode('utf-8'))
+    if session_source:
+        select = session_source + "\n    ro_session_select || { echo 'session unavailable'; exit 1; }"
+        runner = session_source
+        launch = 'ro_session_exec'
+        detach = 'ro_session_exec "$job/runner.sh" "$job" "$limit" "$ro_backend"'
+    else:
+        select = "command -v setsid >/dev/null || { echo 'setsid is required'; exit 1; }"
+        runner = ''
+        launch = 'setsid /bin/sh'
+        detach = 'exec setsid /bin/sh "$job/runner.sh" "$job" "$limit"'
     return r'''set -eu
 umask 077
 job=/tmp/owrt-remote-update-__TASK__
@@ -18963,7 +18973,7 @@ launch_exit() {
 }
 trap launch_exit EXIT
 if [ ! -d "$job" ]; then
-    command -v setsid >/dev/null || { echo 'setsid is required'; exit 1; }
+    __SELECT__
     mkdir "$job"
     printf '%b' '__COMMAND__' >"$job/command.sh"
     cat >"$job/runner.sh" <<'OWRT_UPDATE_RUNNER'
@@ -18990,6 +19000,8 @@ if [ "${2:-}" = reader ]; then
     done 3<"$job/stream"
     exit
 fi
+__SESSION__
+ro_backend=${3:-native}
 limit=$2
 printf '%s\n' "$$" >"$job/pid"
 clock >"$job/started"
@@ -19001,11 +19013,11 @@ if [ -e "$job/cancel" ]; then
 fi
 mkfifo "$job/stream" || exit 1
 # Separate groups let cancellation target only this task's processes.
-setsid /bin/sh "$job/runner.sh" "$job" reader &
+__LAUNCH__ "$job/runner.sh" "$job" reader &
 reader=$!
 export OWRT_REMOTE_UPDATE_DIR="$job"
 # BusyBox ash's pipefail also catches wget failures in `wget ... | sh`.
-setsid /bin/sh -ec 'set -o pipefail; . "$1"' sh "$job/command.sh" >"$job/stream" 2>&1 &
+__LAUNCH__ -ec 'set -o pipefail; . "$1"' sh "$job/command.sh" >"$job/stream" 2>&1 &
 installer=$!
 reason=exit
 started=$(cat "$job/started")
@@ -19037,13 +19049,12 @@ printf '%s\n' "$rc" >"$job/result.new"
 mv "$job/result.new" "$job/result"
 rm -f "$job/stream" "$job/chunk" "$job/command.sh" "$job/download.sh" "$job/runner.sh"
 OWRT_UPDATE_RUNNER
-    # OpenWrt supplies setsid by default; nohup is optional. Ignore HUP before
-    # exec so loss of the reverse SSH connection cannot kill the installer.
-    (trap '' HUP; exec setsid /bin/sh "$job/runner.sh" "$job" "$limit") </dev/null >/dev/null 2>&1 &
+    # Ignore HUP before starting the isolated worker.
+    (trap '' HUP; __DETACH__) </dev/null >/dev/null 2>&1 &
 fi
 started=1
 printf 'OWRT_UPDATE_STARTED=1\n'
-'''.replace('__TASK__', task_id).replace('__COMMAND__', encoded).replace('__TIMEOUT__', str(int(timeout)))
+'''.replace('__SELECT__', select).replace('__SESSION__', runner).replace('__LAUNCH__', launch).replace('__DETACH__', detach).replace('__TASK__', task_id).replace('__COMMAND__', encoded).replace('__TIMEOUT__', str(int(timeout)))
 
 
 def router_update_cancel_script(task_id):
@@ -19581,7 +19592,7 @@ class RouterUpdateManager:
                   output=self._safe("\n".join(diagnostics), password), packages=packages)
 
     def _belt_update_one(self, index, row, release, password, job_id):
-        from belt_fleet_update import prepare_script, reverse_ready
+        from belt_fleet_update import prepare_script, reverse_ready, session_source
         from belt_token_bridge import ROSTER
 
         if not router_update_status(row)["online"]:
@@ -19656,7 +19667,7 @@ class RouterUpdateManager:
             launched = True
             try:
                 fields = router_update_fields(self._ssh(
-                    row, router_update_launch_script(task, install, 300), password, belt=True))
+                    row, router_update_launch_script(task, install, 300, session_source=session_source()), password, belt=True))
                 if fields.get("STATE") == "not_started":
                     launched = False
                     raise ValueError(fields.get("ERROR") or "Установка не запущена")

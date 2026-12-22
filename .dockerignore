@@ -11,3 +11,4 @@
 !deploy/
 !deploy/router-orchestrator/
 !deploy/router-orchestrator/versions.json
+!scripts/belt-agent/session.sh
