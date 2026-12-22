@@ -337,7 +337,8 @@ SH
             else:
                 raise RuntimeError("no post-install acceptance")
             if not migration:
-                router_cmd("""test -s /etc/owrt-remote/web.key && test "$(stat -c '%a' /etc/owrt-remote/web.key)" = 600""")
+                metadata = router_cmd("test -s /etc/owrt-remote/web.key && ls -ldn /etc/owrt-remote/web.key").split()
+                assert metadata[0] == "-rw-------" and metadata[2] == "0", "unsafe local panel key"
             assert "PASS" in router_cmd(cmd)
             raw = router_cmd("sha256sum /tmp/owrt-xray/xray /etc/config/owrtremote /etc/xray/owrt-remote-client.json")
             if migration:
