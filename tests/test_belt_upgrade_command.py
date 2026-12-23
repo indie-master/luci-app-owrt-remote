@@ -334,3 +334,37 @@ class BeltPreflightTests(unittest.TestCase):
                     with self.assertRaisesRegex(belt.Stop, "target must be a root-owned regular file"):
                         belt.invariants()
                 compose.assert_not_called()
+
+
+class HoldSnapshotTests(unittest.TestCase):
+    def test_disabled_is_explicit_and_never_accepts_a_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            hold = state / ".xray-maintenance-hold"
+            config = state / "xray.json"
+            config.write_text("{}")
+            peer = {"Id": "x", "Image": "i", "State": {"Running": True, "Pid": 1}}
+            with patch.multiple(belt, STATE_DIRECTORY=state, XCONFIG=config,
+                                check_adapter_socket=lambda: None,
+                                compose_snapshot=lambda: (None, "digest", None),
+                                docker_json=lambda *args: [peer]):
+                with self.assertRaises(belt.Stop):
+                    belt.invariants()
+                with patch.object(belt, "EXPECT_HOLD_DISABLED", True):
+                    snapshot = json.loads(json.dumps(belt.invariants()))
+                    self.assertIsNone(snapshot["files"][str(hold)])
+                    self.assertEqual(snapshot, belt.invariants())
+                    hold.touch()
+                    with self.assertRaises(belt.Stop):
+                        belt.invariants()
+                    hold.unlink()
+                    hold.symlink_to(state / "missing")
+                    with self.assertRaises(belt.Stop):
+                        belt.invariants()
+                    hold.unlink()
+                    config.unlink()
+                    with self.assertRaises(belt.Stop):
+                        belt.invariants()
+                config.touch()
+                hold.touch()
+                self.assertEqual(belt.invariants()["files"][str(hold)], hashlib.sha256(b"").hexdigest())
