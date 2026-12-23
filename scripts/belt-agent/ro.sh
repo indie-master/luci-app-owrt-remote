@@ -111,7 +111,7 @@ case "$command" in
             sed -n 's/^.*; reason=\([a-z_]*\); .*$/INFO [RO_HEARTBEAT] \1/p' /tmp/owrt-remote-heartbeat-last
         fi
         if [ -f /etc/owrt-remote/belt-agent-public-key.pem ]; then
-            sh /usr/lib/owrt-remote/panel-update.sh cached || true
+            sh /usr/lib/owrt-remote/panel-update.sh check || true
         else printf 'INFO [RO_TRUST] Ключ установки HUB отсутствует\n'; fi
         ;;
     logs) exec sh /usr/lib/owrt-remote/logs.sh read ;;
