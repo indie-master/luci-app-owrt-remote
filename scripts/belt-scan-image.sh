@@ -22,7 +22,7 @@ docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-
         python --version
         python -c "import sys; assert sys.version_info[:2] == (3, 12)"
         ssh -V 2>&1
-        for package in openssh-client libc6 libc-bin; do
+        for package in openssh-client libc6 libc-bin login passwd; do
             version=$(dpkg-query -W -f="\${Version}" "$package")
             printf "%s\t%s\n" "$package" "$version"
         done
@@ -30,4 +30,4 @@ docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-
 scan --scanners vuln --list-all-pkgs --format json > "$output/trivy.json"
 scan --skip-db-update --format cyclonedx > "$output/sbom.cdx.json"
 cat "$output/runtime.txt"
-jq -r '.Results[] | [.Target, ([.Vulnerabilities[]? | select(.Severity == "CRITICAL")] | length)] | @tsv' "$output/trivy.json"
+jq -r '.Results[] | [.Target, ([.Vulnerabilities[]? | select(.Severity == "HIGH")] | length), ([.Vulnerabilities[]? | select(.Severity == "CRITICAL")] | length)] | @tsv' "$output/trivy.json"

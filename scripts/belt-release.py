@@ -231,23 +231,25 @@ def security_gate(artifact, architecture="amd64"):
             or not any(item.get("Class") == "lang-pkgs" and item.get("Type") == "python-pkg"
                        and item.get("Packages") for item in report["Results"])):
         raise ValueError("Incomplete Trivy scan or scan identity differs from the reviewed candidate")
-    if not any(pkg["Name"] == "openssh-client" for pkg in os_targets[0]["Packages"]):
-        raise ValueError("Trivy did not inventory openssh-client")
+    required_packages = {"openssh-client", "libc6", "libc-bin", "login", "passwd"}
+    if not required_packages <= {pkg["Name"] for pkg in os_targets[0]["Packages"]}:
+        raise ValueError("Trivy did not inventory required security packages")
     runtime = (artifact / "runtime.txt").read_text()
     if re.findall(r"(?m)^image-id (sha256:[a-f0-9]{64})$", runtime) != [image_id]:
         raise ValueError("Runtime inventory differs from the reviewed candidate")
     minimum_packages = {"openssh-client": "1:9.6p1-3ubuntu13.18",
-                        "libc6": "2.39-0ubuntu8.13", "libc-bin": "2.39-0ubuntu8.13"}
+                        "libc6": "2.39-0ubuntu8.13", "libc-bin": "2.39-0ubuntu8.13",
+                        "login": "1:4.13+dfsg1-4ubuntu3.4", "passwd": "1:4.13+dfsg1-4ubuntu3.4"}
     for package, minimum in minimum_packages.items():
         name = re.escape(package)
         version, = re.findall(rf"(?m)^{name}[ \t]+([0-9][0-9A-Za-z.+:~\-]*)$", runtime)
         subprocess.run(["dpkg", "--compare-versions", version, "ge", minimum], check=True)
-    blocked_cves = {"CVE-2026-60002", "CVE-2026-136270"}
+    blocked_cves = {"CVE-2026-60002", "CVE-2026-136270", "CVE-2026-150246"}
     findings = [(item["VulnerabilityID"], item["PkgName"]) for result in report["Results"]
                 for item in (result.get("Vulnerabilities") or [])
-                if item["Severity"] == "CRITICAL" or item["VulnerabilityID"] in blocked_cves]
+                if item["Severity"] in {"HIGH", "CRITICAL"} or item["VulnerabilityID"] in blocked_cves]
     if findings:
-        raise ValueError(f"Release blocked by critical vulnerabilities or tracked security advisories: {findings}")
+        raise ValueError(f"Release blocked by high/critical vulnerabilities or tracked security advisories: {findings}")
     sbom = json.loads((artifact / "sbom.cdx.json").read_text())
     if sbom.get("bomFormat") != "CycloneDX" or not sbom.get("components"):
         raise ValueError("Candidate CycloneDX SBOM missing package components")
