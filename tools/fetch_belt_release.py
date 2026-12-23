@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -45,6 +46,27 @@ def fetch(sequence, key, output, previous=None):
         print(json.dumps({"revision": data["revision"], "sequence": sequence, "directory": str(output)}))
 
 
+def publish_pointer(state, sequence):
+    """Use directory-relative operations, also when ancestors deny the HUB user traversal."""
+    fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    name = ".belt-release-" + secrets.token_hex(16)
+    created = False
+    try:
+        pending = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        created = True
+        with os.fdopen(pending, "w") as stream:
+            stream.write(str(sequence) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, "belt-release-current", src_dir_fd=fd, dst_dir_fd=fd)
+        created = False
+        os.fsync(fd)
+    finally:
+        if created:
+            os.unlink(name, dir_fd=fd)
+        os.close(fd)
+
+
 def discover(state, key, local=None):
     """Run on the HUB host with read-only GitHub credentials and state ownership."""
     cache = state / "belt-release-cache"
@@ -52,7 +74,9 @@ def discover(state, key, local=None):
     if cache.is_symlink() or cache.stat().st_uid != os.getuid() or cache.stat().st_mode & 0o022:
         raise ValueError("Release cache must belong to the catalogue refresh user")
     pointer = state / "belt-release-current"
-    with (cache / ".refresh.lock").open("a") as lock:
+    if pointer.is_symlink():
+        raise ValueError("Invalid active catalogue pointer")
+    with os.fdopen(os.open(cache / ".refresh.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if local:
             source_raw = (local/"belt-release.json").read_bytes()
@@ -130,16 +154,7 @@ def discover(state, key, local=None):
         for name in ASSETS:
             verify_asset(data, target / name)
         if not pointer.exists() or pointer.read_text().strip() != str(sequence):
-            with tempfile.NamedTemporaryFile(mode="w", dir=state, prefix=".belt-release-", delete=False) as staged:
-                staged.write(str(sequence) + "\n")
-                staged.flush()
-                os.fsync(staged.fileno())
-            os.replace(staged.name, pointer)
-            fd = os.open(state, os.O_DIRECTORY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            publish_pointer(state, sequence)
 
 
 if __name__ == "__main__":

@@ -29,6 +29,7 @@ COPY deploy/router-orchestrator/versions.json ./product-versions.json
 COPY deploy/belt/release-input.json ./release-input.json
 COPY vps/static/ ./static/
 COPY --chmod=644 docker/hub/belt_runtime.py docker/hub/belt_token_bridge.py docker/hub/belt_release.py docker/hub/belt_fleet_update.py docker/hub/belt_mobile.py ./
+COPY --chmod=644 docker/hub/belt_catalogue_activation.py tools/fetch_belt_release.py ./
 COPY --chmod=644 scripts/belt-agent/session.sh ./session.sh
 COPY --chmod=755 docker/hub/askpass.sh ./bin/askpass.sh
 RUN test -n "$HUB_SOURCE_SHA256" && test -n "$HUB_GIT_SHA" && \

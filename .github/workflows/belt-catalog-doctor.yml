@@ -7,21 +7,42 @@ on:
       - scripts/belt-agent/panel-update.sh
       - tests/test_belt_catalog_doctor.py
       - .github/workflows/belt-catalog-doctor.yml
+      - tools/ro-deploy-release.py
+      - tests/test_ro_deploy_release.py
+      - tools/upgrade_belt_hub.py
+      - tools/fetch_belt_release.py
+      - docker/hub/belt_catalogue_activation.py
+      - tests/test_belt_catalogue_activation.py
+      - tests/test_belt_upgrade_command.py
+      - docker/hub/Dockerfile
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   catalog-doctor:
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
       - name: Test signed catalogue diagnostics
         run: python3 -B -m unittest discover -s tests -p test_belt_catalog_doctor.py -v
+      - name: Verify catalogue activation and recovery
+        run: |
+          python3 -B -m unittest discover -s tests -p test_belt_catalogue_activation.py -v
+          python3 -B -m unittest discover -s tests -p test_ro_deploy_release.py -v
+          sudo python3 -B -m unittest discover -s tests -p test_belt_upgrade_command.py -v
       - name: Repeat under BusyBox ash
         run: |
           sudo apt-get -qq update
           sudo apt-get -qq install --no-install-recommends busybox
           RO_TEST_ASH="busybox ash" python3 -B -m unittest discover -s tests -p test_belt_catalog_doctor.py -v
+      - name: Build and verify the non-root HUB image
+        run: |
+          docker build -f docker/hub/Dockerfile --build-arg HUB_SOURCE_SHA256="$(sha256sum vps/owrt-remote-hub.py | cut -d' ' -f1)" \
+            --build-arg HUB_GIT_SHA="$(git rev-parse HEAD)" --tag ro-catalogue-ci .
+          docker run --rm --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+            --tmpfs /tmp:rw,nosuid,nodev,size=96m,mode=1777 \
+            --mount "type=bind,source=$PWD/tests/test_belt_catalogue_activation.py,target=/opt/owrt-remote/test_belt_catalogue_activation.py,readonly" \
+            ro-catalogue-ci python -B /opt/owrt-remote/test_belt_catalogue_activation.py

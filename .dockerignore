@@ -12,3 +12,7 @@
 !deploy/router-orchestrator/
 !deploy/router-orchestrator/versions.json
 !scripts/belt-agent/session.sh
+!deploy/belt/
+!deploy/belt/release-input.json
+!tools/
+!tools/fetch_belt_release.py
