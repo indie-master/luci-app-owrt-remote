@@ -441,7 +441,10 @@ class SecurityGateTests(unittest.TestCase):
             image_id, revision = "sha256:" + "a" * 64, "b" * 40
             (root / "candidate.json").write_text(json.dumps({"docker_image_id": image_id, "revision": revision}))
             (root / "sbom.cdx.json").write_text(json.dumps({"bomFormat": "CycloneDX", "components": [{"name": "openssh-client"}]}))
-            packages = [{"Name": "openssh-client", "Version": "1:9.6p1-3ubuntu13.18"}]
+            packages = [{"Name": name, "Version": version} for name, version in (
+                ("openssh-client", "1:9.6p1-3ubuntu13.18"), ("libc6", "2.39-0ubuntu8.13"),
+                ("libc-bin", "2.39-0ubuntu8.13"), ("login", "1:4.13+dfsg1-4ubuntu3.4"),
+                ("passwd", "1:4.13+dfsg1-4ubuntu3.4"))]
             os_target = {"Class": "os-pkgs", "Type": "ubuntu", "Packages": packages}
             python_target = {"Class": "lang-pkgs", "Type": "python-pkg", "Packages": [{"Name": "certifi"}]}
             report = {"Metadata": {"ImageID": image_id, "OS": {"Family": "ubuntu", "Name": "24.04"},
@@ -449,11 +452,24 @@ class SecurityGateTests(unittest.TestCase):
                                       "Labels": {"org.opencontainers.image.revision": revision}}}},
                       "Results": [os_target, python_target]}
             (root / "runtime.txt").write_text(f"image-id {image_id}\nopenssh-client\t1:9.6p1-3ubuntu13.18\n"
-                                              "libc6\t2.39-0ubuntu8.13\nlibc-bin\t2.39-0ubuntu8.13\n")
+                                              "libc6\t2.39-0ubuntu8.13\nlibc-bin\t2.39-0ubuntu8.13\n"
+                                              "login\t1:4.13+dfsg1-4ubuntu3.4\npasswd\t1:4.13+dfsg1-4ubuntu3.4\n")
             path = root / "trivy.json"
             path.write_text(json.dumps(report))
             pipeline.security_gate(root)
-            for severity, advisory in (("CRITICAL", "other"), ("LOW", "CVE-2026-60002"), ("HIGH", "CVE-2026-136270")):
+            runtime = root / "runtime.txt"
+            current = runtime.read_text()
+            runtime.write_text(current.replace("1:4.13+dfsg1-4ubuntu3.4", "1:4.13+dfsg1-4ubuntu3.2"))
+            with self.assertRaises(subprocess.CalledProcessError):
+                pipeline.security_gate(root)
+            runtime.write_text(current)
+            passwd = packages.pop()
+            path.write_text(json.dumps(report))
+            with self.assertRaisesRegex(ValueError, "required security packages"):
+                pipeline.security_gate(root)
+            packages.append(passwd)
+            for severity, advisory in (("CRITICAL", "other"), ("HIGH", "untracked"), ("LOW", "CVE-2026-60002"),
+                                       ("HIGH", "CVE-2026-136270"), ("LOW", "CVE-2026-150246")):
                 os_target["Vulnerabilities"] = [{"VulnerabilityID": advisory, "PkgName": "openssh-client", "Severity": severity}]
                 path.write_text(json.dumps(report))
                 with self.assertRaisesRegex(ValueError, "Release blocked"):
