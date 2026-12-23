@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Replace only the Router Orchestrator HUB from a pinned, clean v126 checkout."""
 import argparse
+import base64
 from contextlib import closing
 import fcntl
 import hashlib
@@ -15,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tarfile
 import time
 import uuid
 from urllib.parse import urlsplit
@@ -41,6 +43,7 @@ NO_PROXY = build_opener(ProxyHandler({}))
 
 COMPOSE_TARGET = None
 STATE_DIRECTORY = None
+EXPECT_HOLD_DISABLED = False
 
 
 def load_installation(path):
@@ -186,13 +189,25 @@ def check_adapter_socket():
 
 def invariants():
     check_adapter_socket()
-    files = [(STATE_DIRECTORY or ROOT / "data") / ".xray-maintenance-hold", XCONFIG]
+    state = STATE_DIRECTORY or ROOT / "data"
+    hold = state / ".xray-maintenance-hold"
+    files = [hold, XCONFIG]
+    if EXPECT_HOLD_DISABLED:
+        require(state.is_dir() and not state.is_symlink(), "Invalid HUB state directory")
+        try:
+            hold.lstat()
+        except FileNotFoundError:
+            files = [XCONFIG]
+        else:
+            raise Stop("Expected disabled Xray maintenance HOLD, but the path exists")
     for path in files:
         require(path.is_file() and not path.is_symlink(), f"Required Router Orchestrator file must be intact: {path}")
     _, checksum, link = compose_snapshot()
     peers = docker_json("inspect", *PEERS)
     require(all(item["State"]["Running"] for item in peers), "Existing Xray and nginx must be running")
     checksums = {str(p): contents_hash(p) for p in files}
+    if EXPECT_HOLD_DISABLED:
+        checksums[str(hold)] = None  # Explicit absence survives checkpoint JSON round trips.
     checksums[str(ROOT / "docker-compose.yml")] = checksum
     snapshot = {"files": checksums, "peers": [[p["Id"], p["Image"], p["State"]["Pid"]] for p in peers]}
     if link is not None:
@@ -458,9 +473,9 @@ def rollback(checkpoint, record, *, previous=False, expected=None):
     finish(checkpoint, "rolled-back", settings)
 
 
-def signed_image(path, state, revision, source_hash):
+def verified_release(path, state, revision):
     sys.path.insert(0, str(SOURCE / "docker/hub"))
-    from belt_release import verify, verify_asset
+    from belt_release import ASSETS, verify, verify_asset
     key = state / "belt-agent-public-key.pem"
     raw = (path / "belt-release.json").read_bytes()
     signature = (path / "belt-release.json.sig").read_bytes()
@@ -469,10 +484,18 @@ def signed_image(path, state, revision, source_hash):
     data = verify(raw, signature, key, minimum=previous.get("sequence", 0),
                   previous_digest=previous.get("sha256"))
     require(data["revision"] == revision, "Signed HUB does not match the reviewed Git SHA")
+    for name in ASSETS:
+        require((path / name).is_file() and not (path / name).is_symlink(), "Invalid signed release asset")
+        verify_asset(data, path / name)
     policy = path / "host-requirements.json"
-    verify_asset(data, policy)
     require(policy.read_bytes() == (SOURCE / "deploy/belt/host-requirements.json").read_bytes(),
             "Signed host requirements differ from the checkout")
+    return data, {"sequence": data["sequence"], "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def signed_image(path, state, revision, source_hash):
+    data, marker = verified_release(path, state, revision)
+    from belt_release import verify_asset
     archive = path / "belt-hub.tar.gz"
     with tempfile.TemporaryDirectory(prefix="ro-verify-", dir=ROOT) as folder:
         save_json(Path(folder) / ".ro-stage.json", {
@@ -485,7 +508,53 @@ def signed_image(path, state, revision, source_hash):
         run("docker", "load", "--input", str(private), show=True)
     identity = image(data["docker_image_id"], revision, source_hash)["Id"]
     require(identity == data["docker_image_id"], "Loaded Docker image differs from the signed candidate")
-    return identity, {"sequence": data["sequence"], "sha256": hashlib.sha256(raw).hexdigest()}
+    return identity, marker
+
+
+def activate_catalogue(path, state, revision, source_hash, baseline, port, origin):
+    """Finish the catalogue phase only after the signed HUB is committed."""
+    data, marker = verified_release(path, state, revision)
+    require(json.loads((state / "belt-hub-release.json").read_bytes()) == marker,
+            "HUB high-water mark does not match the signed release")
+    wait_health(port, data["docker_image_id"], source_hash, origin)
+    require(invariants() == baseline, "HOLD, Xray, nginx or Compose changed before catalogue activation")
+    from belt_release import ASSETS
+    # Use a private temporary archive on the installation filesystem. Only the
+    # HUB user writes the release cache; the container validates every byte.
+    with tempfile.TemporaryFile(dir=ROOT) as delivery:
+        with tarfile.open(fileobj=delivery, mode="w") as archive:
+            for name in ("belt-release.json", "belt-release.json.sig", *ASSETS):
+                require((path / name).is_file() and not (path / name).is_symlink(), "Invalid signed release delivery")
+                archive.add(path / name, arcname=name, recursive=False)
+        delivery.seek(0)
+        subprocess.run(["docker", "exec", "-i", "-u", "23088:23088", "-w", "/opt/owrt-remote", HUB,
+                        "python", "-B", "/opt/owrt-remote/belt_catalogue_activation.py",
+                        "--sequence", str(marker["sequence"]), "--digest", marker["sha256"]],
+                       stdin=delivery, check=True, timeout=300)
+    # Verify the real HTTP contract, including public reverse proxy/TLS.
+    raw = (path / "belt-release.json").read_bytes()
+    signature = (path / "belt-release.json.sig").read_bytes()
+    for endpoint in (f"http://127.0.0.1:{port}", origin):
+        url = endpoint.rstrip("/") + "/api/belt-release/catalog"
+        with NO_PROXY.open(url, timeout=8) as response:
+            payload = response.read(24577)
+            require(len(payload) <= 24576, "HUB HTTP catalogue proof exceeds size limit")
+            proof = json.loads(payload)
+            require(response.geturl() == url
+                    and base64.b64decode(proof["catalog"], validate=True) == raw
+                    and base64.b64decode(proof["signature"], validate=True) == signature,
+                    "HUB HTTP catalogue proof differs from the signed release")
+    require(invariants() == baseline, "HOLD, Xray, nginx or Compose changed during catalogue activation")
+    print(f"Catalogue {marker['sequence']} verified through local and public HUB. Agents unchanged.", flush=True)
+
+
+def finish_catalogue(args, state, source_hash, baseline, port, origin):
+    try:
+        activate_catalogue(args.release.absolute(), state, args.revision, source_hash, baseline, port, origin)
+    except (Exception, KeyboardInterrupt) as error:
+        raise Stop("HUB committed; catalogue activation or HTTP verification incomplete. "
+                   "Repeat the same signed upgrade command to resume without restarting HUB. "
+                   + str(error)) from None
 
 
 def upgrade(args):
@@ -528,6 +597,15 @@ def upgrade(args):
             "Live HUB configuration differs from the existing Compose settings")
     source_hash = contents_hash(SOURCE / "vps/owrt-remote-hub.py")
     release_marker = None
+    if getattr(args, "activate_catalogue", False):
+        manifest, marker = verified_release(args.release.absolute(), state, args.revision)
+        current_marker = state / "belt-hub-release.json"
+        if (current["Image"] == manifest["docker_image_id"] and current_marker.is_file()
+                and json.loads(current_marker.read_bytes()) == marker):
+            wait_health(port, current["Image"], source_hash, origin)
+            print("HUB already committed. Resuming catalogue activation without restart.", flush=True)
+            finish_catalogue(args, state, source_hash, baseline, port, origin)
+            return
     if getattr(args, "release", None):
         run(sys.executable, str(SOURCE / "tools/belt_host_preflight.py"), show=True)
         candidate, release_marker = signed_image(args.release.absolute(), state, args.revision, source_hash)
@@ -588,6 +666,8 @@ def upgrade(args):
         print("Automatic HUB rollback verified", file=sys.stderr, flush=True)
         raise
     print("v126 HUB ready. Offline routers retain their rostered shared token. Token changes are a separate step.")
+    if getattr(args, "activate_catalogue", False):
+        finish_catalogue(args, state, source_hash, baseline, port, origin)
 
 
 def manual_rollback(path):
@@ -608,6 +688,7 @@ def interrupt(*_):
 
 
 def main():
+    global SOURCE, EXPECT_HOLD_DISABLED
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--revision")
     parser.add_argument("--release", type=Path, help="Local verified Router Orchestrator release directory")
@@ -615,7 +696,20 @@ def main():
     parser.add_argument("--accept-read-only-logs", action="store_true")
     parser.add_argument("--rollback", type=Path, metavar="CHECKPOINT")
     parser.add_argument("--installation",type=Path,help="Owner-reviewed installation JSON")
+    parser.add_argument("--expect-hold-disabled", action="store_true",
+                        help="Require absent Xray HOLD throughout upgrade or rollback")
+    parser.add_argument("--activate-catalogue", action="store_true",
+                        help="Activate and verify the same signed catalogue after HUB commit; safe to repeat")
+    parser.add_argument("--release-source", type=Path,
+                        help="Separate clean checkout of the signed revision for --release")
     args = parser.parse_args()
+    EXPECT_HOLD_DISABLED = args.expect_hold_disabled
+    if args.activate_catalogue and (not args.release or args.rollback):
+        parser.error("--activate-catalogue requires a signed upgrade")
+    if args.release_source:
+        if not args.release or args.rollback:
+            parser.error("--release-source requires a signed upgrade")
+        SOURCE = args.release_source.resolve(strict=True)
     if args.installation:
         load_installation(args.installation)
     require(os.geteuid() == 0, "Run this command as root on the approved Router Orchestrator host")

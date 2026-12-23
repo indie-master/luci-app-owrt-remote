@@ -1,5 +1,7 @@
 """Rehearse the operator transaction with real tar/SQLite and a local Docker stub."""
 import argparse
+import base64
+import io
 import hashlib
 import importlib.util
 import json
@@ -9,6 +11,8 @@ import socket
 import sqlite3
 import subprocess
 import tempfile
+import tarfile
+from types import SimpleNamespace
 import unittest
 import uuid
 from unittest.mock import patch
@@ -244,6 +248,65 @@ class BeltUpgradeTests(unittest.TestCase):
         self.assertEqual(self.actions, [])
 
 
+    def test_resume_committed_catalogue_does_not_stop_or_recreate(self):
+        self.live_tag = PREVIOUS
+        self.config.write_text("RO_HUB_IMAGE=" + PREVIOUS + "\nRO_PORT=8088\n")
+        self.args.release = self.root / "signed"
+        self.args.activate_catalogue = True
+        marker = {"sequence": 13, "sha256": "a" * 64}
+        (self.state / "belt-hub-release.json").write_text(json.dumps(marker))
+        # The legacy fixture has not yet migrated its roster, so keep the
+        # accepted schema check independent from the resume assertion.
+        with patch.object(belt, "verified_release", return_value=({"docker_image_id": PREVIOUS}, marker)), \
+                patch.object(belt, "finish_catalogue") as finish, \
+                patch.object(belt, "verify_roster"), patch.object(belt, "signed_image") as image:
+            belt.upgrade(self.args)
+        finish.assert_called_once()
+        image.assert_not_called()
+        self.assertTrue(self.running)
+        self.assertEqual(self.actions, [])
+        self.assertFalse(list(self.root.glob("v126-checkpoint.*")))
+
+
+    def test_catalogue_activation_checks_exact_delivery_and_both_http_endpoints(self):
+        release = self.root / "signed"
+        release.mkdir()
+        assets = ("belt-agent.tar.gz", "belt-hub.tar.gz", "host-requirements.json")
+        raw, signature = b"fixture manifest", b"fixture signature"
+        files = {"belt-release.json": raw, "belt-release.json.sig": signature,
+                 **{name: name.encode() for name in assets}}
+        for name, payload in files.items():
+            (release / name).write_bytes(payload)
+        marker = {"sequence": 13, "sha256": hashlib.sha256(raw).hexdigest()}
+        (self.state / "belt-hub-release.json").write_text(json.dumps(marker))
+        endpoints = []
+
+        def execute(argv, *, stdin, check, timeout):
+            self.assertEqual(argv[:5], ["docker", "exec", "-i", "-u", "23088:23088"])
+            self.assertIn("/opt/owrt-remote/belt_catalogue_activation.py", argv)
+            self.assertIn(marker["sha256"], argv)
+            with tarfile.open(fileobj=stdin) as archive:
+                self.assertEqual({member.name: archive.extractfile(member).read()
+                                  for member in archive}, files)
+
+        def http(url, timeout):
+            endpoints.append(url)
+            proof = io.BytesIO(json.dumps({
+                "catalog": base64.b64encode(raw).decode(),
+                "signature": base64.b64encode(signature).decode()}).encode())
+            proof.geturl = lambda: url
+            return proof
+
+        with patch.object(belt, "verified_release", return_value=({"docker_image_id": PREVIOUS}, marker)), \
+                patch.dict("sys.modules", {"belt_release": SimpleNamespace(ASSETS=assets)}), \
+                patch.object(belt.subprocess, "run", side_effect=execute), \
+                patch.object(belt.NO_PROXY, "open", side_effect=http):
+            belt.activate_catalogue(release, self.state, REVISION, "a" * 64,
+                                    belt.invariants(), 8088, "https://belt.example.test")
+        self.assertEqual(endpoints, ["http://127.0.0.1:8088/api/belt-release/catalog",
+                                     "https://belt.example.test/api/belt-release/catalog"])
+
+
 class BeltPreflightTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -334,3 +397,37 @@ class BeltPreflightTests(unittest.TestCase):
                     with self.assertRaisesRegex(belt.Stop, "target must be a root-owned regular file"):
                         belt.invariants()
                 compose.assert_not_called()
+
+
+class HoldSnapshotTests(unittest.TestCase):
+    def test_disabled_is_explicit_and_never_accepts_a_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            hold = state / ".xray-maintenance-hold"
+            config = state / "xray.json"
+            config.write_text("{}")
+            peer = {"Id": "x", "Image": "i", "State": {"Running": True, "Pid": 1}}
+            with patch.multiple(belt, STATE_DIRECTORY=state, XCONFIG=config,
+                                check_adapter_socket=lambda: None,
+                                compose_snapshot=lambda: (None, "digest", None),
+                                docker_json=lambda *args: [peer]):
+                with self.assertRaises(belt.Stop):
+                    belt.invariants()
+                with patch.object(belt, "EXPECT_HOLD_DISABLED", True):
+                    snapshot = json.loads(json.dumps(belt.invariants()))
+                    self.assertIsNone(snapshot["files"][str(hold)])
+                    self.assertEqual(snapshot, belt.invariants())
+                    hold.touch()
+                    with self.assertRaises(belt.Stop):
+                        belt.invariants()
+                    hold.unlink()
+                    hold.symlink_to(state / "missing")
+                    with self.assertRaises(belt.Stop):
+                        belt.invariants()
+                    hold.unlink()
+                    config.unlink()
+                    with self.assertRaises(belt.Stop):
+                        belt.invariants()
+                config.touch()
+                hold.touch()
+                self.assertEqual(belt.invariants()["files"][str(hold)], hashlib.sha256(b"").hexdigest())

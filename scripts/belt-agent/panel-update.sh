@@ -93,8 +93,10 @@ compatible() {
 
 if [ -f "$attempt" ]; then
     reply failed '' 'Не удалось проверить актуальный каталог HUB.'
+elif [ ! -e "$cache" ] && [ ! -L "$cache" ]; then
+    reply idle '' 'Каталог ещё не проверен. Для проверки выполните ro update.'
 elif [ -L "$cache" ] || ! verify "$cache"; then
-    reply idle '' 'Проверенный каталог Router Orchestrator пока недоступен.'
+    reply failed '' 'Локальная копия каталога не прошла проверку подписи или формата.'
 elif [ "$available" -gt "$installed" ]; then
     if compatible; then
         reply available "$available ($available_tag)" 'Доступна подписанная сборка. Для установки используйте Fleet Updater в HUB.'
