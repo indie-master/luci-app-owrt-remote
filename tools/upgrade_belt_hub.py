@@ -41,6 +41,7 @@ NO_PROXY = build_opener(ProxyHandler({}))
 
 COMPOSE_TARGET = None
 STATE_DIRECTORY = None
+EXPECT_HOLD_DISABLED = False
 
 
 def load_installation(path):
@@ -186,13 +187,25 @@ def check_adapter_socket():
 
 def invariants():
     check_adapter_socket()
-    files = [(STATE_DIRECTORY or ROOT / "data") / ".xray-maintenance-hold", XCONFIG]
+    state = STATE_DIRECTORY or ROOT / "data"
+    hold = state / ".xray-maintenance-hold"
+    files = [hold, XCONFIG]
+    if EXPECT_HOLD_DISABLED:
+        require(state.is_dir() and not state.is_symlink(), "Invalid HUB state directory")
+        try:
+            hold.lstat()
+        except FileNotFoundError:
+            files = [XCONFIG]
+        else:
+            raise Stop("Expected disabled Xray maintenance HOLD, but the path exists")
     for path in files:
         require(path.is_file() and not path.is_symlink(), f"Required Router Orchestrator file must be intact: {path}")
     _, checksum, link = compose_snapshot()
     peers = docker_json("inspect", *PEERS)
     require(all(item["State"]["Running"] for item in peers), "Existing Xray and nginx must be running")
     checksums = {str(p): contents_hash(p) for p in files}
+    if EXPECT_HOLD_DISABLED:
+        checksums[str(hold)] = None  # Explicit absence survives checkpoint JSON round trips.
     checksums[str(ROOT / "docker-compose.yml")] = checksum
     snapshot = {"files": checksums, "peers": [[p["Id"], p["Image"], p["State"]["Pid"]] for p in peers]}
     if link is not None:
@@ -608,6 +621,7 @@ def interrupt(*_):
 
 
 def main():
+    global SOURCE, EXPECT_HOLD_DISABLED
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--revision")
     parser.add_argument("--release", type=Path, help="Local verified Router Orchestrator release directory")
@@ -615,7 +629,16 @@ def main():
     parser.add_argument("--accept-read-only-logs", action="store_true")
     parser.add_argument("--rollback", type=Path, metavar="CHECKPOINT")
     parser.add_argument("--installation",type=Path,help="Owner-reviewed installation JSON")
+    parser.add_argument("--expect-hold-disabled", action="store_true",
+                        help="Require absent Xray HOLD throughout upgrade or rollback")
+    parser.add_argument("--release-source", type=Path,
+                        help="Separate clean checkout of the signed revision for --release")
     args = parser.parse_args()
+    EXPECT_HOLD_DISABLED = args.expect_hold_disabled
+    if args.release_source:
+        if not args.release or args.rollback:
+            parser.error("--release-source requires a signed upgrade")
+        SOURCE = args.release_source.resolve(strict=True)
     if args.installation:
         load_installation(args.installation)
     require(os.geteuid() == 0, "Run this command as root on the approved Router Orchestrator host")
