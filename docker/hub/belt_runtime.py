@@ -111,7 +111,9 @@ def verify_unassigned_reverse(config, row):
 
     def values(value):
         if isinstance(value, dict):
-            for item in value.values():
+            for key, item in value.items():
+                if isinstance(key, str):
+                    yield key
                 yield from values(item)
         elif isinstance(value, list):
             for item in value:
@@ -248,4 +250,145 @@ def prepare_wss_registration(config, row, public_url):
         })
         candidate["routing"]["rules"].insert(0, {"type": "field", "inboundTag": [tag], "outboundTag": reverse})
     verify_reverse(candidate, [row])
+    return candidate
+
+
+def wss_retirement_candidate(config, router_id):
+    """Pure, fail-closed removal of exactly one canonical WSS reverse pair.
+
+    Also suitable for independent validation at the privileged boundary.
+    No I/O, no restart, no database changes. Custom/legacy or ambiguous
+    configurations are deliberately not eligible for this first operation.
+    """
+    from copy import deepcopy
+    import re
+    import uuid
+
+    if (not isinstance(router_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,62}[A-Za-z0-9])?", router_id)
+            or router_id.lower() == "main"):
+        raise ValueError("Invalid or protected router ID")
+    if (not isinstance(config, dict) or not isinstance(config.get("inbounds"), list)
+            or not isinstance(config.get("outbounds"), list)
+            or not isinstance(config.get("routing"), dict)
+            or not isinstance(config["routing"].get("rules"), list)):
+        raise ValueError("Incomplete Xray configuration")
+    candidate = deepcopy(config)
+    inbounds = {}
+    for inbound in candidate["inbounds"]:
+        if not isinstance(inbound, dict) or not isinstance(inbound.get("tag"), str):
+            raise ValueError("Invalid Xray inbound")
+        if inbound["tag"] in inbounds:
+            raise ValueError("Duplicate Xray inbound")
+        inbounds[inbound["tag"]] = inbound
+    wss = inbounds.get(INGRESS_TAGS["ws"], {})
+    stream = wss.get("streamSettings", {})
+    if (wss.get("protocol"), wss.get("listen"), wss.get("port"), stream.get("network"),
+        stream.get("security", "none"), stream.get("wsSettings", {}).get("path")) != (
+            "vless", "127.0.0.1", 18444, "ws", "none", "/owrt-ws/"):
+        raise ValueError("Canonical WSS listener required")
+    clients = wss.get("settings", {}).get("clients")
+    if not isinstance(clients, list) or not all(isinstance(item, dict) for item in clients):
+        raise ValueError("Invalid WSS client collection")
+
+    row = {"id": router_id, "tachyon_entry_port": 0}
+    owned_clients, owned_portals, owned_routes = [], [], []
+    for prefix, suffix, identity_key, port_key in (
+        ("entry", "", "vless_uuid", "entry_port"),
+        ("ssh", "-ssh", "ssh_vless_uuid", "ssh_entry_port"),
+    ):
+        tag, reverse = f"{prefix}-{router_id}", f"reverse-{router_id}{suffix}"
+        email = f"{router_id}{suffix}@owrt-remote"
+        matches = [item for item in clients if item.get("email") == email]
+        if len(matches) != 1:
+            raise ValueError("Expected exactly one owned WSS client per channel")
+        item = matches[0]
+        identity = item.get("id")
+        try:
+            canonical_uuid = str(uuid.UUID(identity))
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("Invalid owned WSS identity") from None
+        if identity != canonical_uuid or item != {"id": identity, "email": email, "reverse": {"tag": reverse}}:
+            raise ValueError("Noncanonical WSS client")
+        row[identity_key] = identity
+        portal = inbounds.get(tag, {})
+        settings = portal.get("settings", {})
+        port = portal.get("port")
+        target = settings.get("rewritePort")
+        host = settings.get("rewriteAddress")
+        if (type(port) is not int or not 1024 <= port <= 65535
+                or type(target) is not int or not 1 <= target <= 65535
+                or not isinstance(host, str) or not host
+                or portal != {"tag": tag, "listen": "127.0.0.1", "port": port, "protocol": "tunnel",
+                              "settings": {"allowedNetwork": "tcp", "rewriteAddress": host, "rewritePort": target,
+                                           "network": "tcp", "address": host, "port": target}}):
+            raise ValueError("Noncanonical loopback reverse portal")
+        row[port_key] = port
+        row["admin_host" if prefix == "entry" else "ssh_host"] = host
+        row["admin_port" if prefix == "entry" else "ssh_port"] = target
+        route = {"type": "field", "inboundTag": [tag], "outboundTag": reverse}
+        if candidate["routing"]["rules"].count(route) != 1:
+            raise ValueError("Expected exactly one exclusive reverse route per channel")
+        owned_clients.append(item)
+        owned_portals.append(portal)
+        owned_routes.append(route)
+
+    if row["vless_uuid"] == row["ssh_vless_uuid"] or row["entry_port"] == row["ssh_entry_port"]:
+        raise ValueError("Shared identity or port within reverse pair")
+
+    # Preserve the order and exact content of all surviving collections.
+    for item in owned_clients:
+        clients.remove(item)
+    for item in owned_portals:
+        candidate["inbounds"].remove(item)
+    for item in owned_routes:
+        candidate["routing"]["rules"].remove(item)
+
+    # Reject TCP clients, custom Tachyon bindings, shared rules/ports,
+    # dangling UUIDs/tags (including additional clients), and unknown layouts.
+    verify_unassigned_reverse(candidate, row)
+    return candidate, row
+
+
+def validate_wss_retirement(previous, candidate, router_id):
+    """Validate an explicit deletion independently of the caller's row data."""
+    expected, _ = wss_retirement_candidate(previous, router_id)
+    # JSON serialization distinguishes booleans from integers, while dict
+    # ordering is immaterial. List order remains part of the contract.
+    canonical = lambda obj: json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    if canonical(candidate) != canonical(expected):
+        raise ValueError("Retirement changed unrelated Xray resources")
+
+
+def prepare_wss_retirement(config, row, rows, pending_ids=()):
+    """Bind the independently derived candidate to the HUB's active roster."""
+    row = dict(row)
+    routers = [dict(item) for item in rows]
+    matches = [item for item in routers if item["id"] == row["id"]]
+    if (matches != [row] or row.get("role") != "node"
+            or row["id"] in pending_ids or row["vps_transport"] != "ws"
+            or row["transport_security"] != "tls"):
+        raise ValueError("Only a uniquely registered WSS/TLS node can be retired")
+    verify_reverse(config, routers, pending_ids)
+    candidate, owned = wss_retirement_candidate(config, row["id"])
+    for key in ("entry_port", "ssh_entry_port", "vless_uuid", "ssh_vless_uuid",
+                "admin_host", "admin_port", "ssh_host", "ssh_port"):
+        if owned[key] != row[key]:
+            raise ValueError("Xray reverse ownership differs from the active roster")
+    # Verify the full database mapping, including allocated-but-unbound ports.
+    target_ports = {row[key] for key in ("entry_port", "ssh_entry_port", "tachyon_entry_port")} - {0, None}
+    target_uuids = {row[key].lower() for key in ("vless_uuid", "ssh_vless_uuid")}
+    retired_id = row["id"]
+    for other in routers:
+        if other["id"] == retired_id:
+            continue
+        other_ports = {other[key] for key in ("entry_port", "ssh_entry_port", "tachyon_entry_port")} - {0, None}
+        other_uuids = {other[key].lower() for key in ("vless_uuid", "ssh_vless_uuid")} - {""}
+        if (target_ports & other_ports or target_uuids & other_uuids
+                or other["id"].lower() in {retired_id.lower(), retired_id.lower() + "-ssh"}
+                or retired_id.lower() == other["id"].lower() + "-ssh"):
+            raise ValueError("Retirement conflicts with another registered router")
+    verify_unassigned_reverse(candidate, row)
+    verify_reverse(candidate, [item for item in routers if item["id"] != retired_id], pending_ids)
+    validate_wss_retirement(config, candidate, retired_id)
     return candidate
