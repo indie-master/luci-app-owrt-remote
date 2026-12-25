@@ -18,8 +18,12 @@ import tarfile
 import zipfile
 
 # Public fixed KATs in GnuTLS lib/crypto-selftests-pk.c at
-# 2f04c14daa086889b4e85f7056c39d23766ddaa1. Every other PEM still blocks.
+# 2f04c14daa086889b4e85f7056c39d23766ddaa1 and tag 3.8.9
+# (source blob 9d6aca4b490a83841e178d0072de7d1c161429d8).
+# Exact PEM SHA256 only; every other PEM still blocks.
 PUBLIC_SELF_TESTS = {
+    "5a09eb5df3674472eda0077d83cbccef72692c3d052ab393368ac57295439c58",
+    "fed7079dd4491609e4c996e232f366ac434fa4cc9df19df363391d079d470964",
     "7c4c63ee462e0e700cd9e29c8e0f730b3f1b484c4abdd83f1e69fcd477c061fa",
     "91ea1699ff6b1a34b4a1d500a9c75a808441e47b9ea68da6fb0195e01ce1dc61",
     "a4d138d7ef9748464117b44fb9c0a4b5b85a1599a127d02690abaa96d03c16e6",
