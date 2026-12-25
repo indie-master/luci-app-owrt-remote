@@ -13064,10 +13064,22 @@ cards.addEventListener('click', async (ev) => {{
   const id = ev.target?.dataset?.delete;
   if (!id) return;
   if (!confirm('Удалить роутер ' + id + '?')) return;
-  const res = await fetch('/api/router/' + encodeURIComponent(id) + '/delete', {{method: 'POST'}});
-  const result = await res.json().catch(() => ({{}}));
-  if (!res.ok || !result.ok) {{
-    showRouterMsg(result.error || 'Не удалось удалить роутер.', true);
+  let res, result;
+  try {{
+    res = await fetch('/api/router/' + encodeURIComponent(id) + '/delete', {{method: 'POST'}});
+    result = await res.json().catch(() => null);
+  }} catch (error) {{
+    const message = 'Не удалось подтвердить удаление роутера ' + id + ': ошибка соединения. Обновите список перед повторной попыткой.';
+    showRouterMsg(message, true);
+    alert(message);
+    return;
+  }}
+  if (!res.ok || !result?.ok) {{
+    const message = 'Роутер ' + id + ': ' + (result?.error || 'Не удалось подтвердить удаление. Обновите список.');
+    showRouterMsg(message, true);
+    // routerMsg belongs to the manual-add form, which is normally hidden.
+    // Report refusal at the action itself instead of silently leaving the card.
+    alert(message);
     return;
   }}
   // Reusing this ID must not inherit this browser's drafts or remembered SSH
