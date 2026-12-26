@@ -169,6 +169,46 @@ async function fitsViewport(page) {
           assert.equal(await page.locator('.cardBody:visible').count(),0);
           assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
         }
+        // Deleting an enrolled card is refused by the server (HTTP 409).
+        // The user must see the refusal even with the manual-add form hidden.
+        if (scenario.name === 'portrait') {
+          await page.locator('#routerFormWrap').evaluate(el => {el.hidden = true;});
+          await toggles.first().click();
+          const card = page.locator('.card[data-router-id="node-1"]');
+          await card.locator('[data-actions-toggle]').click();
+          const button = card.locator('[data-delete="node-1"]');
+          await button.waitFor({state:'visible'});
+          let requests=0;
+          const refusal='Роутер уже зарегистрирован; для удаления нужна отдельная операция Router Orchestrator';
+          await page.route('**/api/router/node-1/delete', route => {
+            requests++;
+            return route.fulfill({status:409,json:{ok:false,error:refusal}});
+          });
+          const confirmDelete = async () => {
+            const dialog = page.waitForEvent('dialog', {predicate:d=>d.type()==='confirm'});
+            const click = button.click();
+            await (await dialog).accept();
+            return click;
+          };
+          const refusalDialog=page.waitForEvent('dialog',{predicate:d=>d.type()==='alert'});
+          const firstClick=confirmDelete();
+          const refused=await refusalDialog;
+          assert.equal(refused.message(),'Роутер node-1: '+refusal);
+          await refused.accept();
+          await firstClick;
+          assert.equal(await card.count(),1,'refused card remains');
+          assert.equal(requests,1);
+          await page.unroute('**/api/router/node-1/delete');
+          await page.route('**/api/router/node-1/delete', route => route.abort());
+          const networkDialog=page.waitForEvent('dialog',{predicate:d=>d.type()==='alert'});
+          const secondClick=confirmDelete();
+          const failed=await networkDialog;
+          assert.match(failed.message(), /ошибка соединения/);
+          await failed.accept();
+          await secondClick;
+          assert.equal(await card.count(),1,'uncertain deletion retains card until refresh');
+          assert.equal(await page.locator('#routerFormWrap').isVisible(),false);
+        }
         assert.deepEqual(errors,[],scenario.name+' browser errors');
         count++;console.log('CARD_DETAILS_OK',scenario.name);
       } finally {await context.close();}

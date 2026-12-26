@@ -1,0 +1,46 @@
+name: Router lifecycle regressions
+on:
+  pull_request:
+    branches: [feature/upstream-v126-r10-docker]
+    paths:
+      - docker/hub/belt_runtime.py
+      - scripts/belt-agent/installer-preflight.sh
+      - vps/owrt-remote-hub.py
+      - tests/test_belt_retirement.py
+      - tests/test_belt_retirement_adapter.py
+      - tools/upgrade_belt_host_adapter.py
+      - tools/retirement_adapter_patch.py
+      - tools/retirement_transaction.py
+      - tests/test_belt_retirement_transaction.py
+      - tests/test_belt_opkg_feeds.py
+      - tests/test_router_delete_feedback.cjs
+      - .github/workflows/belt-lifecycle.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  lifecycle-policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 7ff2cf43e2b400f1858d33a497110e2e161b4294
+          path: .retirement-baseline
+          persist-credentials: false
+          sparse-checkout: docker/host_adapter.py
+          sparse-checkout-cone-mode: false
+      - name: Test exact Xray retirement and official opkg feeds
+        env:
+          RO_TEST_ADAPTER_BASELINE: .retirement-baseline/docker/host_adapter.py
+        run: |
+          PYTHONPATH=docker/hub python3 -B -m unittest -v tests.test_belt_retirement tests.test_belt_retirement_adapter tests.test_belt_retirement_transaction tests.test_belt_opkg_feeds
+          node tests/test_router_delete_feedback.cjs
+      - name: Repeat feed checks under BusyBox ash
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install --no-install-recommends busybox
+          RO_TEST_ASH="busybox ash" python3 -B -m unittest -v tests.test_belt_opkg_feeds

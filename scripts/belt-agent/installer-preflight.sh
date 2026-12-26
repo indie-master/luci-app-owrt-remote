@@ -22,7 +22,7 @@ ro_platform() {
 }
 
 ro_dependencies() {
-    local work="$1" deps='' pair conf plan
+    local work="$1" deps='' pair conf plan kernel
     for pair in openssl:openssl-util curl:curl flock:flock jsonfilter:jsonfilter; do
         command -v "${pair%:*}" >/dev/null || deps="$deps ${pair#*:}"
     done
@@ -36,15 +36,26 @@ ro_dependencies() {
     awk '$1=="option" && $2=="check_signature" {
         if(NF>2 && $3!="1" && $3!="true" && $3!~/^#/) exit 1; enabled=1
     } END {if(!enabled) exit 1}' /etc/opkg.conf || ro_fail RO_FEEDS 'Проверка подписей opkg не подтверждена'
+    kernel="$(uname -r)" || ro_fail RO_FEEDS 'Не удалось определить версию ядра'
     for conf in /etc/opkg.conf /etc/opkg/*.conf; do
         [ -f "$conf" ] || continue
-        awk -v release="$ro_release" -v abi="$ro_abi" -v target="$ro_target" '
+        awk -v release="$ro_release" -v abi="$ro_abi" -v target="$ro_target" -v kernel="$kernel" '
           $1=="option" && $2=="check_signature" && NF>2 && $3!="1" && $3!="true" && $3!~/^#/ {exit 1}
           $1=="src" || $1=="src/gz" {
             base="https://downloads.openwrt.org/releases/" release "/"
             if(index($3, base)!=1) exit 1
             rest=substr($3,length(base)+1)
             if(rest=="targets/" target "/packages") next
+            # OpenWrt 24.10 publishes signed kmods under the target/kernel ABI.
+            # Accept only this firmware target and running kernel, never a
+            # foreign version, traversal, extra path, or unsigned mirror.
+            kprefix="targets/" target "/kmods/" kernel "-"
+            if(target!="" && kernel!="" && index(rest,kprefix)==1) {
+                suffix=substr(rest,length(kprefix)+1)
+                n=split(suffix,parts,"-")
+                if(n==2 && parts[1]~/^[0-9]+$/ && length(parts[2])==32 && parts[2]~/^[a-f0-9]+$/) next
+                exit 1
+            }
             if(index(rest,"packages/" abi "/")!=1 || rest!~/^[A-Za-z0-9_\/-]+$/) exit 1
           }' "$conf" || ro_fail RO_FEEDS 'Настроен источник вне штатных подписанных репозиториев для этой версии и ABI'
     done
