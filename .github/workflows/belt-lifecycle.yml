@@ -10,6 +10,8 @@ on:
       - tests/test_belt_retirement_adapter.py
       - tools/upgrade_belt_host_adapter.py
       - tools/retirement_adapter_patch.py
+      - tools/retirement_transaction.py
+      - tests/test_belt_retirement_transaction.py
       - tests/test_belt_opkg_feeds.py
       - tests/test_router_delete_feedback.cjs
       - .github/workflows/belt-lifecycle.yml
@@ -35,7 +37,7 @@ jobs:
         env:
           RO_TEST_ADAPTER_BASELINE: .retirement-baseline/docker/host_adapter.py
         run: |
-          PYTHONPATH=docker/hub python3 -B -m unittest -v tests.test_belt_retirement tests.test_belt_retirement_adapter tests.test_belt_opkg_feeds
+          PYTHONPATH=docker/hub python3 -B -m unittest -v tests.test_belt_retirement tests.test_belt_retirement_adapter tests.test_belt_retirement_transaction tests.test_belt_opkg_feeds
           node tests/test_router_delete_feedback.cjs
       - name: Repeat feed checks under BusyBox ash
         run: |
