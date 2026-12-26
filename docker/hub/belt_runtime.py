@@ -8,7 +8,8 @@ MAX_MESSAGE = 2 * 1024 * 1024
 
 
 def adapter(operation, **arguments):
-    if operation not in {"health", "xray.status", "xray.current", "xray.restart", "xray.preview", "xray.apply"}:
+    if operation not in {"health", "xray.status", "xray.current", "xray.restart", "xray.preview", "xray.apply",
+                         "xray.retirement.preview"}:
         raise ValueError("Unsupported host operation")
     if os.environ.get("OWRT_REMOTE_XRAY_CONTROL_BACKEND") != "host_adapter":
         raise RuntimeError("The Router Orchestrator Host Adapter is required for server Xray operations")
@@ -392,3 +393,38 @@ def prepare_wss_retirement(config, row, rows, pending_ids=()):
     verify_reverse(candidate, [item for item in routers if item["id"] != retired_id], pending_ids)
     validate_wss_retirement(config, candidate, retired_id)
     return candidate
+
+
+def preview_wss_retirement(row, rows, pending_ids=()):
+    """Verify roster ownership, then ask the root service to validate the removal.
+
+    Returns only a receipt; this is not consent, a tombstone or an apply.
+    The caller must take a fresh owner-authorized roster snapshot under the
+    lifecycle transaction before using any future mutation capability.
+    """
+    import re
+
+    row = dict(row)
+    current = adapter("xray.current")
+    expected = current.get("sha256")
+    if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise ValueError("Host Adapter did not return a valid configuration digest")
+    prepare_wss_retirement(current.get("config"), row, rows, pending_ids)
+    confirmation = adapter("xray.retirement.preview", router_id=row["id"],
+                           expected_sha256=expected)
+    digest = confirmation.get("candidate_sha256")
+    if (confirmation.get("validated") is not True
+            or confirmation.get("router_id") != row["id"]
+            or confirmation.get("expected_sha256") != expected
+            or confirmation.get("luci_port") != row["entry_port"]
+            or confirmation.get("ssh_port") != row["ssh_entry_port"]
+            or confirmation.get("xray_config_unchanged") is not True
+            or confirmation.get("apply_performed") is not False
+            or confirmation.get("restart_performed") is not False
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or digest == expected):
+        raise ValueError("Host Adapter did not confirm the requested read-only retirement")
+    return {"router_id": row["id"], "expected_sha256": expected,
+            "candidate_sha256": digest, "luci_port": row["entry_port"],
+            "ssh_port": row["ssh_entry_port"], "validated": True,
+            "apply_performed": False, "restart_performed": False}

@@ -30,19 +30,30 @@ VERSION_STATUS = '''        if op == "xray.status":
 '''
 
 
-def prepare(source):
-    belt.require(hashlib.sha256(source).hexdigest() == BASE_SHA,
+def prepare(source, retirement_preview=False):
+    # The version-only patch is already deployed on some hosts. Normalize it
+    # to the exact original bytes; never accept an arbitrary modified adapter.
+    if retirement_preview and source.count(VERSION_STATUS.encode()) == 1:
+        baseline = source.replace(VERSION_STATUS.encode(), VERSION_ANCHOR.encode())
+    else:
+        baseline = source
+    belt.require(hashlib.sha256(baseline).hexdigest() == BASE_SHA,
                  "Host Adapter source is outside the reviewed Router Orchestrator baseline")
-    belt.require(source.count(VERSION_ANCHOR.encode()) == 1, "Host Adapter status anchor differs")
-    revised = source.replace(VERSION_ANCHOR.encode(), VERSION_STATUS.encode())
+    belt.require(baseline.count(VERSION_ANCHOR.encode()) == 1, "Host Adapter status anchor differs")
+    revised = baseline.replace(VERSION_ANCHOR.encode(), VERSION_STATUS.encode())
+    if retirement_preview:
+        from retirement_adapter_patch import embed_preview
+        revised = embed_preview(revised)
     compile(revised, "host_adapter.py", "exec")
     return revised
 
 
-def confirm_ipc():
+def confirm_ipc(operation="xray.status"):
+    belt.require(operation in {"xray.status", "health"}, "Unsupported IPC verification")
+    payload = (json.dumps({"op": operation}) + "\n").encode()
     command = ("import json,socket; s=socket.socket(socket.AF_UNIX); s.settimeout(15); "
                "s.connect('/run/router-orchestrator/control.sock'); "
-               "s.sendall(b'{\"op\":\"xray.status\"}\\n'); "
+               f"s.sendall({payload!r}); "
                "print(json.dumps(json.loads(s.makefile('rb').readline())))")
     for _ in range(10):
         try:
@@ -81,6 +92,8 @@ def main():
     operation.add_argument("--rollback", type=Path)
     operation.add_argument("--enable-autostart", action="store_true",
                            help="After a verified update, enable the adapter for the next boot")
+    operation.add_argument("--retirement-preview", action="store_true",
+                           help="Install only the root-side read-only WSS retirement preview")
     args = parser.parse_args()
     belt.require(os.geteuid() == 0, "Run from an approved Router Orchestrator root session")
     os.umask(0o077)
@@ -89,10 +102,10 @@ def main():
     fd = os.open(belt.LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        update(args.rollback, args.enable_autostart)
+        update(args.rollback, args.enable_autostart, args.retirement_preview)
 
 
-def update(rollback, enable_autostart=False):
+def update(rollback, enable_autostart=False, retirement_preview=False):
     source = belt.ROOT / "src/docker/host_adapter.py"
     directory = belt.ADAPTER.parent
     dropin = Path("/etc/systemd/system") / (belt.ADAPTER_UNIT + ".d") / "10-preserve-runtime.conf"
@@ -113,8 +126,11 @@ def update(rollback, enable_autostart=False):
                      and not checkpoint.is_symlink(), "Use the printed Host Adapter checkpoint")
         original = (checkpoint / "host_adapter.py").read_bytes()
         installed = source.read_bytes()
-        belt.require(installed == prepare(original), "Installed adapter differs from this update")
+        # Record the capability in new checkpoints; old checkpoints retain
+        # their previous version-only rollback semantics.
         expected = json.loads((checkpoint / "invariants.json").read_text())
+        belt.require(installed == prepare(original, expected.get("retirement_preview", False)),
+                     "Installed adapter differs from this update")
         same_runtime(expected, directory)
         before_enablement = enablement() if "enablement" in expected else None
         try:
@@ -133,12 +149,14 @@ def update(rollback, enable_autostart=False):
         print("Previous Host Adapter source restored. Verified runtime preservation settings remain installed.")
         return
     original = source.read_bytes()
-    updated = prepare(original)
+    updated = prepare(original, retirement_preview)
     for path, content in desired.items():
         belt.require(not path.exists() or path.read_bytes() == content, f"Existing setting differs: {path}")
     confirm_ipc()
     stat = directory.stat()
     before = {"runtime_inode": [stat.st_dev, stat.st_ino], "invariants": belt.invariants()}
+    if retirement_preview:
+        before["retirement_preview"] = True
     if enable_autostart:
         before["enablement"] = enablement()
     checkpoint = Path(tempfile.mkdtemp(prefix="adapter-checkpoint.", dir=belt.ROOT))
@@ -156,6 +174,9 @@ def update(rollback, enable_autostart=False):
         belt.run("systemctl", "restart", belt.ADAPTER_UNIT)
         result = confirm_ipc()
         belt.require(result.get("container_running") is True and result.get("version"), "Xray version not verified")
+        if retirement_preview:
+            belt.require(confirm_ipc("health").get("wss_retirement_preview") is True,
+                         "Read-only retirement preview capability not verified")
         same_runtime(before, directory)
         if enable_autostart:
             set_enablement("enabled")
